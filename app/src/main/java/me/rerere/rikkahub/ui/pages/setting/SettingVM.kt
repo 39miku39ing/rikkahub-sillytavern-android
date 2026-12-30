@@ -33,4 +33,8 @@ class SettingVM(
             settingsStore.update(fn)
         }
     }
+
+    suspend fun updateSettingsAndWait(fn: (Settings) -> Settings) {
+        settingsStore.update(fn)
+    }
 }

@@ -55,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -96,6 +97,7 @@ fun SkillsPage() {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val toaster = LocalToaster.current
     val context = LocalContext.current
+    val resources = LocalResources.current
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
@@ -144,7 +146,7 @@ fun SkillsPage() {
         uri?.let {
             vm.importFromLocalFile(it, context) { success, msg ->
                 if (success) {
-                    toaster.show(context.getString(R.string.skills_page_install_success, msg))
+                    toaster.show(resources.getString(R.string.skills_page_install_success, msg))
                 } else {
                     toaster.show(msg)
                 }
@@ -165,7 +167,7 @@ fun SkillsPage() {
             }
             vm.importFromFolder(it, context) { success, msg ->
                 if (success) {
-                    toaster.show(context.getString(R.string.skills_page_install_success, msg))
+                    toaster.show(resources.getString(R.string.skills_page_install_success, msg))
                 } else {
                     toaster.show(msg)
                 }
@@ -570,11 +572,11 @@ fun SkillsPage() {
                                         // 只有一个 skill，直接下载
                                         showGitHubDialog = false
                                         isDownloading = true
-                                        vm.setDownloadStatus(context.getString(R.string.skills_page_downloading_named, skills[0].name))
+                                        vm.setDownloadStatus(resources.getString(R.string.skills_page_downloading_named, skills[0].name))
                                         vm.downloadSkillFromGitHub(scanRepoUrl, skills[0]) { ok, name ->
                                             isDownloading = false
                                             vm.setDownloadStatus(null)
-                                            if (ok) toaster.show(context.getString(R.string.skills_page_install_success, name))
+                                            if (ok) toaster.show(resources.getString(R.string.skills_page_install_success, name))
                                             else toaster.show(name)
                                         }
                                     } else {
@@ -729,19 +731,19 @@ fun SkillsPage() {
                             showSkillPicker = false
                             isDownloading = true
                             val toDownload = selectedSkillIndices.map { scannedSkills[it] }
-                            vm.setDownloadStatus(context.getString(R.string.skills_page_preparing_download))
+                            vm.setDownloadStatus(resources.getString(R.string.skills_page_preparing_download))
                             downloadAll(toDownload, scanRepoUrl, vm,
-                                failedPrefix = context.getString(R.string.skills_page_failed_prefix),
+                                failedPrefix = resources.getString(R.string.skills_page_failed_prefix),
                                 onProgress = { cur, total, name ->
-                                    vm.setDownloadStatus(context.getString(R.string.skills_page_downloading_progress, cur, total, name))
+                                    vm.setDownloadStatus(resources.getString(R.string.skills_page_downloading_progress, cur, total, name))
                                 },
                                 onDone = { count, lastError ->
                                     isDownloading = false
                                     vm.setDownloadStatus(null)
                                     if (count > 0) {
-                                        toaster.show(context.getString(R.string.skills_page_install_done_count, count))
+                                        toaster.show(resources.getString(R.string.skills_page_install_done_count, count))
                                     } else {
-                                        toaster.show(lastError ?: context.getString(R.string.skills_page_install_failed))
+                                        toaster.show(lastError ?: resources.getString(R.string.skills_page_install_failed))
                                     }
                                 }
                             )
@@ -829,8 +831,10 @@ private fun SkillCard(
 
     Card(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        colors = CustomColors.cardColorsOnSurfaceContainer,
+        modifier = Modifier.fillMaxWidth().extensionCardGlass(RoundedCornerShape(12.dp)),
+        colors = CustomColors.cardColorsOnSurfaceContainer.copy(
+            containerColor = CustomColors.cardColorsOnSurfaceContainer.containerColor.extensionCardFill(),
+        ),
         shape = RoundedCornerShape(12.dp),
     ) {
         Row(

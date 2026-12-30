@@ -1,0 +1,5 @@
+<resources>
+    <string name="media_creation_invalid_output">提供商返回的文件不是有效的媒体文件。</string>
+    <string name="media_creation_page_rerun_title">重新生成？</string>
+    <string name="media_creation_page_rerun_cost">将重新提交整批生成请求，提供商可能再次计费。已保存的文件会保留在原版本中。</string>
+</resources>

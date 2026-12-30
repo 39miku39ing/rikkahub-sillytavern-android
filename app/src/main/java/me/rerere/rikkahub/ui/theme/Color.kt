@@ -177,9 +177,10 @@ object CustomColors {
     val topBarColors: TopAppBarColors
         @Composable get() {
             val glass = LocalMaterialMode.current.hasMaterialBorder
+            val isLiquidGlass = LocalMaterialMode.current.isGlass
             val container = when {
-                // 设置页背景图生效时整体透明，露出背景图
-                LocalSettingsBackdropActive.current -> Color.Transparent
+                // 设置页背景图或液态玻璃全局极光背景生效时整体透明，露出背景与实时折射
+                LocalSettingsBackdropActive.current || isLiquidGlass -> Color.Transparent
                 glass -> colorScheme.surfaceContainer.copy(alpha = 0.66f)
                 else -> colorScheme.surfaceContainer
             }

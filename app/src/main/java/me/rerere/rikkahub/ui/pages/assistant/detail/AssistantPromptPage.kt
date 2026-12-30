@@ -98,6 +98,8 @@ import me.rerere.rikkahub.ui.components.ui.cardGroupItemShape
 import me.rerere.rikkahub.ui.components.ui.longPressReorder
 import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.pages.extensions.extensionCardFill
+import me.rerere.rikkahub.ui.pages.extensions.extensionCardGlass
 import me.rerere.rikkahub.ui.theme.ChatFontProvider
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
@@ -593,9 +595,9 @@ internal fun AssistantRegexCard(
 ) {
     var showDeleteDialog by remember { mutableStateOf(false) }
     Surface(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().extensionCardGlass(shape),
         shape = shape,
-        color = CustomColors.listItemColors.containerColor,
+        color = CustomColors.listItemColors.containerColor.extensionCardFill(),
     ) {
         Column(
             modifier = Modifier

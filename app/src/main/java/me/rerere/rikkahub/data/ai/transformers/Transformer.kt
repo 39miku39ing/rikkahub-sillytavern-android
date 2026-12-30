@@ -8,6 +8,7 @@ import me.rerere.rikkahub.data.ai.withoutCustomThoughtForRequest
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.GenerationType
+import me.rerere.rikkahub.data.model.selectPrompts
 import kotlin.uuid.Uuid
 
 class TransformerContext(
@@ -26,7 +27,13 @@ class TransformerContext(
     val chatUserMessageCount: Int? = null,
     /** 送入上下文的消息条数（截断后），导演备注 In-chat 深度计算用 */
     val chatMessageCount: Int? = null,
-)
+    /** Only an actual generation supplies the original dialogue, before trimming and prompt injection. */
+    val generationHistory: List<UIMessage>? = null,
+) {
+    internal val promptSelection by lazy {
+        settings.selectPrompts(assistant, conversationModeInjectionIds, conversationLorebookIds)
+    }
+}
 
 interface MessageTransformer {
     /**
@@ -84,6 +91,7 @@ suspend fun List<UIMessage>.transforms(
     generationType: GenerationType = GenerationType.NORMAL,
     chatUserMessageCount: Int? = null,
     chatMessageCount: Int? = null,
+    generationHistory: List<UIMessage>? = null,
 ): List<UIMessage> {
     val ctx = TransformerContext(
         context = context,
@@ -98,10 +106,12 @@ suspend fun List<UIMessage>.transforms(
         generationType = generationType,
         chatUserMessageCount = chatUserMessageCount,
         chatMessageCount = chatMessageCount,
+        generationHistory = generationHistory,
     )
     // 只过滤发送用副本。输出转换和存档不经过此分支，TTTF 行为保持不变。
     val input = if (transformers.any { it is InputMessageTransformer }) {
         withoutCustomThoughtForRequest(settings.displaySetting.customThought)
+            .applyPromptOnlyRegexes(settings, assistant, conversationModeInjectionIds, conversationLorebookIds, ctx)
     } else this
     return transformers.fold(input) { acc, transformer ->
         transformer.transform(ctx, acc)
@@ -116,6 +126,8 @@ suspend fun List<UIMessage>.visualTransforms(
     settings: Settings,
     conversationId: Uuid? = null,
     workspaceCwd: String? = null,
+    conversationModeInjectionIds: Set<Uuid> = emptySet(),
+    conversationLorebookIds: Set<Uuid> = emptySet(),
 ): List<UIMessage> {
     val ctx = TransformerContext(
         context = context,
@@ -124,6 +136,8 @@ suspend fun List<UIMessage>.visualTransforms(
         settings = settings,
         conversationId = conversationId,
         workspaceCwd = workspaceCwd,
+        conversationModeInjectionIds = conversationModeInjectionIds,
+        conversationLorebookIds = conversationLorebookIds,
     )
     return transformers.fold(this) { acc, transformer ->
         if (transformer is OutputMessageTransformer) {
@@ -142,6 +156,8 @@ suspend fun List<UIMessage>.onGenerationFinish(
     settings: Settings,
     conversationId: Uuid? = null,
     workspaceCwd: String? = null,
+    conversationModeInjectionIds: Set<Uuid> = emptySet(),
+    conversationLorebookIds: Set<Uuid> = emptySet(),
 ): List<UIMessage> {
     val ctx = TransformerContext(
         context = context,
@@ -150,6 +166,8 @@ suspend fun List<UIMessage>.onGenerationFinish(
         settings = settings,
         conversationId = conversationId,
         workspaceCwd = workspaceCwd,
+        conversationModeInjectionIds = conversationModeInjectionIds,
+        conversationLorebookIds = conversationLorebookIds,
     )
     return transformers.fold(this) { acc, transformer ->
         if (transformer is OutputMessageTransformer) {

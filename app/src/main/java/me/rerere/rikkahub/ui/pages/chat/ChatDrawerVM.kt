@@ -85,7 +85,7 @@ class ChatDrawerVM(
                 }
                 paging.map { pagingData ->
                     pagingData
-                        .map { ConversationListItem.Item(it) }
+                        .map { ConversationListItem.Item(it.conversation, it.floorCount) }
                         .insertSeparators<ConversationListItem.Item, ConversationListItem> { before, after ->
                             when {
                                 after == null -> null
@@ -162,9 +162,8 @@ class ChatDrawerVM(
             return false
         }
         viewModelScope.launch {
-            // 经 ChatService 清理活跃 session 内存态的 folderId，避免整对象保存写回已删文件夹
-            chatService.clearFolderFromSessions(folderId)
             folderRepo.deleteFolder(folderId)
+            chatService.clearFolderFromSessions(folderId)
             if (_selectedFolderId.value == folderId) {
                 _selectedFolderId.value = null
             }

@@ -4,7 +4,7 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
-import androidx.core.net.toFile
+import me.rerere.rikkahub.utils.localFileOrNull
 import androidx.core.net.toUri
 import java.io.File
 import java.net.HttpURLConnection
@@ -111,14 +111,13 @@ class FilesManager(
             dir.mkdirs()
         }
         uris.forEach { uri ->
+            var targetFile: File? = null
             runCatching {
                 val sourceName = getFileNameFromUri(uri) ?: uri.lastPathSegment ?: "file"
                 val sourceMime = getFileMimeType(uri)
                 val fileName = buildUuidFileName(displayName = sourceName, mimeType = sourceMime)
                 val file = dir.resolve(fileName)
-                if (!file.exists()) {
-                    file.createNewFile()
-                }
+                targetFile = file
                 val inputStream = context.contentResolver.openInputStream(uri)
                     ?: error("Failed to open input stream for $uri")
                 inputStream.use { input ->
@@ -135,6 +134,7 @@ class FilesManager(
                 )
                 newUris.add(file.toUri())
             }.onFailure {
+                targetFile?.delete()
                 it.printStackTrace()
                 Log.e(TAG, "createChatFilesByContents: Failed to save file from $uri", it)
                 Logging.log(
@@ -210,8 +210,12 @@ class FilesManager(
     fun deleteChatFiles(uris: List<Uri>) {
         val relativePaths = mutableSetOf<String>()
         uris.filter { it.toString().startsWith("file:") }.forEach { uri ->
-            val file = uri.toFile()
-            getRelativePathInFilesDir(file)?.let { relativePaths.add(it) }
+            val file = localFileOrNull(uri.toString()) ?: return@forEach
+            val relative = getRelativePathInFilesDir(file) ?: return@forEach
+            if (resolveFileInFolder(context.filesDir, FileFolders.UPLOAD, relative) == null &&
+                resolveFileInFolder(context.filesDir, GENERATED_IMAGES_FOLDER, relative) == null
+            ) return@forEach
+            relativePaths.add(relative)
             if (file.exists()) {
                 file.delete()
             }
@@ -347,13 +351,9 @@ class FilesManager(
                 activityContext.exportImage(activity, bitmap)
             }
 
-            image.startsWith("file:") -> {
-                val file = image.toUri().toFile()
-                activityContext.exportImageFile(activity, file)
-            }
-
-            image.startsWith("/") -> {
-                activityContext.exportImageFile(activity, File(image))
+            image.startsWith("file:", ignoreCase = true) || image.startsWith("/") -> {
+                val file = localFileOrNull(image) ?: return@withContext
+                if (file.isFile && file.canRead()) activityContext.exportImageFile(activity, file)
             }
 
             image.startsWith("http") -> {

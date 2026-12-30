@@ -29,7 +29,7 @@ data class WebServerState(
     val isLoading: Boolean = false,
     val port: Int = 8080,
     val serviceName: String = DEFAULT_SERVICE_NAME,
-    val localhostOnly: Boolean = false,
+    val localhostOnly: Boolean = true,
     val hostname: String? = null,
     val address: String? = null,
     val error: String? = null
@@ -46,6 +46,7 @@ class WebServerManager(
 ) {
     private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     private val nsdRegistrar = NsdServiceRegistrar(context)
+    private val lifecycleMutex = kotlinx.coroutines.sync.Mutex()
 
     private val _state = MutableStateFlow(WebServerState())
     val state: StateFlow<WebServerState> = _state.asStateFlow()
@@ -53,64 +54,76 @@ class WebServerManager(
     fun start(
         port: Int = 8080,
         serviceName: String = DEFAULT_SERVICE_NAME,
-        localhostOnly: Boolean = false
+        localhostOnly: Boolean = true
+    ) {
+        appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            lifecycleMutex.lock()
+            try {
+                startLocked(port, serviceName, localhostOnly)
+            } finally {
+                lifecycleMutex.unlock()
+            }
+        }
+    }
+
+    private suspend fun startLocked(
+        port: Int,
+        serviceName: String,
+        localhostOnly: Boolean,
     ) {
         if (server != null) {
             Log.w(TAG, "Server already running")
             return
         }
-
-        appScope.launch {
-            // 仅本机模式绑定回环地址
-            val host = if (localhostOnly) HOST_LOOPBACK else HOST_ALL_INTERFACES
-            val baseState = WebServerState(
-                port = port,
-                serviceName = serviceName,
-                localhostOnly = localhostOnly
-            )
-            try {
-                _state.value = _state.value.copy(isLoading = true)
-                Log.i(TAG, "Starting web server on $host:$port")
-                if (!isPortAvailable(port)) {
-                    Log.w(TAG, "Port $port is already in use")
-                    _state.value = baseState.copy(error = "Port $port is already in use")
-                    return@launch
-                }
-                server = startWebServer(port = port, host = host) {
-                    configureWebApi(context, chatService, conversationRepo, folderRepo, settingsStore, filesManager)
-                }.start(wait = false)
-
-                _state.value = baseState.copy(isRunning = true)
-                // 仅局域网模式注册 mDNS
-                if (!localhostOnly) {
-                    // 先用网卡直连地址兜底展示（热点下 mDNS 常不可用也能拿到地址）
-                    runCatching { nsdRegistrar.resolveLocalAddress() }
-                        .getOrNull()
-                        ?.hostAddress
-                        ?.let { ip ->
-                            _state.value = _state.value.copy(address = ip)
-                        }
-                    runCatching {
-                        nsdRegistrar.register(
-                            port = port,
-                            serviceName = serviceName,
-                            onRegistered = { info ->
-                                _state.value = _state.value.copy(
-                                    serviceName = info.serviceName,
-                                    hostname = info.hostname,
-                                    address = info.address.hostAddress
-                                )
-                            }
-                        )
-                    }.onFailure {
-                        Log.w(TAG, "NSD register failed", it)
-                    }
-                }
-                Log.i(TAG, "Web server started successfully on $host:$port")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to start web server", e)
-                _state.value = baseState.copy(error = e.message)
+        // 仅本机模式绑定回环地址
+        val host = if (localhostOnly) HOST_LOOPBACK else HOST_ALL_INTERFACES
+        val baseState = WebServerState(
+            port = port,
+            serviceName = serviceName,
+            localhostOnly = localhostOnly
+        )
+        try {
+            _state.value = _state.value.copy(isLoading = true)
+            Log.i(TAG, "Starting web server on $host:$port")
+            if (!isPortAvailable(port)) {
+                Log.w(TAG, "Port $port is already in use")
+                _state.value = baseState.copy(error = "Port $port is already in use")
+                return
             }
+            server = startWebServer(port = port, host = host) {
+                configureWebApi(context, chatService, conversationRepo, folderRepo, settingsStore, filesManager)
+            }.start(wait = false)
+
+            _state.value = baseState.copy(isRunning = true)
+            // 仅局域网模式注册 mDNS
+            if (!localhostOnly) {
+                // 先用网卡直连地址兜底展示（热点下 mDNS 常不可用也能拿到地址）
+                runCatching { nsdRegistrar.resolveLocalAddress() }
+                    .getOrNull()
+                    ?.hostAddress
+                    ?.let { ip ->
+                        _state.value = _state.value.copy(address = ip)
+                    }
+                runCatching {
+                    nsdRegistrar.register(
+                        port = port,
+                        serviceName = serviceName,
+                        onRegistered = { info ->
+                            _state.value = _state.value.copy(
+                                serviceName = info.serviceName,
+                                hostname = info.hostname,
+                                address = info.address.hostAddress
+                            )
+                        }
+                    )
+                }.onFailure {
+                    Log.w(TAG, "NSD register failed", it)
+                }
+            }
+            Log.i(TAG, "Web server started successfully on $host:$port")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start web server", e)
+            _state.value = baseState.copy(error = e.message)
         }
     }
 
@@ -119,24 +132,33 @@ class WebServerManager(
     }
 
     fun stop() {
+        appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            lifecycleMutex.lock()
+            try {
+                stopLocked()
+            } finally {
+                lifecycleMutex.unlock()
+            }
+        }
+    }
+
+    private suspend fun stopLocked() {
         _state.value =
             _state.value.copy(isRunning = false, isLoading = true, hostname = null, address = null, error = null)
-        appScope.launch {
-            try {
-                Log.i(TAG, "Stopping web server")
-                server?.stop(1000, 2000)
-                server = null
-                runCatching {
-                    nsdRegistrar.unregister()
-                }.onFailure {
-                    Log.w(TAG, "NSD unregister failed", it)
-                }
-                _state.value = _state.value.copy(isLoading = false)
-                Log.i(TAG, "Web server stopped")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to stop web server", e)
-                _state.value = _state.value.copy(isLoading = false, error = e.message)
+        try {
+            Log.i(TAG, "Stopping web server")
+            server?.stop(1000, 2000)
+            server = null
+            runCatching {
+                nsdRegistrar.unregister()
+            }.onFailure {
+                Log.w(TAG, "NSD unregister failed", it)
             }
+            _state.value = _state.value.copy(isLoading = false)
+            Log.i(TAG, "Web server stopped")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to stop web server", e)
+            _state.value = _state.value.copy(isLoading = false, error = e.message)
         }
     }
 
@@ -145,8 +167,15 @@ class WebServerManager(
         serviceName: String = _state.value.serviceName,
         localhostOnly: Boolean = _state.value.localhostOnly
     ) {
-        stop()
-        start(port, serviceName, localhostOnly)
+        appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            lifecycleMutex.lock()
+            try {
+                stopLocked()
+                startLocked(port, serviceName, localhostOnly)
+            } finally {
+                lifecycleMutex.unlock()
+            }
+        }
     }
 
     private fun isPortAvailable(port: Int): Boolean {

@@ -1,5 +1,10 @@
 package me.rerere.rikkahub.data.ai.transformers
 
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -12,6 +17,7 @@ import me.rerere.rikkahub.data.model.TavernBookEntry
 import me.rerere.rikkahub.data.model.TavernCharacterData
 import me.rerere.rikkahub.data.model.TavernEmbeddedBook
 import me.rerere.rikkahub.data.model.isTriggered
+import me.rerere.rikkahub.data.st.runtime.TavernWorldInfoEvents
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -1545,10 +1551,89 @@ class PromptInjectionTransformerTest {
             worldInfoBudgetCap = 6,
         )
 
-        // 预算 = min(100% of context ≈ 10, cap 6) = 6：高优先级条目(5 tokens)可接受，低优先级累计超预算被跳过
+        // 100% 时仍应用绝对上限 6，高优先级条目占 5 tokens。
         val injected = result.filter { getMessageText(it).contains("entry") }.joinToString { getMessageText(it) }
         assertTrue(injected.contains("High priority entry"))
         assertFalse(injected.contains("Low priority entry"))
+    }
+
+    @Test
+    fun `winning multiple groups consumes budget only once`() {
+        val winner = createRegexInjection(content = "甲", constantActive = true, priority = 100)
+            .copy(inclusionGroup = "a,b")
+        val other = createRegexInjection(content = "乙", constantActive = true)
+        val book = createLorebook(entries = listOf(winner, other))
+        val result = collectInjections(
+            messages = listOf(UIMessage.user("你好")),
+            assistant = createAssistant(lorebookIds = setOf(book.id)),
+            modeInjections = emptyList(),
+            lorebooks = listOf(book),
+            worldInfoBudgetCap = 2,
+            worldInfoOverflowAlert = true,
+            onOverflow = { error("Both entries fit when charged once") },
+        )
+        assertEquals(listOf(winner, other), result)
+    }
+
+    @Test
+    fun `empty budget result freezes without repeating scans or alerts on tool steps`() {
+        val book = createLorebook(entries = listOf(createRegexInjection(content = "超额", constantActive = true)))
+        val assistant = createAssistant(lorebookIds = setOf(book.id))
+        val messages = listOf(UIMessage.user("你好"))
+        var frozen: List<PromptInjection>? = null
+        var alerts = 0
+        var scans = 0
+        repeat(2) { step ->
+            val result = transformMessages(
+                messages = messages,
+                assistant = assistant,
+                modeInjections = emptyList(),
+                lorebooks = listOf(book),
+                worldInfoBudgetCap = 1,
+                worldInfoOverflowAlert = true,
+                onOverflow = { alerts++ },
+                tickState = step == 0,
+                frozenInjections = frozen,
+                onResolved = { frozen = it },
+                worldInfoEventSink = { event, _ -> if (event == TavernWorldInfoEvents.EVENT_SCAN_DONE) scans++ },
+            )
+            assertEquals(messages, result)
+            assertEquals(emptyList<PromptInjection>(), frozen)
+        }
+        assertEquals(1, scans)
+        assertEquals(1, alerts)
+    }
+
+    @Test
+    fun `percentage quota is shared across scans and events report only accepted content`() {
+        val book = createLorebook(entries = listOf(
+            createRegexInjection(constantActive = true, content = "beta"),
+            createRegexInjection(keywords = listOf("beta"), content = "超额", priority = 100),
+            createRegexInjection(keywords = listOf("beta"), content = "保留").copy(ignoreBudget = true),
+            createRegexInjection(keywords = listOf("超额"), content = "误触发").copy(ignoreBudget = true),
+        ))
+        val scans = mutableListOf<JsonObject>()
+        var alerts = 0
+        val result = collectInjections(
+            messages = listOf(UIMessage.user("一二三四")),
+            assistant = createAssistant(lorebookIds = setOf(book.id)),
+            modeInjections = emptyList(),
+            lorebooks = listOf(book),
+            worldInfoBudget = 50,
+            worldInfoBudgetCap = 10,
+            worldInfoRecursive = true,
+            worldInfoOverflowAlert = true,
+            onOverflow = { alerts++ },
+            worldInfoEventSink = { event, payload ->
+                if (event == TavernWorldInfoEvents.EVENT_SCAN_DONE) scans.add(TavernWorldInfoEvents.parse(payload))
+            },
+        )
+        assertEquals(listOf("beta", "保留"), result.map { it.content })
+        assertEquals(1, alerts)
+        val budgets = scans.map { it.getValue("budget").jsonObject }
+        assertEquals(listOf(2, 2, 2), budgets.map { it.getValue("current").jsonPrimitive.int })
+        assertEquals(listOf(false, true, true), budgets.map { it.getValue("overflowed").jsonPrimitive.boolean })
+        assertEquals("beta\n保留", scans.last().getValue("activated").jsonObject.getValue("text").jsonPrimitive.content)
     }
 
     @Test

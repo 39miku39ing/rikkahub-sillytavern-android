@@ -115,8 +115,10 @@ class RikkaHubApp : Application() {
 
         // install crash handler
         CrashHandler.install(this)
-        // 上一次退出的系统级记录（native crash/ANR/低内存查杀）落进崩溃日志
-        CrashHandler.recordLastExitInfo(this)
+        // 上一次退出的系统级记录（native crash/ANR/低内存查杀）移至 IO 后台落盘，避免冷启动阻塞主线程
+        get<AppScope>().launch(Dispatchers.IO) {
+            CrashHandler.recordLastExitInfo(this@RikkaHubApp)
+        }
         trace("crashhandler done")
 
         // Init QuickJS native library
@@ -203,11 +205,20 @@ class RikkaHubApp : Application() {
         get<AppScope>().launch(Dispatchers.IO) {
             runCatching {
                 me.rerere.rikkahub.data.st.runtime.TavernVariableStore.ensureInitialized(this@RikkaHubApp)
-                val settings = get<SettingsStore>().settingsFlowRaw.first()
-                me.rerere.rikkahub.data.st.runtime.TavernVariableStore.importLegacy(
+                val settings = get<SettingsStore>().awaitLoaded()
+                val conflicts = me.rerere.rikkahub.data.st.runtime.TavernVariableStore.importLegacy(
                     legacyGlobal = settings.macroGlobalVariables,
                     legacyChats = settings.macroChatVariables,
                 )
+                if (conflicts > 0) {
+                    me.rerere.rikkahub.data.st.runtime.TavernVariableStore.flushForBackup()
+                    launch(Dispatchers.Main) {
+                        Toast.makeText(this@RikkaHubApp, l10n(
+                            "酒馆变量存在冲突，已保留两份并使用运行时值。请导出备份检查 vars.json 的 legacyConflicts。",
+                            "Conflicting Tavern variables: using runtime values. Export a backup to review both copies in vars.json (legacyConflicts).",
+                        ), Toast.LENGTH_LONG).show()
+                    }
+                }
             }.onFailure {
                 Log.e(TAG, "initTavernRuntime failed", it)
             }
@@ -269,7 +280,7 @@ class RikkaHubApp : Application() {
             runCatching {
                 val settings = get<SettingsStore>().settingsFlowRaw.first()
                 if (settings.proactiveMessageSetting.enabled) {
-                    me.rerere.rikkahub.data.service.ProactiveMessageService.scheduleNext(
+                    me.rerere.rikkahub.data.service.ProactiveMessageService.restoreSchedule(
                         this@RikkaHubApp,
                         settings.proactiveMessageSetting
                     )

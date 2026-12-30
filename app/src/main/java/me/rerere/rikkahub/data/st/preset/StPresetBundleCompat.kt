@@ -10,11 +10,8 @@ import kotlinx.serialization.json.intOrNull
 import me.rerere.ai.core.MessageRole
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.export.SillyTavernRegexImporter
-import me.rerere.rikkahub.data.model.AssistantRegex
 import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.PromptInjection
-import me.rerere.rikkahub.data.model.RegexGroup
-import me.rerere.rikkahub.data.model.RegexGroupSource
 
 /**
  * 最小等价实现（等待 data/export 正式 PresetImportBundle 交付后替换）：
@@ -23,7 +20,8 @@ import me.rerere.rikkahub.data.model.RegexGroupSource
 internal data class StPresetBundleCompat(
     val name: String,
     val injections: List<PromptInjection.ModeInjection>,
-    val regexScripts: List<AssistantRegex>,
+    val regexScripts: PresetRegexImport?,
+    val rawPreset: JsonObject?,
 )
 
 private val stPresetJson = Json {
@@ -42,6 +40,7 @@ internal fun parseStPresetBundleCompat(json: String, fileName: String?): StPrese
         val content = str(prompt["content"]).orEmpty()
         if (content.isBlank()) return@mapNotNull null
         PromptInjection.ModeInjection(
+            presetGroup = name,
             name = str(prompt["name"]).orEmpty(),
             enabled = bool(prompt["enabled"]) ?: true,
             position = if ((int(prompt["injection_position"]) ?: 0) == 1) {
@@ -58,8 +57,12 @@ internal fun parseStPresetBundleCompat(json: String, fileName: String?): StPrese
             },
         )
     }
-    val regexScripts = SillyTavernRegexImporter.parseFromPreset(json)
-    return StPresetBundleCompat(name = name, injections = injections, regexScripts = regexScripts)
+    return StPresetBundleCompat(
+        name = name,
+        injections = injections,
+        regexScripts = SillyTavernRegexImporter.parsePresetUpdate(root),
+        rawPreset = root.takeIf { prompts != null },
+    )
 }
 
 /** 把预设落到设置上：注入追加，正则按预设名收进 PRESET 分组（同名覆盖）。 */
@@ -67,30 +70,9 @@ internal fun applyStPresetBundleCompat(
     current: Settings,
     bundle: StPresetBundleCompat,
 ): Pair<Settings, Int> {
-    var next = current.copy(modeInjections = current.modeInjections + bundle.injections)
-    var addedRegex = 0
-    if (bundle.regexScripts.isNotEmpty()) {
-        val existing = next.regexGroups.firstOrNull {
-            it.source == RegexGroupSource.PRESET && it.name == bundle.name
-        }
-        next = next.copy(
-            regexGroups = if (existing != null) {
-                next.regexGroups.map {
-                    if (it.id == existing.id) it.copy(regexes = bundle.regexScripts) else it
-                }
-            } else {
-                next.regexGroups + RegexGroup(
-                    name = bundle.name,
-                    source = RegexGroupSource.PRESET,
-                    // 导入的预设默认总开关关闭，用户确认后再开
-                    enabled = false,
-                    regexes = bundle.regexScripts,
-                )
-            },
-        )
-        addedRegex = bundle.regexScripts.size
-    }
-    return next to addedRegex
+    val next = current.copy(modeInjections = current.modeInjections + bundle.injections)
+        .withPresetRegexImport(bundle.name, bundle.regexScripts)
+    return next to bundle.regexScripts?.rules.orEmpty().size
 }
 
 private fun str(element: kotlinx.serialization.json.JsonElement?): String? =

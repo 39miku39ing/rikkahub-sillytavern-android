@@ -1,5 +1,22 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import me.rerere.rikkahub.ui.theme.LocalDarkMode
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
+import me.rerere.rikkahub.ui.theme.liquidGlassPressScale
+import me.rerere.rikkahub.ui.theme.vibrancyFill
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
@@ -37,6 +54,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -78,6 +96,11 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.countExtensions
+import me.rerere.rikkahub.data.model.selectPrompts
+import me.rerere.rikkahub.data.skills.SkillManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.ui.ExtensionSelector
@@ -104,7 +127,7 @@ internal fun FilesPicker(
     chatModel: Model?,
     state: ChatInputState,
     mcpManager: McpManager,
-    onCompressContext: (additionalPrompt: String, targetTokens: Int, keepRecentMessages: Int) -> Job,
+    onCompressContext: (additionalPrompt: String, targetTokens: Int, keepRecentMessages: Int, createBackup: Boolean) -> Job,
     onUpdateAssistant: (Assistant) -> Unit,
     onUpdateWorkspaceCwd: (String?) -> Unit,
     showCompressDialog: Boolean,
@@ -175,38 +198,71 @@ internal fun FilesPicker(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                val isGlass = LocalMaterialMode.current.isGlass
+                val dark = LocalDarkMode.current
                 AttachmentGrid(
                     actions = buildList {
-                        add(AttachmentAction(HugeIcons.Camera01, R.string.take_picture, onTakePic))
-                        add(AttachmentAction(HugeIcons.Image02, R.string.photo, onPickImage))
-                        add(AttachmentAction(HugeIcons.PaintBoard, R.string.sketch, onSketch))
+                        add(AttachmentAction(HugeIcons.Camera01, R.string.take_picture, Color(0xFF007AFF), onTakePic))
+                        add(AttachmentAction(HugeIcons.Image02, R.string.photo, Color(0xFFAF52DE), onPickImage))
+                        add(AttachmentAction(HugeIcons.PaintBoard, R.string.sketch, Color(0xFFFF9500), onSketch))
                         if (provider != null && provider is ProviderSetting.Google) {
-                            add(AttachmentAction(HugeIcons.Video01, R.string.video, onPickVideo))
-                            add(AttachmentAction(HugeIcons.MusicNote03, R.string.audio, onPickAudio))
+                            add(AttachmentAction(HugeIcons.Video01, R.string.video, Color(0xFFFF2D55), onPickVideo))
+                            add(AttachmentAction(HugeIcons.MusicNote03, R.string.audio, Color(0xFFFF3B30), onPickAudio))
                         }
-                        add(AttachmentAction(HugeIcons.Files02, R.string.upload_file, onPickFile))
+                        add(AttachmentAction(HugeIcons.Files02, R.string.upload_file, Color(0xFF30B0C7), onPickFile))
                         onStartVoiceMode?.let { start ->
-                            add(AttachmentAction(HugeIcons.Voice, R.string.chat_page_voice_title, start))
+                            add(AttachmentAction(HugeIcons.Voice, R.string.chat_page_voice_title, Color(0xFF34C759), start))
                         }
                     }
                 )
 
-                // 分段列表：各项按显示条件依次占位，首尾项才有大圆角
+                // 分段列表：液态玻璃模式下改为 L2 单层通透分组容器（0 额外 Haze，直接复用外层真液态玻璃折射）
                 val showWorkspace = workspaces.isNotEmpty()
                 val showMcp = settings.mcpServers.isNotEmpty()
                 // 2 固定项 = 扩展 + 压缩，另有酒馆开关与插件入口两个本地固定项
                 val itemCount = 4 + listOf(showWorkspace, showWorkspace && showCwd, showMcp).count { it }
                 var itemIndex = 0
+                val glassGroupShape = RoundedCornerShape(22.dp)
+                val glassDividerColor = if (dark) Color.White.copy(alpha = 0.10f) else Color(0xFF0A1E38).copy(alpha = 0.08f)
+                val listContainerModifier = if (isGlass) {
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(glassGroupShape)
+                        .background(
+                            if (dark) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.24f),
+                            glassGroupShape,
+                        )
+                        .border(
+                            width = 0.5.dp,
+                            brush = Brush.verticalGradient(
+                                0f to Color.White.copy(alpha = if (dark) 0.22f else 0.72f),
+                                1f to if (dark) Color.White.copy(alpha = 0.05f) else Color(0xFF0A1E38).copy(alpha = 0.08f),
+                            ),
+                            shape = glassGroupShape,
+                        )
+                } else {
+                    Modifier.fillMaxWidth()
+                }
+                val glassItemColors = if (isGlass) {
+                    ListItemDefaults.segmentedColors(
+                        containerColor = Color.Transparent,
+                    )
+                } else {
+                    ListItemDefaults.segmentedColors()
+                }
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+                    modifier = listContainerModifier,
+                    verticalArrangement = Arrangement.spacedBy(if (isGlass) 0.dp else ListItemDefaults.SegmentedGap),
                 ) {
                     if (showWorkspace) {
                         WorkspacePickerListItem(
                             assistant = assistant,
                             workspaces = workspaces,
                             shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
+                            colors = glassItemColors,
+                            isGlass = isGlass,
                             onUpdateAssistant = onUpdateAssistant,
                             onNavigateToDetail = { id ->
                                 onDismiss()
@@ -221,15 +277,25 @@ internal fun FilesPicker(
                                 navController.navigate(Screen.Workspaces)
                             },
                         )
+                        if (isGlass) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 56.dp, end = 14.dp),
+                                thickness = 0.5.dp,
+                                color = glassDividerColor,
+                            )
+                        }
 
                         // Workspace CWD
                         if (showCwd) {
                             SegmentedListItem(
                                 onClick = { showCwdSheet = true },
                                 shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
+                                colors = glassItemColors,
                                 leadingContent = {
-                                    Icon(
-                                        imageVector = HugeIcons.Folder01,
+                                    FilesPickerRowIcon(
+                                        icon = HugeIcons.Folder01,
+                                        tint = Color(0xFF007AFF),
+                                        isGlass = isGlass,
                                         contentDescription = stringResource(R.string.workspace_cwd_select_directory),
                                     )
                                 },
@@ -244,6 +310,13 @@ internal fun FilesPicker(
                                     overflow = TextOverflow.StartEllipsis,
                                 )
                             }
+                            if (isGlass) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(start = 56.dp, end = 14.dp),
+                                    thickness = 0.5.dp,
+                                    color = glassDividerColor,
+                                )
+                            }
                         }
                     }
 
@@ -255,46 +328,69 @@ internal fun FilesPicker(
                             shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
                             onClick = { page = FilesPickerPage.MCP },
                         )
+                        if (isGlass) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(start = 56.dp, end = 14.dp),
+                                thickness = 0.5.dp,
+                                color = glassDividerColor,
+                            )
+                        }
                     }
 
-                    // Extensions (Quick Messages + Prompt Injections + Skills)
-                    // 会话级绑定开启时统计会话上的数量
-                    val byConversation = settings.huadengSettings.enableConversationPromptBinding
-                    val modeAndLorebookCount = if (byConversation) {
-                        conversation.modeInjectionIds.size + conversation.lorebookIds.size
-                    } else {
-                        assistant.modeInjectionIds.size + assistant.lorebookIds.size
+                    val skillManager: SkillManager = koinInject()
+                    val skillNames by produceState<Set<String>>(emptySet(), skillManager, assistant.enabledSkills.isEmpty()) {
+                        value = if (assistant.enabledSkills.isEmpty()) emptySet() else withContext(Dispatchers.IO) {
+                            skillManager.listSkills().mapTo(mutableSetOf()) { it.enableKey }
+                        }
                     }
-                    val activeCount =
-                        assistant.quickMessageIds.size +
-                            modeAndLorebookCount +
-                            assistant.enabledSkills.size
+                    val counts = settings.selectPrompts(
+                        assistant, conversation.modeInjectionIds, conversation.lorebookIds,
+                    ).countExtensions(assistant, settings.quickMessages, skillNames)
                     SegmentedListItem(
                         onClick = { page = FilesPickerPage.EXTENSIONS },
                         shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
+                        colors = glassItemColors,
                         leadingContent = {
-                            Icon(
-                                imageVector = HugeIcons.Package,
-                                contentDescription = null,
+                            FilesPickerRowIcon(
+                                icon = HugeIcons.Package,
+                                tint = Color(0xFF5856D6),
+                                isGlass = isGlass,
+                            )
+                        },
+                        supportingContent = {
+                            Text(
+                                "${stringResource(R.string.extension_selector_tab_quick_messages)} ${counts.quickMessages} · " +
+                                    "${stringResource(R.string.extension_selector_tab_mode_injections)} ${counts.modes} · " +
+                                    "${stringResource(R.string.extension_selector_tab_lorebooks)} ${counts.books} · " +
+                                    "${stringResource(R.string.extension_selector_tab_skills)} ${counts.skills}",
                             )
                         },
                         trailingContent = {
-                            if (activeCount > 0) {
-                                CountBadge(count = activeCount)
+                            if (counts.total > 0) {
+                                CountBadge(count = counts.total)
                             }
                         },
                     ) {
                         Text(stringResource(R.string.assistant_page_tab_extensions))
+                    }
+                    if (isGlass) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = 56.dp, end = 14.dp),
+                            thickness = 0.5.dp,
+                            color = glassDividerColor,
+                        )
                     }
 
                     // Compress History Button
                     SegmentedListItem(
                         onClick = { onShowCompressDialogChange(true) },
                         shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
+                        colors = glassItemColors,
                         leadingContent = {
-                            Icon(
-                                imageVector = HugeIcons.Package01,
-                                contentDescription = null,
+                            FilesPickerRowIcon(
+                                icon = HugeIcons.Package01,
+                                tint = Color(0xFFFF9500),
+                                isGlass = isGlass,
                             )
                         },
                         trailingContent = {
@@ -308,6 +404,13 @@ internal fun FilesPicker(
                         },
                     ) {
                         Text(stringResource(R.string.chat_page_compress_context))
+                    }
+                    if (isGlass) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = 56.dp, end = 14.dp),
+                            thickness = 0.5.dp,
+                            color = glassDividerColor,
+                        )
                     }
 
                     // 酒馆模式快捷开关：在发送栏就地切换，省去进设置页的往返
@@ -326,9 +429,12 @@ internal fun FilesPicker(
                             )
                         },
                         shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
+                        colors = glassItemColors,
                         leadingContent = {
-                            Icon(
-                                imageVector = HugeIcons.Book02,
+                            FilesPickerRowIcon(
+                                icon = HugeIcons.Book02,
+                                tint = Color(0xFFAF52DE),
+                                isGlass = isGlass,
                                 contentDescription = stringResource(R.string.tavern_quick_toggle),
                             )
                         },
@@ -338,6 +444,13 @@ internal fun FilesPicker(
                     ) {
                         Text(stringResource(R.string.tavern_quick_toggle))
                     }
+                    if (isGlass) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = 56.dp, end = 14.dp),
+                            thickness = 0.5.dp,
+                            color = glassDividerColor,
+                        )
+                    }
 
                     // 插件管理入口
                     SegmentedListItem(
@@ -346,8 +459,13 @@ internal fun FilesPicker(
                             navController.navigate(Screen.Plugins)
                         },
                         shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
+                        colors = glassItemColors,
                         leadingContent = {
-                            Icon(imageVector = HugeIcons.Puzzle, contentDescription = null)
+                            FilesPickerRowIcon(
+                                icon = HugeIcons.Puzzle,
+                                tint = Color(0xFF34C759),
+                                isGlass = isGlass,
+                            )
                         },
                         trailingContent = {
                             Icon(HugeIcons.ArrowRight01, contentDescription = null)
@@ -376,9 +494,7 @@ internal fun FilesPicker(
         CompressContextDialog(onDismiss = {
             onShowCompressDialogChange(false)
             onDismiss()
-        }, onConfirm = { additionalPrompt, targetTokens, keepRecentMessages ->
-            onCompressContext(additionalPrompt, targetTokens, keepRecentMessages)
-        })
+        }, onConfirm = onCompressContext)
     }
 }
 
@@ -387,6 +503,8 @@ private fun WorkspacePickerListItem(
     assistant: Assistant,
     workspaces: List<WorkspaceEntity>,
     shapes: ListItemShapes,
+    colors: androidx.compose.material3.ListItemColors,
+    isGlass: Boolean,
     onUpdateAssistant: (Assistant) -> Unit,
     onNavigateToDetail: (String) -> Unit,
     onNavigateToTerminal: (String) -> Unit,
@@ -400,10 +518,12 @@ private fun WorkspacePickerListItem(
     SegmentedListItem(
         onClick = { showSheet = true },
         shapes = shapes,
+        colors = colors,
         leadingContent = {
-            Icon(
-                imageVector = HugeIcons.Codesandbox,
-                contentDescription = null,
+            FilesPickerRowIcon(
+                icon = HugeIcons.Codesandbox,
+                tint = Color(0xFF007AFF),
+                isGlass = isGlass,
             )
         },
         supportingContent = {
@@ -522,8 +642,39 @@ private fun ExtensionPickerPage(
 private class AttachmentAction(
     val icon: ImageVector,
     @param:StringRes val label: Int,
+    val accent: Color,
     val onClick: () -> Unit,
 )
+
+@Composable
+private fun FilesPickerRowIcon(
+    icon: ImageVector,
+    tint: Color,
+    isGlass: Boolean,
+    contentDescription: String? = null,
+) {
+    if (isGlass) {
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(tint),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = Color.White,
+                modifier = Modifier.size(17.dp),
+            )
+        }
+    } else {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+        )
+    }
+}
 
 // 附件入口：一行最多四个，再多就均分成两行
 @Composable
@@ -534,12 +685,12 @@ private fun AttachmentGrid(
     val perRow = if (actions.size <= 4) actions.size else (actions.size + 1) / 2
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         actions.chunked(perRow).fastForEach { row ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 row.fastForEach { action ->
                     AttachmentTile(
@@ -557,6 +708,62 @@ private fun AttachmentTile(
     action: AttachmentAction,
     modifier: Modifier = Modifier,
 ) {
+    val isGlass = LocalMaterialMode.current.isGlass
+    if (isGlass) {
+        val dark = LocalDarkMode.current
+        val interactionSource = remember { MutableInteractionSource() }
+        val tileShape = RoundedCornerShape(22.dp)
+        val tileBg = if (dark) Color.White.copy(alpha = 0.09f) else Color.White.copy(alpha = 0.24f)
+        val borderBrush = Brush.verticalGradient(
+            0f to Color.White.copy(alpha = if (dark) 0.24f else 0.78f),
+            1f to if (dark) Color.White.copy(alpha = 0.05f) else Color(0xFF0A1E38).copy(alpha = 0.09f),
+        )
+        Box(
+            modifier = modifier
+                .heightIn(min = 86.dp)
+                .liquidGlassPressScale(interactionSource, pressedScale = 0.94f)
+                .clip(tileShape)
+                .background(tileBg, tileShape)
+                .border(BorderStroke(0.5.dp, borderBrush), tileShape)
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    onClick = action.onClick,
+                )
+                .padding(horizontal = 8.dp, vertical = 14.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(action.accent.copy(alpha = if (dark) 0.22f else 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = action.icon,
+                        contentDescription = null,
+                        tint = if (dark) action.accent.copy(alpha = 0.95f) else action.accent,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+                Text(
+                    text = stringResource(action.label),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.labelMedium,
+                    autoSize = TextAutoSize.StepBased(minFontSize = 11.sp, maxFontSize = 13.sp),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        return
+    }
     FilledTonalButton(
         onClick = action.onClick,
         // 按下时圆角收紧
@@ -604,11 +811,11 @@ internal fun CountBadge(count: Int) {
 private fun AttachmentGridPreview() {
     AttachmentGrid(
         actions = listOf(
-            AttachmentAction(HugeIcons.Camera01, R.string.take_picture) {},
-            AttachmentAction(HugeIcons.Image02, R.string.photo) {},
-            AttachmentAction(HugeIcons.Video01, R.string.video) {},
-            AttachmentAction(HugeIcons.MusicNote03, R.string.audio) {},
-            AttachmentAction(HugeIcons.Files02, R.string.upload_file) {},
+            AttachmentAction(HugeIcons.Camera01, R.string.take_picture, Color(0xFF007AFF)) {},
+            AttachmentAction(HugeIcons.Image02, R.string.photo, Color(0xFFAF52DE)) {},
+            AttachmentAction(HugeIcons.Video01, R.string.video, Color(0xFFFF2D55)) {},
+            AttachmentAction(HugeIcons.MusicNote03, R.string.audio, Color(0xFFFF3B30)) {},
+            AttachmentAction(HugeIcons.Files02, R.string.upload_file, Color(0xFF30B0C7)) {},
         ),
         modifier = Modifier.padding(16.dp),
     )

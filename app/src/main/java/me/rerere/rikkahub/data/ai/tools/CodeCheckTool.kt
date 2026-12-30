@@ -1,10 +1,7 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import android.content.Context
-import com.chaquo.python.Python
-import com.chaquo.python.android.AndroidPlatform
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -88,18 +85,12 @@ internal fun buildCodeCheckTool(context: Context): Tool = Tool(
         val language = obj["language"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
         val action = obj["action"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: "check"
 
-        val raw = runBlocking {
-            withContext(Dispatchers.IO) {
+        val raw = withContext(Dispatchers.IO) {
                 val executor = Executors.newSingleThreadExecutor()
                 try {
-                    // Chaquopy 要求在主线程序列化启动
-                    if (!Python.isStarted()) {
-                        withContext(Dispatchers.Main) {
-                            Python.start(AndroidPlatform(context))
-                        }
-                    }
+                    val py = pythonForTools(context)
                     val future = executor.submit<String> {
-                        val module = Python.getInstance().getModule("codecheck")
+                        val module = py.getModule("codecheck")
                         when (action) {
                             "lex" -> module.callAttr(
                                 "lex", code, filename ?: "", language ?: "",
@@ -111,12 +102,13 @@ internal fun buildCodeCheckTool(context: Context): Tool = Tool(
                         }
                     }
                     future.get(CODE_CHECK_TIMEOUT_SEC.toLong(), TimeUnit.SECONDS)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     """{"error":"${e.message?.replace("\"", "'") ?: "unknown"}"}"""
                 } finally {
                     executor.shutdown()
                 }
-            }
         }
 
         listOf(UIMessagePart.Text(raw))

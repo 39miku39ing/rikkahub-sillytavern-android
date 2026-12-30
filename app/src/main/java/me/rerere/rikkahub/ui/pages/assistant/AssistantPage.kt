@@ -60,6 +60,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEach
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
@@ -79,6 +80,8 @@ import me.rerere.rikkahub.ui.hooks.EditStateContent
 import me.rerere.rikkahub.ui.hooks.heroAnimation
 import me.rerere.rikkahub.ui.hooks.useEditState
 import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantImporter
+import me.rerere.rikkahub.ui.pages.extensions.extensionCardFill
+import me.rerere.rikkahub.ui.pages.extensions.extensionCardGlass
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.ui.components.RikkaConfirmDialog
 import org.koin.androidx.compose.koinViewModel
@@ -393,7 +396,11 @@ private fun AssistantCreationSheet(
                     modifier = Modifier.fillMaxWidth()
                 )
 
+                val isImportingCard by vm.isImportingCard.collectAsStateWithLifecycle()
                 AssistantImporter(
+                    importScope = vm.viewModelScope,
+                    externalLoading = isImportingCard,
+                    onLoadingChange = vm::setImportingCard,
                     onImport = { result ->
                         // 助手与世界书一起落库。
                         //
@@ -443,11 +450,11 @@ private fun AssistantItem(
     onDelete: () -> Unit,
 ) {
     Card(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().extensionCardGlass(),
         onClick = onEdit,
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
-            containerColor = CustomColors.listItemColors.containerColor
+            containerColor = CustomColors.listItemColors.containerColor.extensionCardFill()
         )
     ) {
         Row(

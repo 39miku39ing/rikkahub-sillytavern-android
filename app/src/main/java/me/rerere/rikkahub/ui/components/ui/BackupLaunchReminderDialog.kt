@@ -24,9 +24,6 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.DatabaseRestore
 import me.rerere.rikkahub.R
 
-/** 每启动这么多次提醒一次备份 */
-const val BACKUP_REMINDER_LAUNCH_INTERVAL = 15
-
 /**
  * 启动次数触发的备份提醒。
  *

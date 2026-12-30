@@ -1,0 +1,19 @@
+# Liquid Glass, Navigation 3 Overlay, Haze 2.0 & Markdown hot paths for Release/glassRelease AOT
+Lme/rerere/rikkahub/ui/theme/LiquidGlassKt;
+HSPLme/rerere/rikkahub/ui/theme/LiquidGlassKt**;->**(**)**
+Lme/rerere/rikkahub/ui/theme/LiquidGlassPressScaleElement;
+HPLme/rerere/rikkahub/ui/theme/LiquidGlassPressScale**;->**(**)**
+Lme/rerere/rikkahub/ui/theme/PreBlurredBackdropKt;
+HPLme/rerere/rikkahub/ui/theme/PreBlurredBackdropKt**;->**(**)**
+Lme/rerere/rikkahub/ui/components/message/TavernNativeHudKt;
+HPLme/rerere/rikkahub/ui/components/message/TavernNativeHudKt**;->**(**)**
+Lme/rerere/rikkahub/RouteActivity;
+HSPLme/rerere/rikkahub/RouteActivity**;->**(**)**
+Lme/rerere/rikkahub/FullScreenOverlayScene;
+HPLme/rerere/rikkahub/FullScreenOverlayScene**;->**(**)**
+Lme/rerere/rikkahub/KeepChatOverlaySceneStrategy;
+HPLme/rerere/rikkahub/KeepChatOverlaySceneStrategy**;->**(**)**
+Ldev/chrisbanes/haze/**;
+HPLdev/chrisbanes/haze/**;->**(**)**
+Lme/rerere/ui/markdown/**;
+HPLme/rerere/ui/markdown/**;->**(**)**

@@ -23,7 +23,35 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.Velocity
+import kotlin.math.roundToInt
+import me.rerere.hugeicons.stroke.BookOpen02
+import me.rerere.rikkahub.ui.theme.GlassTier
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -51,9 +79,11 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.FloatState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,6 +97,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -77,6 +108,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ui.toast.ToastType
+import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Job
@@ -97,6 +129,8 @@ import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.service.greetingChoices
 import me.rerere.ai.core.MessageRole
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -104,14 +138,21 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.model.getAssistantOf
+import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.ui.theme.LiquidGlassOrbButton
+import me.rerere.rikkahub.ui.theme.LocalBackdropOnlyHazeState
+import me.rerere.rikkahub.ui.theme.LocalHazeState
 import me.rerere.rikkahub.ui.theme.LocalMaterialMode
 import me.rerere.rikkahub.ui.theme.hasMaterialBorder
+import me.rerere.rikkahub.ui.theme.iosLiquidGlass
+import me.rerere.rikkahub.ui.theme.isGlass
+import me.rerere.rikkahub.ui.theme.liquidGlassPressScale
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.datastore.resolveEffectivePersona
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkahub.data.datastore.getSelectedTTSProvider
-import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.FrontendCardMode
@@ -127,6 +168,7 @@ import me.rerere.rikkahub.data.st.runtime.buildWorldNamesJson
 import me.rerere.rikkahub.data.st.script.StSlashExecutor
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.service.ChatError
+import me.rerere.rikkahub.service.interruptedReply
 import me.rerere.rikkahub.service.VoiceCallService
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.ai.ChatInput
@@ -135,13 +177,17 @@ import me.rerere.rikkahub.ui.components.message.ChatMessageCopySheet
 import me.rerere.rikkahub.ui.components.message.LanguageSelectionDialog
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
+import me.rerere.rikkahub.ui.components.richtext.HAZE_Z_BACKGROUND
+import me.rerere.rikkahub.ui.components.richtext.LocalScopedWebViewPresence
+import me.rerere.rikkahub.ui.components.richtext.ScopedWebViewPresenceCounter
+import me.rerere.rikkahub.ui.components.richtext.isCurrentScopeWebViewActive
 import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
 import me.rerere.rikkahub.ui.components.richtext.findFencedHtmlDocument
 import me.rerere.rikkahub.ui.components.richtext.splitCardSegments
 import me.rerere.ui.webview.WebViewContentCache
 import me.rerere.rikkahub.ui.components.ai.FilesPicker
 import me.rerere.rikkahub.ui.components.ai.SearchMode
-import me.rerere.rikkahub.ui.components.ai.SlashVarOp
+import me.rerere.rikkahub.ui.components.ai.rerollPick
 import me.rerere.rikkahub.ui.components.ui.toComposeColor
 import me.rerere.rikkahub.ui.components.ai.applyMacroVarSlash
 import me.rerere.rikkahub.ui.components.ai.completion.WorkspaceCompletionProvider
@@ -155,7 +201,6 @@ import me.rerere.rikkahub.ui.context.Navigator
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.hooks.EditStateContent
 import me.rerere.rikkahub.ui.hooks.useEditState
-import me.rerere.rikkahub.utils.base64Decode
 import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.ai.ui.isEmptyInputMessage
 import androidx.compose.foundation.layout.Row
@@ -166,14 +211,51 @@ import org.koin.core.parameter.parametersOf
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.uuid.Uuid
 
+/** A streamed replacement owns only the unchanged, non-editing draft it started with. */
+internal fun ChatInputState.draftWriter(
+    write: (String) -> Unit = this::setMessageText,
+): ((String) -> Boolean)? {
+    if (isEditing()) return null
+    val version = draftVersion
+    var expected: String? = textContent.text.toString()
+    return { text ->
+        if (isEditing() || draftVersion != version || textContent.text.toString() != expected) {
+            expected = null
+            false
+        } else {
+            write(text)
+            expected = textContent.text.toString()
+            true
+        }
+    }
+}
+
+// 仅由事件协程读写，保留上一份不可变节点列表，不为每个流式片段拼接整段历史 ID。
+private class WebEventHistory {
+    var nodes: List<MessageNode>? = null
+    var loading = false
+}
+
 @Composable
-fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
+fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, messageId: Uuid? = null) {
     val vm: ChatVM = koinViewModel(
+        key = id.toString(),
         parameters = {
             parametersOf(id.toString())
         }
     )
-    val filesManager: FilesManager = koinInject()
+    androidx.compose.runtime.key(id) {
+        val opening by vm.chatOpening.collectAsStateWithLifecycle()
+        if (opening.canWrite) {
+            LoadedChatPage(vm, text, files, nodeId, messageId)
+        } else {
+            ChatOpeningContent(opening, vm::retryOpening)
+        }
+    }
+}
+
+@Composable
+private fun LoadedChatPage(vm: ChatVM, text: String?, files: List<Uri>, nodeId: Uuid?, messageId: Uuid?) {
     val navController = LocalNavController.current
     val scope = rememberCoroutineScope()
 
@@ -187,7 +269,9 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val context = LocalContext.current
 
     // 新会话发出首条消息前跟随抽屉选中的文件夹；等初始化落到真实助手后再判一次
-    val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = LocalContext.current as ComponentActivity)
+    val drawerOwner = androidx.activity.compose.LocalActivity.current as? ComponentActivity
+        ?: checkNotNull(androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner.current)
+    val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = drawerOwner)
     val selectedFolderId by drawerVm.selectedFolderId.collectAsStateWithLifecycle()
     LaunchedEffect(selectedFolderId, conversation.newConversation, conversation.assistantId) {
         vm.updateDraftFolder(selectedFolderId)
@@ -197,15 +281,22 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val webViewChat = remember(setting, conversation) { resolveFrontendCardMode(setting, conversation) }
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
-    // 玻璃/半透明材质下抽屉底色是半透明的，默认黑色 scrim 会从底下透出来毁掉玻璃感
-    val drawerScrimColor =
-        if (LocalMaterialMode.current.hasMaterialBorder) Color.Transparent
-        else DrawerDefaults.scrimColor
+    val drawerWidthPxState = remember { mutableFloatStateOf(0f) }
+    val chatHazeState = rememberHazeState()
+    val backdropOnlyHazeState = rememberHazeState()
+    val materialMode = LocalMaterialMode.current
+    // 液态玻璃模式使用 36% 暮色遮罩（Opus 5.5：防止抽屉打开时顶栏 ☰/✚ 在右侧玻璃边缘串扰）
+    val drawerScrimColor = when {
+        materialMode.isGlass -> Color.Black.copy(alpha = 0.36f)
+        materialMode.hasMaterialBorder -> Color.Transparent
+        else -> DrawerDefaults.scrimColor
+    }
     val softwareKeyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
 
-    // Handle back press when drawer is open
-    BackHandler(enabled = drawerState.isOpen) {
+    // Handle back press when drawer is open (only when ChatPage is the active top route, never intercept over OverlayScene)
+    val isChatTopActive = me.rerere.rikkahub.ui.theme.LocalSceneTopActive.current
+    BackHandler(enabled = drawerState.isOpen && isChatTopActive) {
         scope.launch {
             drawerState.close()
         }
@@ -232,62 +323,26 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
 
     val startVoiceMode = rememberVoiceModeStarter(vm, setting)
 
-    val inputState = vm.inputState
+    val drafts = androidx.lifecycle.viewmodel.compose.viewModel<ChatDrafts>(viewModelStoreOwner = drawerOwner)
+    val inputState = remember(vm, drafts) { vm.openDraft(drafts) }
 
     // 初始化输入状态（处理传入的 files 和 text 参数）
-    LaunchedEffect(files, text) {
-        if (files.isNotEmpty()) {
-            val localFiles = filesManager.createChatFilesByContents(files)
-            val contentTypes = files.mapNotNull { file ->
-                filesManager.getFileMimeType(file)
-            }
-            val parts = buildList {
-                localFiles.forEachIndexed { index, file ->
-                    val type = contentTypes.getOrNull(index)
-                    if (type?.startsWith("image/") == true) {
-                        add(UIMessagePart.Image(url = file.toString()))
-                    } else if (type?.startsWith("video/") == true) {
-                        add(UIMessagePart.Video(url = file.toString()))
-                    } else if (type?.startsWith("audio/") == true) {
-                        add(UIMessagePart.Audio(url = file.toString()))
-                    }
-                }
-            }
-            inputState.messageContent = parts
-        }
-        text?.base64Decode()?.let { decodedText ->
-            if (decodedText.isNotEmpty()) {
-                inputState.setMessageText(decodedText)
-            }
-        }
+    LaunchedEffect(vm, files, text) {
+        vm.initializeSharedInput(text, files)
     }
 
-    val chatListState = rememberLazyListState()
-    LaunchedEffect(nodeId, conversation.messageNodes.size) {
-        if (!vm.chatListInitialized && conversation.messageNodes.isNotEmpty()) {
-            if (nodeId != null) {
-                val index = conversation.messageNodes.indexOfFirst { it.id == nodeId }
-                if (index >= 0) {
-                    chatListState.scrollToItem(index)
-                }
-            } else {
-                chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
-            }
-            vm.chatListInitialized = true
-        }
-    }
+    val chatListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = if (nodeId == null) conversation.messageNodes.size else 0,
+    )
 
     // 开场白选择器：新对话且有多条开场白时自动弹出
-    var showGreetingPicker by rememberSaveable { mutableStateOf(false) }
-    var greetingPicked by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(conversation.newConversation, setting.assistants, setting.assistantId) {
+    var showGreetingPicker by rememberSaveable(conversation.id) { mutableStateOf(false) }
+    var greetingPicked by rememberSaveable(conversation.id) { mutableStateOf(false) }
+    LaunchedEffect(conversation.id, conversation.newConversation, setting.assistants, setting.assistantId) {
         if (conversation.newConversation && !greetingPicked) {
             val assistant = setting.getAssistantById(conversation.assistantId)
                 ?: setting.getCurrentAssistant()
-            val tav = assistant?.tavernData
-            val allGreetings = listOfNotNull(tav?.firstMessage?.takeIf { it.isNotBlank() }) +
-                (tav?.alternateGreetings?.filter { it.isNotBlank() } ?: emptyList())
-            if (allGreetings.size > 1) {
+            if (assistant.greetingChoices().size > 1) {
                 showGreetingPicker = true
             }
         }
@@ -296,72 +351,106 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     if (showGreetingPicker && !greetingPicked) {
         val assistant = setting.getAssistantById(conversation.assistantId)
             ?: setting.getCurrentAssistant()
-        val tav = assistant?.tavernData
-        val allGreetings = listOfNotNull(tav?.firstMessage?.takeIf { it.isNotBlank() }) +
-            (tav?.alternateGreetings?.filter { it.isNotBlank() } ?: emptyList())
-
+        val allGreetings = assistant.greetingChoices()
+        val expectedNodes = remember(conversation.id) { conversation.messageNodes }
+        val defaultGreeting = assistant.presetMessages.firstOrNull { it.role == me.rerere.ai.core.MessageRole.ASSISTANT }
+            ?.toText()?.takeIf { it.isNotBlank() } ?: allGreetings.firstOrNull()
+        fun confirmGreeting(greeting: String?) {
+            if (greetingPicked) return
+            greetingPicked = true
+            showGreetingPicker = false
+            if (greeting != null) vm.selectDraftGreeting(expectedNodes, greeting)
+        }
         GreetingPickerDialog(
             greetings = allGreetings,
-            currentGreeting = assistant?.presetMessages
-                ?.firstOrNull { it.role == me.rerere.ai.core.MessageRole.ASSISTANT }
-                ?.toText() ?: "",
-            onSelect = { greeting ->
-                scope.launch {
-                    // 开场白里的宏（{{user}} 等）在此替换，避免界面显示原文
-                    val processed = assistant?.let {
-                        me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
-                            .substituteGreetingMacros(context, setting, it, greeting)
-                    } ?: greeting
-                    val updatedAssistant = assistant?.copy(
-                        presetMessages = listOf(UIMessage.assistant(processed))
-                    )
-                    if (updatedAssistant != null) {
-                        val newConv = conversation.copy(
-                            messageNodes = listOf()
-                        ).updateCurrentMessages(updatedAssistant.presetMessages)
-                        vm.updateConversation(newConv)
-                    }
-                }
-                greetingPicked = true
-                showGreetingPicker = false
-            },
-            onDismiss = {
-                greetingPicked = true
-                showGreetingPicker = false
-            },
+            currentGreeting = defaultGreeting.orEmpty(),
+            onSelect = ::confirmGreeting,
+            onDismiss = { confirmGreeting(defaultGreeting) },
         )
     }
 
+    // 与 AssistantBackground 五个真实绘制分支完全对齐（含 effectiveAmoled = darkMode && amoledDarkMode）：
+    // 仅当底层确实渲染了壁纸/立绘/渐变/极光，且本页确实已将 AssistantBackground 挂到 backdropOnlyHazeState 时，
+    // 才暴露 LocalBackdropOnlyHazeState；避免其它页存在 WebView 时全局 Sheet 在当前纯原生聊天页采到未挂载的空源！
+    val amoledDarkMode by me.rerere.rikkahub.ui.hooks.rememberAmoledDarkMode()
+    val effectiveAmoled = me.rerere.rikkahub.ui.theme.LocalDarkMode.current && amoledDarkMode
+    val currentAssistantForBackdrop = setting.getCurrentAssistant()
+    val isGlassChatMode = me.rerere.rikkahub.ui.theme.LocalMaterialMode.current.isGlass
+    val hasBackdropSource = setting.displaySetting.chatBackgroundImagePath.isNotBlank() ||
+        (isGlassChatMode && setting.displaySetting.visualNovelMode &&
+            (currentAssistantForBackdrop.background != null || currentAssistantForBackdrop.avatar is me.rerere.rikkahub.data.model.Avatar.Image)) ||
+        currentAssistantForBackdrop.useGradientBackground ||
+        currentAssistantForBackdrop.background != null ||
+        (isGlassChatMode && !effectiveAmoled && !hasEffectiveChatBackgroundColor(setting))
+
+    val chatWebViewPresence = remember { ScopedWebViewPresenceCounter() }
+    val backdropOnlyMounted = webViewChat || chatWebViewPresence.active
+    val latestStartVoiceMode by rememberUpdatedState(startVoiceMode)
+    val latestSetting by rememberUpdatedState(setting)
+    val latestNodeId by rememberUpdatedState(nodeId)
+    val latestMessageId by rememberUpdatedState(messageId)
+    val latestConversation by rememberUpdatedState(conversation)
+    val latestLoadingJob by rememberUpdatedState(loadingJob)
+    val latestProcessingStatus by rememberUpdatedState(processingStatus)
+    val latestAssistant by rememberUpdatedState(assistant)
+    val latestCurrentChatModel by rememberUpdatedState(currentChatModel)
+    val latestErrors by rememberUpdatedState(errors.filter {
+        it.retryWithoutSignatures == null || it.conversationId == conversation.id
+    })
+    val sharedChatContent = androidx.compose.runtime.remember {
+        androidx.compose.runtime.movableContentOf<Boolean> { big ->
+            ChatPageContent(
+                onStartVoiceMode = latestStartVoiceMode,
+                inputState = inputState,
+                loadingJob = latestLoadingJob,
+                processingStatus = latestProcessingStatus,
+                setting = latestSetting,
+                nodeId = latestNodeId,
+                messageId = latestMessageId,
+                conversation = latestConversation,
+                drawerState = drawerState,
+                drawerWidthPxState = drawerWidthPxState,
+                hazeState = chatHazeState,
+                backdropOnlyHazeState = backdropOnlyHazeState,
+                navController = navController,
+                vm = vm,
+                chatListState = chatListState,
+                assistant = latestAssistant,
+                currentChatModel = latestCurrentChatModel,
+                bigScreen = big,
+                errors = latestErrors,
+                onDismissError = { vm.dismissError(it) },
+                onClearAllErrors = { vm.clearAllErrors() },
+            )
+        }
+    }
+
+    val drawerLiveHaze by remember(drawerState) {
+        derivedStateOf {
+            drawerState.currentValue == DrawerValue.Open || drawerState.targetValue == DrawerValue.Open
+        }
+    }
+
+    CompositionLocalProvider(
+        LocalHazeState provides chatHazeState,
+        LocalBackdropOnlyHazeState provides if (hasBackdropSource && backdropOnlyMounted) backdropOnlyHazeState else null,
+        LocalScopedWebViewPresence provides chatWebViewPresence,
+    ) {
     when {
         isBigScreen -> {
             PermanentNavigationDrawer(
                 drawerContent = {
                     ChatDrawerContent(
                         navController = navController,
-                        current = conversation,
+                        currentConversationId = conversation.id,
+                        currentAssistantId = setting.getStoredAssistantOf(conversation).id,
                         vm = vm,
                         settings = setting,
+                        enableLiveHaze = true,
                     )
                 }
             ) {
-                ChatPageContent(
-                    onStartVoiceMode = startVoiceMode,
-                    inputState = inputState,
-                    loadingJob = loadingJob,
-                    processingStatus = processingStatus,
-                    setting = setting,
-                    conversation = conversation,
-                    drawerState = drawerState,
-                    navController = navController,
-                    vm = vm,
-                    chatListState = chatListState,
-                    assistant = assistant,
-                    currentChatModel = currentChatModel,
-                    bigScreen = true,
-                    errors = errors,
-                    onDismissError = { vm.dismissError(it) },
-                    onClearAllErrors = { vm.clearAllErrors() },
-                )
+                sharedChatContent(true)
             }
         }
 
@@ -371,39 +460,31 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                 scrimColor = drawerScrimColor,
                 gesturesEnabled = !webViewChat || drawerState.isOpen,
                 drawerContent = {
-                    ChatDrawerContent(
-                        navController = navController,
-                        current = conversation,
-                        vm = vm,
-                        settings = setting,
-                    )
+                    Box(
+                        modifier = Modifier.onSizeChanged { drawerWidthPxState.floatValue = it.width.toFloat() }
+                    ) {
+                        ChatDrawerContent(
+                            navController = navController,
+                            currentConversationId = conversation.id,
+                            currentAssistantId = setting.getStoredAssistantOf(conversation).id,
+                            vm = vm,
+                            settings = setting,
+                            enableLiveHaze = drawerLiveHaze,
+                        )
+                    }
                 }
             ) {
-                ChatPageContent(
-                    onStartVoiceMode = startVoiceMode,
-                    inputState = inputState,
-                    loadingJob = loadingJob,
-                    processingStatus = processingStatus,
-                    setting = setting,
-                    conversation = conversation,
-                    drawerState = drawerState,
-                    navController = navController,
-                    vm = vm,
-                    chatListState = chatListState,
-                    assistant = assistant,
-                    currentChatModel = currentChatModel,
-                    bigScreen = false,
-                    errors = errors,
-                    onDismissError = { vm.dismissError(it) },
-                    onClearAllErrors = { vm.clearAllErrors() },
-                )
+                sharedChatContent(false)
             }
         }
+    }
     }
 }
 
 @Composable
 private fun ChatPageContent(
+    nodeId: Uuid?,
+    messageId: Uuid?,
     onStartVoiceMode: () -> Unit,
     inputState: ChatInputState,
     loadingJob: Job?,
@@ -412,6 +493,9 @@ private fun ChatPageContent(
     bigScreen: Boolean,
     conversation: Conversation,
     drawerState: DrawerState,
+    drawerWidthPxState: FloatState? = null,
+    hazeState: HazeState,
+    backdropOnlyHazeState: HazeState,
     navController: Navigator,
     vm: ChatVM,
     chatListState: LazyListState,
@@ -424,10 +508,10 @@ private fun ChatPageContent(
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val context = LocalContext.current
+    val resources = LocalResources.current
     val workspaceRepository: WorkspaceRepository = koinInject()
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
-    val hazeState = rememberHazeState()
     var showFilesSheet by remember { mutableStateOf(false) }
     val attachmentPickerActions = rememberChatAttachmentPickerActions(
         inputState = inputState,
@@ -485,9 +569,11 @@ private fun ChatPageContent(
             // 同样不置空 supplier：切换会话/助手时新 entry 的绑定先于旧 entry 的清理
         }
     }
-    LaunchedEffect(tavernRuntimeEnabled, conversation.id, assistant.id) {
+    LaunchedEffect(tavernRuntimeEnabled, conversation.id, assistant.id, setting.init) {
         if (!tavernRuntimeEnabled) return@LaunchedEffect
         val appContext = context.applicationContext
+        // 新页面的回调先于 activeConversationId 发布。切换期间旧页面不能借用新 VM 写入。
+        val runtimeChatId = conversation.id.toString()
         TavernRuntimeManager.ensureStarted(appContext)
         TavernRuntimeManager.setActiveAssistantId(assistant.id.toString())
         TavernRuntimeManager.activeAssistantSupplier = {
@@ -496,7 +582,7 @@ private fun ChatPageContent(
         TavernRuntimeManager.chatJsonSupplier = {
             buildTavernChatJson(vm.conversation.value, vm.latestSettingsSnapshot())
         }
-        TavernRuntimeManager.chatUpdater = { json -> vm.applyRuntimeChatUpdates(json) }
+        TavernRuntimeManager.chatUpdater = { id, json -> id == runtimeChatId && vm.applyRuntimeChatUpdates(json) }
         TavernRuntimeManager.tavernScriptsSupplier = {
             buildTavernScriptsJson(vm.assistant.value, vm.latestSettingsSnapshot())
         }
@@ -532,8 +618,8 @@ private fun ChatPageContent(
         TavernRuntimeManager.lorebookRebinder = { scopeName, namesJson ->
             vm.rebindLorebooks(scopeName, namesJson)
         }
-        TavernRuntimeManager.chatInserter = { json -> vm.insertRuntimeChatMessages(json) }
-        TavernRuntimeManager.chatDeleter = { idsJson -> vm.deleteRuntimeChatMessages(idsJson) }
+        TavernRuntimeManager.chatInserter = { id, json -> id == runtimeChatId && vm.insertRuntimeChatMessages(json) }
+        TavernRuntimeManager.chatDeleter = { id, json -> id == runtimeChatId && vm.deleteRuntimeChatMessages(json) }
         TavernRuntimeManager.chatSaver = {
             vm.saveConversationAsync()
             true
@@ -570,46 +656,75 @@ private fun ChatPageContent(
             if (hadGeneration) vm.stopGeneration()
             hadGeneration
         }
-        if (!setting.init) TavernRuntimeManager.setActiveConversation(conversation.id.toString())
+        if (!setting.init) TavernRuntimeManager.setActiveConversation(runtimeChatId)
         TavernRuntimeManager.appendLog(
             "info",
             "[route] tavern bound conv=" + conversation.id + " assistant=" + assistant.id,
         )
     }
 
-    // 输入框里未被 ChatInput 内置命令命中的 / 文本走完整 StSlashExecutor
+    // 变量文件不可读或达到作用域上限时，不能让输入框崩溃，也不要把变量内容带入错误文案。
+    fun variableCommand(block: () -> String): String = try {
+        block()
+    } catch (e: Exception) {
+        "(slash error: ${e.javaClass.simpleName})"
+    }
+
+    // 输入框里未被 ChatInput 内置命令命中的 / 文本走完整 StSlashExecutor（放 IO 线程避免 /gen 等同步命令卡死主线程）
     fun runSlashScript(script: String) {
-        val host = buildChatSlashHost(currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation)
-        val result = runCatching { StSlashExecutor.execute(script.trim(), host) }
-            .getOrElse { e -> "(slash error: " + (e.message ?: e.javaClass.simpleName) + ")" }
-        if (result.isNotBlank()) toaster.show(result)
+        val trimmed = script.trim()
+        scope.launch {
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val host = buildChatSlashHost(currentContext.value, vm, currentToaster.value, currentInputState.value, openSlashConversation)
+                    StSlashExecutor.execute(trimmed, host)
+                }.getOrElse { e -> "(slash error: " + (e.message ?: e.javaClass.simpleName) + ")" }
+            }
+            if (result.isNotBlank()) toaster.show(result)
+        }
     }
 
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
 
-    Surface(
-        color = setting.displaySetting.chatBackgroundColor?.toComposeColor()
-            ?: MaterialTheme.colorScheme.background,
-        modifier = Modifier.fillMaxSize()
-    ) {
-        AssistantBackground(setting = setting, modifier = Modifier.hazeSource(hazeState))
-    val pluginManager: me.rerere.rikkahub.plugin.manager.PluginManager = koinInject()
-    val pluginList by pluginManager.plugins.collectAsStateWithLifecycle()
-    val pluginMessageActions = remember(pluginList) {
-        pluginList.filter { it.isEnabled }.flatMap { it.manifest.messageActions }
-    }
-
-    // WebView 工具条点按钮 → 原生菜单；处理完清空避免重复触发
-    var proxyMenu by remember { mutableStateOf<String?>(null) }
-    val pageScope = rememberCoroutineScope()
-    val chatAssistant = setting.getAssistantOf(conversation)
     // 对话兼容模式：整块消息区交给单个 WebView，标题栏与输入栏保持原生
     val frontendCardPreferredNow = remember(setting, conversation) {
         resolveFrontendCardMode(setting, conversation)
     }
-    var frontendScriptsJson by remember { mutableStateOf("[]") }
-    LaunchedEffect(frontendCardPreferredNow, pluginList) {
-        frontendScriptsJson = if (frontendCardPreferredNow) pluginManager.buildFrontendScriptsJson() else "[]"
+
+    Surface(
+        color = me.rerere.rikkahub.ui.theme.LocalChatBackground.current
+            ?: setting.displaySetting.chatBackgroundColor?.toComposeColor()
+            ?: MaterialTheme.colorScheme.background,
+        modifier = Modifier.fillMaxSize()
+    ) {
+        // 仅在本聊天页 WebView 活跃或前端卡兼容模式下才切至独立纯背景 hazeSource，避免被其它页 WebView 误伤；
+        // 显式指定 zIndex = HAZE_Z_BACKGROUND (0f)，保证消息层 (1f) 始终稳定合成在壁纸之上
+        val useBackdropOnlyHaze = isCurrentScopeWebViewActive() || frontendCardPreferredNow
+        AssistantBackground(
+            setting = setting,
+            modifier = if (useBackdropOnlyHaze) {
+                Modifier.hazeSource(backdropOnlyHazeState, zIndex = HAZE_Z_BACKGROUND)
+            } else {
+                Modifier.hazeSource(hazeState, zIndex = HAZE_Z_BACKGROUND)
+            },
+        )
+    val pluginManager: me.rerere.rikkahub.plugin.manager.PluginManager = koinInject()
+    val pluginList by pluginManager.plugins.collectAsStateWithLifecycle()
+    val chatAssistant = setting.getAssistantOf(conversation)
+    val activePlugins = remember(pluginList, chatAssistant.id) { pluginList.filter { it.isActiveFor(chatAssistant.id) } }
+    val pluginMessageActions = remember(activePlugins) { activePlugins.flatMap { it.manifest.messageActions } }
+
+    // WebView 工具条点按钮 → 原生菜单；处理完清空避免重复触发
+    var proxyMenu by remember { mutableStateOf<String?>(null) }
+    val pageScope = rememberCoroutineScope()
+    // PluginInfo.fileRevision 也参与比较，覆盖只改 JS/CSS、清单不变的刷新。
+    val frontendPlugins = remember(activePlugins) { activePlugins.filter { it.manifest.frontend != null } }
+    // 切换助手或停用脚本时立即丢弃旧内容，避免异步读文件期间向新页面注入上一张卡的脚本。
+    var frontendScriptsJson by remember(chatAssistant.id, frontendCardPreferredNow, frontendPlugins) { mutableStateOf("[]") }
+    LaunchedEffect(chatAssistant.id, frontendCardPreferredNow, frontendPlugins) {
+        if (frontendCardPreferredNow && frontendPlugins.isNotEmpty()) {
+            frontendScriptsJson = pluginManager.buildFrontendScriptsJson(chatAssistant.id)
+        }
     }
     var webActionIndex by remember { mutableStateOf<Int?>(null) }
     var webCopyMessage by remember { mutableStateOf<UIMessage?>(null) }
@@ -624,62 +739,102 @@ private fun ChatPageContent(
     var webScrollToMessageId by remember { mutableStateOf<String?>(null) }
 
     // WebView 模式下的展示用消息：与原生渲染同一套展示层转换
-    var displayMessages by remember { mutableStateOf(conversation.currentMessages) }
-    LaunchedEffect(conversation.currentMessages, frontendCardPreferredNow, loadingJob != null) {
-        displayMessages = conversation.currentMessages
-        displayMessages = if (!frontendCardPreferredNow) {
-            conversation.currentMessages
-        } else {
-            runCatching {
-                conversation.currentMessages.visualTransforms(
-                    transformers = listOf(
-                        me.rerere.rikkahub.data.ai.transformers.ThinkTagTransformer,
-                        me.rerere.rikkahub.data.ai.transformers.OutputTagCleanupTransformer,
-                    ) + if (loadingJob == null) listOf(
-                        me.rerere.rikkahub.data.ai.transformers.RegexVisualTransformer,
-                    ) else emptyList(),
-                    context = context,
-                    model = currentChatModel ?: me.rerere.ai.provider.Model(),
-                    assistant = setting.getAssistantOf(conversation),
-                    settings = setting,
-                    conversationId = conversation.id,
-                )
-            }.getOrDefault(conversation.currentMessages)
+    val nodes = conversation.messageNodes
+    val nowLoading = loadingJob != null
+    val rawMessages = remember(nodes) { conversation.currentMessages }
+    val pluginRegexes = me.rerere.rikkahub.plugin.runtime.PluginRegexRegistry.regexesFor(chatAssistant.id)
+    var displayMessages by remember(conversation.id, frontendCardPreferredNow, chatAssistant.id, pluginRegexes) {
+        mutableStateOf(rawMessages)
+    }
+    LaunchedEffect(
+        conversation.id, rawMessages, frontendCardPreferredNow, nowLoading, conversation.modeInjectionIds,
+        chatAssistant.id, pluginRegexes,
+        conversation.lorebookIds, assistant.lorebookIds, setting.lorebooks,
+        assistant.id, assistant.regexesEnabled, assistant.regexes, assistant.modeInjectionIds, assistant.tavernData,
+        setting.regexGroups, setting.modeInjections, setting.huadengSettings.tavernPresets,
+        setting.huadengSettings.enableConversationPromptBinding,
+    ) {
+        if (!frontendCardPreferredNow) {
+            displayMessages = rawMessages
+            return@LaunchedEffect
         }
+        val regexTransformer = if (!nowLoading) {
+            me.rerere.rikkahub.data.ai.transformers.RegexVisualTransformer
+        } else {
+            // 流式期间基于完整列表保持精确 depth，仅跳过末尾正在生成的助手消息，
+            // 避免历史楼层在开始生成瞬间闪退回原始标签。
+            me.rerere.rikkahub.data.ai.transformers.RegexVisualCompletedOnlyTransformer
+        }
+        displayMessages = runCatching {
+            rawMessages.visualTransforms(
+                conversationModeInjectionIds = conversation.modeInjectionIds,
+                conversationLorebookIds = conversation.lorebookIds,
+                transformers = listOf(
+                    me.rerere.rikkahub.data.ai.transformers.ThinkTagTransformer,
+                    me.rerere.rikkahub.data.ai.transformers.OutputTagCleanupTransformer,
+                    regexTransformer,
+                ),
+                context = context,
+                model = currentChatModel ?: me.rerere.ai.provider.Model(),
+                assistant = setting.getAssistantOf(conversation),
+                settings = setting,
+                conversationId = conversation.id,
+            )
+        }.getOrDefault(rawMessages)
     }
 
     // 压缩后页面只展示检查点及其后的消息，旧记录由摘要替代
-    val webHiddenPrefixCount = remember(conversation.messageNodes) {
-        conversation.messageNodes.compressedPrefixSize()
+    val prefix = remember(nodes) { nodes.compressedPrefixSize() }
+    var nodeJumpHandled by rememberSaveable(nodeId, messageId) { mutableStateOf(false) }
+    val jump = remember(nodes, nodeId, messageId, nodeJumpHandled) {
+        if (nodeId == null || nodeJumpHandled) null
+        else resolveChatJump(nodes, nodeId, messageId, prefix)
     }
-    val webVisibleNodes = remember(conversation.messageNodes, webHiddenPrefixCount) {
-        conversation.messageNodes.drop(webHiddenPrefixCount)
+    // updateMessageNode 会校验目标消息 ID。等会话流确认分支后再按最新检查点定位。
+    val readyJump = jump?.takeIf { it.branchToSelect == null }
+    var expandedForJump by rememberSaveable(nodeId, messageId) { mutableStateOf(false) }
+    val showHistory = expandedForJump || readyJump?.position?.expandHistory == true
+    val webHiddenPrefixCount = if (showHistory) 0 else prefix
+    fun finishJump() {
+        expandedForJump = readyJump?.position?.expandHistory == true
+        nodeJumpHandled = true
+        vm.chatListInitialized = true
+    }
+    LaunchedEffect(nodeId, messageId, jump == null) {
+        if (nodeId == null || nodeJumpHandled) return@LaunchedEffect
+        if (jump == null) {
+            if (messageId != null) toaster.show("搜索结果已失效，请重新搜索或重建索引", type = ToastType.Warning)
+            finishJump()
+            return@LaunchedEffect
+        }
+        jump.branchToSelect?.let(vm::updateMessageNode)
+    }
+    LaunchedEffect(nodeId, nodes.size, frontendCardPreferredNow) {
+        if (nodeId != null || nodes.isEmpty() || vm.chatListInitialized) return@LaunchedEffect
+        if (!frontendCardPreferredNow) chatListState.requestScrollToItem(nodes.size + 5)
+        vm.chatListInitialized = true
+    }
+    val webVisibleNodes = remember(nodes, webHiddenPrefixCount) {
+        if (webHiddenPrefixCount == 0) nodes else nodes.drop(webHiddenPrefixCount)
+    }
+    val webRawVisibleMessages = remember(rawMessages, webHiddenPrefixCount) {
+        if (webHiddenPrefixCount == 0) rawMessages else rawMessages.drop(webHiddenPrefixCount)
     }
     val webVisibleMessages = remember(displayMessages, webHiddenPrefixCount) {
-        displayMessages.drop(webHiddenPrefixCount.coerceAtMost(displayMessages.size))
-    }
-    val webRawVisibleMessages = remember(conversation.currentMessages, webHiddenPrefixCount) {
-        conversation.currentMessages.drop(webHiddenPrefixCount)
+        if (webHiddenPrefixCount == 0) displayMessages else displayMessages.drop(webHiddenPrefixCount)
     }
 
     // 原生事件总线：把生成与消息变化按酒馆事件名推给页面与卡片
     val webEvents = remember { MutableSharedFlow<WebUiEvent>(extraBufferCapacity = 64) }
-    var lastEventKey by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(conversation.messageNodes, loadingJob != null) {
-        val list = conversation.currentMessages
-        val branches = conversation.messageNodes.joinToString(",") { "${it.id}:${it.selectIndex}" }
-        val key = list.joinToString(",") { it.id.toString() } + "|" + branches + "|" + (loadingJob != null)
-        if (lastEventKey == key) return@LaunchedEffect
-        val previous = lastEventKey
-        lastEventKey = key
+    val history = remember(conversation.id) { WebEventHistory() }
+    LaunchedEffect(history, nodes, nowLoading) {
+        val previous = history.nodes
+        val previouslyLoading = history.loading
+        history.nodes = nodes
+        history.loading = nowLoading
         if (previous == null) return@LaunchedEffect
-        val previousIds = previous.substringBefore("|")
-        val previousBranches = previous.substringAfter("|").substringBeforeLast("|")
-        val previouslyLoading = previous.endsWith("|true")
-        val nowLoading = loadingJob != null
-        val previousCount = previousIds.split(",").count { it.isNotBlank() }
-        val visibleStart = webHiddenPrefixCount.coerceAtMost(list.size)
-        val visibleLastIndex = list.lastIndex - visibleStart
+        val previousCount = previous.size
+        val visibleLastIndex = webVisibleNodes.lastIndex
         if (!previouslyLoading && nowLoading) {
             webEvents.tryEmit(WebUiEvent("GENERATION_STARTED", "[]"))
         }
@@ -687,26 +842,88 @@ private fun ChatPageContent(
             webEvents.tryEmit(WebUiEvent("GENERATION_ENDED", "[${visibleLastIndex}]"))
             webEvents.tryEmit(WebUiEvent("MESSAGE_RECEIVED", "[${visibleLastIndex}]"))
         }
-        if (list.size > previousCount && !nowLoading) {
+        if (nodes.size > previousCount && !nowLoading) {
             webEvents.tryEmit(WebUiEvent("MESSAGE_SENT", "[${visibleLastIndex}]"))
         }
-        if (list.size < previousCount) {
-            webEvents.tryEmit(WebUiEvent("MESSAGE_DELETED", "[${list.size - visibleStart}]"))
-        } else if (list.size == previousCount && !nowLoading && !previouslyLoading) {
-            val currentIds = list.map { it.id.toString() }
-            val previousIdList = previousIds.split(",")
-            val changedIndex = currentIds.indices.firstOrNull { i ->
-                i >= previousIdList.size || currentIds[i] != previousIdList[i]
+        if (nodes.size < previousCount) {
+            webEvents.tryEmit(WebUiEvent("MESSAGE_DELETED", "[${webVisibleNodes.size}]"))
+        } else if (nodes.size == previousCount && !nowLoading && !previouslyLoading) {
+            // 消息 ID 变化优先于分支变化；仅正文变动时与原事件键一样不发事件。
+            var branchChanged = false
+            for (i in nodes.indices) {
+                val old = previous[i]
+                val current = nodes[i]
+                if (old === current) continue
+                if (old.currentMessage.id != rawMessages[i].id) {
+                    webEvents.tryEmit(WebUiEvent("MESSAGE_SWIPED", "[\"${rawMessages[i].id}\"]"))
+                    return@LaunchedEffect
+                }
+                if (old.id != current.id || old.selectIndex != current.selectIndex) branchChanged = true
             }
-            when {
-                changedIndex != null -> webEvents.tryEmit(
-                    WebUiEvent("MESSAGE_SWIPED", "[\"${currentIds[changedIndex]}\"]"),
-                )
-                branches != previousBranches -> webEvents.tryEmit(WebUiEvent("MESSAGE_SWIPED", "[${visibleLastIndex}]"))
-                else -> webEvents.tryEmit(WebUiEvent("MESSAGE_UPDATED", "[${visibleLastIndex}]"))
+            if (branchChanged) {
+                webEvents.tryEmit(WebUiEvent("MESSAGE_SWIPED", "[${visibleLastIndex}]"))
             }
         }
     }
+
+        // Mobilyze / Safari 26 滚动感知：仅响应用户真实手势拖拽（NestedScrollSource.UserInput），
+        // 彻底免疫键盘 IME 滚动补偿、流式自动滚底及布局重测造成的误折叠；到达列表顶部时自动展开
+        var topBarCollapsed by remember { mutableStateOf(false) }
+        val isLoadingState by rememberUpdatedState(loadingJob != null)
+        LaunchedEffect(loadingJob != null) {
+            if (loadingJob != null) topBarCollapsed = false
+        }
+        val isChatAtTop by remember(chatListState) {
+            derivedStateOf {
+                chatListState.firstVisibleItemIndex == 0 && chatListState.firstVisibleItemScrollOffset < 40
+            }
+        }
+        LaunchedEffect(isChatAtTop) {
+            if (isChatAtTop) topBarCollapsed = false
+        }
+        val topBarDensity = LocalDensity.current
+        val topBarCollapseThreshold = with(topBarDensity) { 16.dp.toPx() }
+        val topBarExpandThreshold = with(topBarDensity) { 10.dp.toPx() }
+        val topBarScrollConnection = remember(topBarCollapseThreshold, topBarExpandThreshold) {
+            object : NestedScrollConnection {
+                private var accumulated = 0f
+
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource,
+                ): Offset {
+                    if (source != NestedScrollSource.UserInput || isLoadingState) {
+                        accumulated = 0f
+                        return Offset.Zero
+                    }
+                    val dy = consumed.y
+                    if (dy == 0f) return Offset.Zero
+                    if (accumulated * dy < 0f) accumulated = 0f
+                    accumulated += dy
+                    when {
+                        accumulated <= -topBarCollapseThreshold -> {
+                            topBarCollapsed = true
+                            accumulated = 0f
+                        }
+                        accumulated >= topBarExpandThreshold -> {
+                            topBarCollapsed = false
+                            accumulated = 0f
+                        }
+                    }
+                    return Offset.Zero
+                }
+
+                override suspend fun onPreFling(available: Velocity): Velocity {
+                    accumulated = 0f
+                    return Velocity.Zero
+                }
+            }
+        }
+        val hasVnBackdrop = setting.displaySetting.chatBackgroundImagePath.isNotBlank() ||
+            assistant.background != null ||
+            assistant.avatar is me.rerere.rikkahub.data.model.Avatar.Image ||
+            setting.displaySetting.visualNovelMode
 
         Scaffold(
             containerColor = Color.Transparent,
@@ -718,8 +935,22 @@ private fun ChatPageContent(
                     conversation = conversation,
                     bigScreen = bigScreen,
                     drawerState = drawerState,
+                    drawerWidthPxState = drawerWidthPxState,
                     previewMode = previewMode,
                     frontendCardMode = frontendCardPreferredNow,
+                    collapsed = topBarCollapsed && loadingJob == null && !previewMode && !setting.displaySetting.visualNovelMode,
+                    onExpandTopBar = { topBarCollapsed = false },
+                    showVnToggle = hasVnBackdrop,
+                    vnMode = setting.displaySetting.visualNovelMode,
+                    onToggleVnMode = {
+                        vm.updateSettings {
+                            it.copy(
+                                displaySetting = it.displaySetting.copy(
+                                    visualNovelMode = !it.displaySetting.visualNovelMode
+                                )
+                            )
+                        }
+                    },
                     onNewChat = {
                         navigateToChatPage(navController)
                     },
@@ -735,7 +966,7 @@ private fun ChatPageContent(
                             activeId == null || activeId == conversation.id.toString() -> {
                                 navController.navigate(Screen.VoiceCall(conversation.id.toString()))
                             }
-                            else -> toaster.show(context.getString(R.string.chat_call_in_progress), type = ToastType.Warning)
+                            else -> toaster.show(resources.getString(R.string.chat_call_in_progress), type = ToastType.Warning)
                         }
                     },
                     onVideoCall = {
@@ -743,16 +974,46 @@ private fun ChatPageContent(
                         if (activeId == null || activeId == conversation.id.toString()) {
                             navController.navigate(Screen.VideoCall(conversation.id.toString()))
                         } else {
-                            toaster.show(context.getString(R.string.chat_call_in_progress), type = ToastType.Warning)
+                            toaster.show(resources.getString(R.string.chat_call_in_progress), type = ToastType.Warning)
                         }
                     },
                 )
             },
-            bottomBar = {
+            bottomBar = bar@{
+                if (conversation.messageLoadIncomplete) {
+                    androidx.compose.material3.Text(
+                        text = stringResource(R.string.chat_history_incomplete),
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    return@bar
+                }
             val barFocusManager = LocalFocusManager.current
             val barKeyboard = LocalSoftwareKeyboardController.current
+            fun submitEdit() {
+                vm.submitInputEdit {
+                    barFocusManager.clearFocus(force = true)
+                    barKeyboard?.hide()
+                }
+            }
                 val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
                 val voiceState by vm.voiceSession.state.collectAsStateWithLifecycle()
+                Column {
+                if (loadingJob == null) conversation.interruptedReply?.let { reply ->
+                    androidx.compose.material3.Surface(color = MaterialTheme.colorScheme.secondaryContainer) {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                            Text(if (reply.getTools().any { !it.isExecuted }) {
+                                "生成中断，部分工具结果未知。继续将跳过这些调用，重试可能重复操作。"
+                            } else {
+                                "生成中断，已保存工具结果。重试可能重复操作。"
+                            })
+                            Row {
+                                TextButton(onClick = { vm.recoverToolGeneration(reply.id, retry = false) }) { Text("继续生成") }
+                                TextButton(onClick = { vm.recoverToolGeneration(reply.id, retry = true) }) { Text("重新生成") }
+                            }
+                        }
+                    }
+                }
                 ChatInput(
                     hasFrontendCard = frontendCardPreferredNow,
                     proxyMenu = proxyMenu,
@@ -782,8 +1043,12 @@ private fun ChatPageContent(
                         )
                     },
                     onSendClick = {
+                        if (inputState.isEditing()) {
+                            submitEdit()
+                            return@ChatInput
+                        }
                         val slashText = inputState.textContent.text.toString().trimStart()
-                        if (slashText.startsWith("/") && !inputState.isEditing()) {
+                        if (slashText.startsWith("/")) {
                             runSlashScript(slashText)
                             inputState.clearInput()
                             barFocusManager.clearFocus(force = true)
@@ -791,37 +1056,32 @@ private fun ChatPageContent(
                             return@ChatInput
                         }
                         if (currentChatModel == null) {
-                            toaster.show(context.getString(R.string.slash_toast_no_model), type = ToastType.Error)
+                            toaster.show(resources.getString(R.string.slash_toast_no_model), type = ToastType.Error)
                             return@ChatInput
                         }
-                        if (inputState.isEditing()) {
-                            vm.handleMessageEdit(inputState.getContents(), inputState.editingMessage!!)
-                            inputState.clearInput()
-                        } else {
-                            vm.handleMessageSend(inputState.getContents())
-                            inputState.clearInput()
-                        }
+                        vm.handleMessageSend(inputState.getContents())
+                        inputState.clearInput()
                         barFocusManager.clearFocus(force = true)
                         barKeyboard?.hide()
                         scope.launch {
                             delay(100.milliseconds)
-                            chatListState.requestScrollToItem(conversation.currentMessages.size + 5)
+                            chatListState.requestScrollToItem(conversation.messageNodes.size + 5)
                         }
                     },
                     onLongSendClick = {
+                        if (inputState.isEditing()) {
+                            submitEdit()
+                            return@ChatInput
+                        }
                         val slashText = inputState.textContent.text.toString().trimStart()
-                        if (slashText.startsWith("/") && !inputState.isEditing()) {
+                        if (slashText.startsWith("/")) {
                             runSlashScript(slashText)
                             inputState.clearInput()
                             barFocusManager.clearFocus(force = true)
                             barKeyboard?.hide()
                             return@ChatInput
                         }
-                        if (inputState.isEditing()) {
-                            vm.handleMessageEdit(inputState.getContents(), inputState.editingMessage!!)
-                        } else {
-                            vm.handleMessageSend(content = inputState.getContents(), answer = false)
-                        }
+                        vm.handleMessageSend(content = inputState.getContents(), answer = false)
                         inputState.clearInput()
                         barFocusManager.clearFocus(force = true)
                         barKeyboard?.hide()
@@ -830,24 +1090,25 @@ private fun ChatPageContent(
                         val src = setting.getCurrentAssistant()
                         val dup = src.copy(
                             id = kotlin.uuid.Uuid.random(),
-                            name = src.name.ifBlank { context.getString(R.string.slash_ui_unnamed) } + context.getString(R.string.slash_ui_copy_suffix),
+                            cardImportedAtMillis = null,
+                            name = src.name.ifBlank { resources.getString(R.string.slash_ui_unnamed) } + resources.getString(R.string.slash_ui_copy_suffix),
                         )
-                        vm.updateSettings { it.copy(assistants = setting.assistants + dup) }
-                        toaster.show(context.getString(R.string.slash_toast_char_duplicated, dup.name))
+                        vm.updateSettings { it.copy(assistants = it.assistants + dup) }
+                        toaster.show(resources.getString(R.string.slash_toast_char_duplicated, dup.name))
                     },
                     onSlashInsert = { role, text, name, at ->
                         vm.handleInsertMessage(role, text, name, at)
                     },
                     onSlashPersona = { query, mode ->
                         val personas = setting.personas
-                        val current = personas.find { it.id == setting.activePersonaId }
+                        val current = setting.resolveEffectivePersona(assistant.id)
                         when {
                             query.isBlank() -> {
                                 toaster.show(
                                     if (current != null) {
-                                        context.getString(R.string.slash_toast_persona_current, current.name)
+                                        resources.getString(R.string.slash_toast_persona_current, current.name)
                                     } else {
-                                        context.getString(R.string.slash_toast_persona_none_active, personas.joinToString(context.getString(R.string.slash_field_sep)) { it.name })
+                                        resources.getString(R.string.slash_toast_persona_none_active, personas.joinToString(resources.getString(R.string.slash_field_sep)) { it.name })
                                     }
                                 )
                             }
@@ -855,9 +1116,9 @@ private fun ChatPageContent(
                             query.equals("off", ignoreCase = true) || query.equals("none", ignoreCase = true) -> {
                                 if (setting.activePersonaId != null) {
                                     vm.updateSettings { it.copy(activePersonaId = null) }
-                                    toaster.show(context.getString(R.string.slash_toast_persona_off))
+                                    toaster.show(resources.getString(R.string.slash_toast_persona_off))
                                 } else {
-                                    toaster.show(context.getString(R.string.slash_toast_persona_already_off))
+                                    toaster.show(resources.getString(R.string.slash_toast_persona_already_off))
                                 }
                             }
 
@@ -868,24 +1129,24 @@ private fun ChatPageContent(
                                 when {
                                     // 官方 /persona-set mode=lookup：只选已有人设
                                     target == null && mode == "lookup" -> {
-                                        toaster.show(context.getString(R.string.slash_toast_persona_not_found, query))
+                                        toaster.show(resources.getString(R.string.slash_toast_persona_not_found, query))
                                     }
 
                                     // 官方 /persona-set mode=temp：只设置临时用户名
                                     target != null && mode == "temp" -> {
                                         vm.updateSettings { it.copy(displaySetting = it.displaySetting.copy(userNickname = query)) }
-                                        toaster.show(context.getString(R.string.slash_toast_persona_temp_set, query))
+                                        toaster.show(resources.getString(R.string.slash_toast_persona_temp_set, query))
                                     }
 
                                     // 官方 /persona-set mode=all（默认）：先找已有
                                     target != null -> {
                                         vm.updateSettings { it.copy(activePersonaId = target.id) }
-                                        toaster.show(context.getString(R.string.slash_toast_persona_switched, target.name))
+                                        toaster.show(resources.getString(R.string.slash_toast_persona_switched, target.name))
                                     }
 
                                     else -> {
                                         vm.updateSettings { it.copy(displaySetting = it.displaySetting.copy(userNickname = query)) }
-                                        toaster.show(context.getString(R.string.slash_toast_persona_fallback, query, query))
+                                        toaster.show(resources.getString(R.string.slash_toast_persona_fallback, query, query))
                                     }
                                 }
                             }
@@ -893,79 +1154,61 @@ private fun ChatPageContent(
                     },
                     onSlashTrigger = {
                         if (currentChatModel == null) {
-                            toaster.show(context.getString(R.string.slash_toast_no_model), type = ToastType.Error)
-                        } else if (vm.conversation.value.currentMessages.isEmpty()) {
-                            toaster.show(context.getString(R.string.slash_toast_trigger_no_messages), type = ToastType.Warning)
+                            toaster.show(resources.getString(R.string.slash_toast_no_model), type = ToastType.Error)
+                        } else if (vm.conversation.value.messageNodes.isEmpty()) {
+                            toaster.show(resources.getString(R.string.slash_toast_trigger_no_messages), type = ToastType.Warning)
                         } else {
                             vm.handleTriggerGeneration()
                         }
                     },
                     onSlashContinue = { prompt ->
                         if (currentChatModel == null) {
-                            toaster.show(context.getString(R.string.slash_toast_no_model), type = ToastType.Error)
+                            toaster.show(resources.getString(R.string.slash_toast_no_model), type = ToastType.Error)
                         } else {
                             vm.continueGeneration(prompt)
                         }
                     },
-                    onSlashImpersonate = { prefill ->
+                    onSlashImpersonate = if (inputState.isEditing()) null else impersonate@{ prefill ->
                         if (currentChatModel == null) {
-                            toaster.show(context.getString(R.string.slash_toast_no_model), type = ToastType.Error)
+                            toaster.show(resources.getString(R.string.slash_toast_no_model), type = ToastType.Error)
                         } else {
+                            val write = inputState.draftWriter() ?: return@impersonate
                             var announced = false
                             vm.impersonateDraft(prefill) { draft ->
-                                // 官方流式写输入框：每次 chunk 全量替换
-                                inputState.setMessageText(draft)
-                                if (!announced) {
+                                if (write(draft) && draft.isNotBlank() && !announced) {
                                     announced = true
-                                    toaster.show(context.getString(R.string.slash_toast_draft_ready))
+                                    toaster.show(resources.getString(R.string.slash_toast_draft_ready))
                                 }
                             }
                         }
                     },
                     onSlashRerollPick = { seedArg ->
-                        val chatKey = conversation.id.toString()
-                        val current = setting.macroChatVariables[chatKey]?.get("__pick_reroll_seed")?.toLongOrNull() ?: 0L
-                        val next = seedArg.toLongOrNull() ?: (current + 1)
-                        val (newSettings, _) = applyMacroVarSlash(
-                            context = context,
-                            settings = setting,
-                            op = SlashVarOp.SET,
-                            name = "__pick_reroll_seed",
-                            value = next.toString(),
-                            chatKey = chatKey,
-                        )
-                        if (newSettings !== setting) {
-                            vm.updateSettings { newSettings }
+                        val result = variableCommand {
+                            val next = rerollPick(context, vm.conversation.value.id.toString(), seedArg)
+                            resources.getString(R.string.slash_toast_reroll_done, next)
                         }
-                        toaster.show(context.getString(R.string.slash_toast_reroll_done, next))
+                        toaster.show(result)
                     },
                     onSlashSysgen = { prompt, name, at, trim ->
                         if (currentChatModel == null) {
-                            toaster.show(context.getString(R.string.slash_toast_no_model), type = ToastType.Error)
+                            toaster.show(resources.getString(R.string.slash_toast_no_model), type = ToastType.Error)
                         } else {
                             vm.handleGenerateSystemNarration(prompt, name, at, trim)
                         }
                     },
                     onSlashGen = { args, onDraft ->
                         if (currentChatModel == null) {
-                            toaster.show(context.getString(R.string.slash_toast_no_model), type = ToastType.Error)
+                            toaster.show(resources.getString(R.string.slash_toast_no_model), type = ToastType.Error)
                         } else {
-                            vm.quietGenerate(args, onDraft)
+                            inputState.draftWriter(onDraft)?.let { write ->
+                                vm.quietGenerate(args) { write(it) }
+                            }
                         }
                     },
                     onSlashVar = { op, name, value ->
-                        val (newSettings, result) = applyMacroVarSlash(
-                            context = context,
-                            settings = setting,
-                            op = op,
-                            name = name,
-                            value = value,
-                            chatKey = conversation.id.toString(),
-                        )
-                        if (newSettings !== setting) {
-                            vm.updateSettings { newSettings }
+                        variableCommand {
+                            applyMacroVarSlash(context, op, name, value, vm.conversation.value.id.toString())
                         }
-                        result
                     },
                     onUpdateChatModel = vm::setChatModel,
                     onUpdateAssistant = vm::updateAssistant,
@@ -976,6 +1219,7 @@ private fun ChatPageContent(
                         showFilesSheet = true
                     },
                 )
+                }
             },
         ) { innerPadding ->
 
@@ -993,7 +1237,7 @@ private fun ChatPageContent(
                 )
             }
             webActionIndex?.let { index ->
-                val message = conversation.currentMessages.getOrNull(index)
+                val message = rawMessages.getOrNull(index)
                 if (message == null) {
                     webActionIndex = null
                 } else {
@@ -1007,8 +1251,7 @@ private fun ChatPageContent(
                         } ?: currentChatModel,
                         onDelete = { vm.deleteMessage(message) },
                         onEdit = {
-                            inputState.setContents(message.parts)
-                            inputState.editingMessage = message.id
+                            inputState.beginEdit(message)
                         },
                         onShare = {
                             val text = message.parts.filterIsInstance<UIMessagePart.Text>()
@@ -1056,7 +1299,7 @@ private fun ChatPageContent(
                 )
             }
             webEditIndex?.let { index ->
-                val message = conversation.currentMessages.getOrNull(index)
+                val message = rawMessages.getOrNull(index)
                 if (message == null) {
                     webEditIndex = null
                 } else {
@@ -1072,8 +1315,10 @@ private fun ChatPageContent(
                         },
                         confirmButton = {
                             TextButton(onClick = {
-                                vm.handleMessageEdit(listOf(UIMessagePart.Text(webEditText)), message.id)
-                                webEditIndex = null
+                                val submitted = webEditText
+                                vm.handleMessageEdit(listOf(UIMessagePart.Text(submitted)), message.id) {
+                                    if (webEditIndex == index && webEditText == submitted) webEditIndex = null
+                                }
                             }) { Text(stringResource(R.string.confirm)) }
                         },
                         dismissButton = {
@@ -1090,8 +1335,10 @@ private fun ChatPageContent(
                 WebChatSurface(
                     messages = webVisibleMessages,
                     nodes = webVisibleNodes,
-                    scrollToMessageId = webScrollToMessageId,
-                    onScrollToMessageConsumed = { webScrollToMessageId = null },
+                    scrollToMessageId = readyJump?.messageId?.toString() ?: webScrollToMessageId,
+                    onScrollToMessageConsumed = {
+                        if (readyJump != null) finishJump() else webScrollToMessageId = null
+                    },
                     assistant = chatAssistant,
                     settings = setting,
                     streaming = loadingJob != null,
@@ -1112,29 +1359,12 @@ private fun ChatPageContent(
                         // 只接受原生真正拥有的菜单入口，其余忽略
                         if (name in setOf("model", "search", "reasoning", "more")) proxyMenu = name
                     },
-                    variablesJson = buildVariablesJson(setting),
-                    onSaveVariables = { json ->
-                        val parsed = parseVariablesJson(json)
-                        vm.updateSettings { it.copy(huadengSettings = it.huadengSettings.copy(webviewVariables = parsed)) }
-                    },
+                    conversationId = conversation.id.toString(),
                     frontendScriptsJson = frontendScriptsJson,
-                    onSetVariables = { payload ->
-                        runCatching {
-                            val obj = kotlinx.serialization.json.Json.parseToJsonElement(payload)
-                                as? kotlinx.serialization.json.JsonObject ?: return@runCatching
-                            val scope = obj["scope"]?.toString()?.trim('"')?.takeIf { it.isNotBlank() } ?: "local"
-                            val vars = obj["vars"] as? kotlinx.serialization.json.JsonObject ?: return@runCatching
-                            val stored = vars.toMap()
-                            vm.updateSettings { s ->
-                                val current = s.huadengSettings.webviewVariables
-                                s.copy(huadengSettings = s.huadengSettings.copy(webviewVariables = current + (scope to stored)))
-                            }
-                        }
-                    },
                     // 卡片改消息：按脚下标定位到真实消息，走既有编辑/插入/删除路径，
                     onSetChatMessages = { payload ->
                         runCatching {
-                            val list = conversation.currentMessages
+                            val list = conversation.messageNodes
                             val items = kotlinx.serialization.json.Json
                                 .parseToJsonElement(payload) as? kotlinx.serialization.json.JsonArray
                                 ?: return@runCatching
@@ -1146,7 +1376,7 @@ private fun ChatPageContent(
                                     ?: obj["message"]?.takeIf { it !is kotlinx.serialization.json.JsonNull }
                                         ?.toString()?.trim('"')
                                     ?: return@forEach
-                                val target = list.getOrNull(index + webHiddenPrefixCount)
+                                val target = list.getOrNull(index + webHiddenPrefixCount)?.currentMessage
                                 if (target != null && target.parts.filterIsInstance<me.rerere.ai.ui.UIMessagePart.Text>().joinToString("\n") { it.text } != text) {
                                     vm.handleMessageEdit(listOf(me.rerere.ai.ui.UIMessagePart.Text(text)), target.id)
                                 }
@@ -1180,55 +1410,61 @@ private fun ChatPageContent(
                     },
                     onDeleteChatMessages = { payload ->
                         runCatching {
-                            val list = conversation.currentMessages
+                            val list = conversation.messageNodes
                             val ids = kotlinx.serialization.json.Json
                                 .parseToJsonElement(payload) as? kotlinx.serialization.json.JsonArray
                                 ?: return@runCatching
                             ids.forEach { element ->
                                 val index = element.toString().trim('"').toIntOrNull() ?: return@forEach
-                                list.getOrNull(index + webHiddenPrefixCount)?.let { vm.deleteMessage(it) }
+                                list.getOrNull(index + webHiddenPrefixCount)?.currentMessage?.let { vm.deleteMessage(it) }
                             }
                         }
                     },
                     // 宏一律走后端引擎（与开场白同一入口），页面与卡片都不自己实现宏语义
                     onSubstituteMacros = { text ->
                         me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
-                            .substituteGreetingMacros(context, setting, chatAssistant, text)
+                            .substituteGreetingMacros(context, setting, chatAssistant, text, conversation.id)
                     },
                     events = webEvents,
-                    // 卡片里的本地路由请求走 App 的网络栈（代理/证书与 App 一致）
+                    // 卡片里的本地路由请求在 IO 线程执行，避免在主线程触发 NetworkOnMainThreadException / ANR
                     onHttpRequest = { payload, done ->
                         pageScope.launch {
-                            val result = runCatching {
-                                val obj = kotlinx.serialization.json.Json.parseToJsonElement(payload)
-                                    as? kotlinx.serialization.json.JsonObject
-                                val method = obj?.get("method")?.toString()?.trim('"') ?: "GET"
-                                val url = obj?.get("url")?.toString()?.trim('"') ?: ""
-                                val body = obj?.get("body")?.toString()?.trim('"').orEmpty()
-                                val absolute = if (url.startsWith("http")) url else "http://127.0.0.1$url"
-                                val connection = (java.net.URL(absolute).openConnection() as java.net.HttpURLConnection).apply {
-                                    requestMethod = method.uppercase()
-                                    connectTimeout = 15_000
-                                    readTimeout = 20_000
-                                    if (body.isNotEmpty() && method.uppercase() != "GET") {
-                                        doOutput = true
-                                        outputStream.use { it.write(body.toByteArray()) }
+                            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                runCatching {
+                                    val obj = kotlinx.serialization.json.Json.parseToJsonElement(payload)
+                                        as? kotlinx.serialization.json.JsonObject
+                                    val method = obj?.get("method")?.toString()?.trim('"') ?: "GET"
+                                    val url = obj?.get("url")?.toString()?.trim('"') ?: ""
+                                    val body = obj?.get("body")?.toString()?.trim('"').orEmpty()
+                                    val absolute = if (url.startsWith("http")) url else "http://127.0.0.1$url"
+                                    val connection = (java.net.URL(absolute).openConnection() as java.net.HttpURLConnection).apply {
+                                        requestMethod = method.uppercase()
+                                        connectTimeout = 15_000
+                                        readTimeout = 20_000
+                                        if (body.isNotEmpty() && method.uppercase() != "GET") {
+                                            doOutput = true
+                                            outputStream.use { it.write(body.toByteArray()) }
+                                        }
                                     }
+                                    try {
+                                        val status = connection.responseCode
+                                        val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+                                        val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                                        buildJsonObject {
+                                            put("status", JsonPrimitive(status))
+                                            put("body", JsonPrimitive(text))
+                                            put("contentType", JsonPrimitive(connection.contentType ?: "application/json"))
+                                        }.toString()
+                                    } finally {
+                                        connection.disconnect()
+                                    }
+                                }.getOrElse { error ->
+                                    buildJsonObject {
+                                        put("status", JsonPrimitive(0))
+                                        put("body", JsonPrimitive(""))
+                                        put("error", JsonPrimitive(error.message.orEmpty()))
+                                    }.toString()
                                 }
-                                val status = connection.responseCode
-                                val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-                                val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                                buildJsonObject {
-                                    put("status", JsonPrimitive(status))
-                                    put("body", JsonPrimitive(text))
-                                    put("contentType", JsonPrimitive(connection.contentType ?: "application/json"))
-                                }.toString()
-                            }.getOrElse { error ->
-                                buildJsonObject {
-                                    put("status", JsonPrimitive(0))
-                                    put("body", JsonPrimitive(""))
-                                    put("error", JsonPrimitive(error.message.orEmpty()))
-                                }.toString()
                             }
                             done(result)
                         }
@@ -1327,7 +1563,7 @@ private fun ChatPageContent(
                             fun resolvePersona(key: String): me.rerere.rikkahub.data.model.Persona? {
                                 val k = key.trim()
                                 return when {
-                                    k.isBlank() || k == "current" -> setting.personas.find { it.id == setting.activePersonaId }
+                                    k.isBlank() || k == "current" -> setting.resolveEffectivePersona(assistant.id)
                                     else -> setting.personas.find { it.name == k }
                                         ?: setting.personas.find { it.id.toString() == k }
                                 }
@@ -1536,10 +1772,10 @@ private fun ChatPageContent(
                             val result = when (type) {
                                 "global" -> {
                                     vm.updateSettings { s ->
-                                        val existing = s.regexGroups.find { it.name == context.getString(R.string.chat_tavern_assistant) }
+                                        val existing = s.regexGroups.find { it.name == resources.getString(R.string.chat_tavern_assistant) }
                                         val updated = if (existing == null) {
                                             s.regexGroups + me.rerere.rikkahub.data.model.RegexGroup(
-                                                name = context.getString(R.string.chat_tavern_assistant),
+                                                name = resources.getString(R.string.chat_tavern_assistant),
                                                 regexes = regexes,
                                             )
                                         } else {
@@ -1613,13 +1849,15 @@ private fun ChatPageContent(
                                 as? kotlinx.serialization.json.JsonObject
                             val action = obj?.get("action")?.toString()?.trim('"').orEmpty()
                             val id = obj?.get("id")?.toString()?.trim('"').orEmpty()
-                            val message = conversation.currentMessages.firstOrNull { it.id.toString() == id }
+                            val currentNodes = conversation.messageNodes
+                            val messageIndex = currentNodes.indexOfFirst { it.currentMessage.id.toString() == id }
+                            val message = currentNodes.getOrNull(messageIndex)?.currentMessage
                             if (message != null && action.isEmpty()) {
                                 // 只给 id：打开原生菜单（复制、编辑、翻译、重试等）
-                                webActionIndex = conversation.currentMessages.indexOf(message)
+                                webActionIndex = messageIndex
                             } else if (message != null) {
                                 if (action == "menu" || action !in WEB_ACTIONS) {
-                                    webActionIndex = conversation.currentMessages.indexOf(message)
+                                    webActionIndex = messageIndex
                                     return@runCatching
                                 }
                                 when (action) {
@@ -1630,7 +1868,7 @@ private fun ChatPageContent(
                                         val clip = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
                                             as android.content.ClipboardManager
                                         clip.setPrimaryClip(android.content.ClipData.newPlainText("message", text))
-                                        toaster.show(context.getString(R.string.copied))
+                                        toaster.show(resources.getString(R.string.copied))
                                     }
 
                                     "delete" -> vm.deleteMessage(message)
@@ -1655,8 +1893,7 @@ private fun ChatPageContent(
                                     }
 
                                     "edit" -> {
-                                        inputState.setContents(message.parts)
-                                        inputState.editingMessage = message.id
+                                        inputState.beginEdit(message)
                                     }
 
                                     "speak" -> {
@@ -1712,23 +1949,19 @@ private fun ChatPageContent(
                         val trimmed = command.trim()
                         val sendPrefix = "/send "
                         if (trimmed.startsWith(sendPrefix)) {
-                            inputState.setMessageText(trimmed.removePrefix(sendPrefix))
-                            vm.handleMessageSend(inputState.getContents())
-                            inputState.clearInput()
+                            vm.handleMessageSend(listOf(UIMessagePart.Text(trimmed.removePrefix(sendPrefix))))
                         } else {
                             toaster.show(
-                                context.getString(R.string.huadeng_frontend_card_slash_unsupported, trimmed),
+                                resources.getString(R.string.huadeng_frontend_card_slash_unsupported, trimmed),
                                 type = ToastType.Warning,
                             )
                         }
                     },
                     onSend = { text ->
-                        inputState.setMessageText(text)
-                        vm.handleMessageSend(inputState.getContents())
-                        inputState.clearInput()
+                        vm.handleMessageSend(listOf(UIMessagePart.Text(text)))
                     },
                     onStop = { vm.stopGeneration() },
-                    onRegenerate = { conversation.currentMessages.lastOrNull()?.let { vm.regenerateAtMessage(it) } },
+                    onRegenerate = { conversation.messageNodes.lastOrNull()?.currentMessage?.let { vm.regenerateAtMessage(it) } },
                     onOpenLink = { url -> runCatching { uriHandler.openUri(url) } },
                     onOpenImage = { url -> webPreviewImage = url },
                     // 铺满全屏：原生标题栏与输入栏由 Scaffold 覆盖在其上
@@ -1745,11 +1978,14 @@ private fun ChatPageContent(
                         .zIndex(5f),
                 )
                 if (previewMode) {
+                    val previewBg = MaterialTheme.colorScheme.background.takeIf { it.alpha > 0.5f }
+                        ?: MaterialTheme.colorScheme.surface
                     Surface(
                         modifier = Modifier.fillMaxSize(),
-                        color = MaterialTheme.colorScheme.background,
+                        color = previewBg,
                     ) {
                         ChatListPreview(
+                            showAllHistory = showHistory,
                             innerPadding = innerPadding,
                             conversation = conversation,
                             settings = setting,
@@ -1764,7 +2000,15 @@ private fun ChatPageContent(
                 }
                 }
             } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .nestedScroll(topBarScrollConnection),
+            ) {
             ChatList(
+                initialShowAllHistory = showHistory,
+                jumpToVisibleIndex = readyJump?.position?.visibleIndex,
+                onJumpConsumed = { finishJump() },
                 innerPadding = innerPadding,
                 conversation = conversation,
                 state = chatListState,
@@ -1777,12 +2021,11 @@ private fun ChatPageContent(
                 onDismissError = onDismissError,
                 onClearAllErrors = onClearAllErrors,
                 onRegenerate = { vm.regenerateAtMessage(it) },
-                onImpersonate = { msg ->
-                    inputState.setMessageText(msg.toText())
+                onImpersonate = if (inputState.isEditing()) null else { msg ->
+                    inputState.draftWriter()?.invoke(msg.toText())
                 },
                 onEdit = { msg ->
-                    inputState.setContents(msg.parts)
-                    inputState.editingMessage = msg.id
+                    inputState.beginEdit(msg)
                 },
                 onForkMessage = { msg ->
                     scope.launch {
@@ -1805,25 +2048,9 @@ private fun ChatPageContent(
                     }
                 },
 
-                onUpdateMessage = { newNode ->
-                    val previousNode = conversation.messageNodes.firstOrNull { it.id == newNode.id }
-                    vm.updateConversation(
-                        conversation.copy(
-                            messageNodes = conversation.messageNodes.map { node ->
-                                if (node.id == newNode.id) {
-                                    newNode
-                                } else {
-                                    node
-                                }
-                            }
-                        ))
-                    vm.saveConversationAsync()
-                    if (previousNode?.selectIndex != newNode.selectIndex) {
-                        vm.notifyMessageSwiped(newNode)
-                    }
-                },
+                onUpdateMessage = vm::updateMessageNode,
                 onClickSuggestion = { suggestion ->
-                    inputState.editingMessage = null
+                    if (inputState.isEditing()) inputState.clearInput()
                     inputState.setMessageText(suggestion)
                 },
                 onTranslate = { message, locale ->
@@ -1855,11 +2082,9 @@ private fun ChatPageContent(
                 onPluginAction = { pluginAction ->
                     when (pluginAction.action) {
                         "slash" -> {
-                            inputState.setMessageText(pluginAction.payload)
-                            vm.handleMessageSend(inputState.getContents())
-                            inputState.clearInput()
+                            vm.handleMessageSend(listOf(UIMessagePart.Text(pluginAction.payload)))
                         }
-                        "regenerate" -> conversation.currentMessages.lastOrNull()?.let {
+                        "regenerate" -> conversation.messageNodes.lastOrNull()?.currentMessage?.let {
                             vm.regenerateAtMessage(it)
                         }
                         else -> toaster.show("插件动作: ${pluginAction.label}", type = ToastType.Info)
@@ -1867,6 +2092,7 @@ private fun ChatPageContent(
                 },
 
             )
+            }
             }
         }
 
@@ -1912,7 +2138,7 @@ private fun ChatFilesPickerSheet(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
     )
-    ModalBottomSheet(
+    me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet(
         sheetState = filesSheetState,
         onDismissRequest = { dismissAll() },
     ) {
@@ -1967,8 +2193,14 @@ private fun TopBar(
     conversation: Conversation,
     bigScreen: Boolean,
     drawerState: DrawerState,
+    drawerWidthPxState: FloatState? = null,
     previewMode: Boolean,
     frontendCardMode: Boolean = false,
+    collapsed: Boolean = false,
+    onExpandTopBar: () -> Unit = {},
+    showVnToggle: Boolean = false,
+    vnMode: Boolean = false,
+    onToggleVnMode: () -> Unit = {},
     onNewChat: () -> Unit,
     onClickMenu: () -> Unit,
     onUpdateTitle: (String) -> Unit,
@@ -1981,14 +2213,26 @@ private fun TopBar(
         onUpdateTitle(it)
     }
 
-    // 消息区在 WebView 里时原生列表的顶部渐隐不生效，补一层按主题背景色的遮罩
-    val scrimColor = MaterialTheme.colorScheme.background
-    val topScrimModifier = if (frontendCardMode) {
+    // 消息区在 WebView 或 iOS 26 液态玻璃模式下，顶部状态栏区域加柔和渐隐遮罩，
+    // 防止滚过顶栏的正文直接与状态栏时钟/胶囊标题生硬撞车（VN 模式保留全屏立绘不加顶罩）
+    val isGlass = LocalMaterialMode.current.isGlass
+    val darkMode = me.rerere.rikkahub.ui.theme.LocalDarkMode.current
+    val rawBg = MaterialTheme.colorScheme.background
+    val scrimColor = if (rawBg.alpha > 0.5f) {
+        rawBg
+    } else if (darkMode) {
+        Color(0xFF070C16)
+    } else {
+        Color(0xFFEAF2FC)
+    }
+    val topScrimModifier = if (frontendCardMode || (isGlass && !vnMode)) {
         Modifier.drawWithCache {
-            val scrimHeight = size.height + 24.dp.toPx()
+            val scrimHeight = size.height + if (frontendCardMode) 24.dp.toPx() else 10.dp.toPx()
+            val topAlpha = if (frontendCardMode) 1f else if (darkMode) 0.62f else 0.44f
+            val midAlpha = if (frontendCardMode) 0.85f else if (darkMode) 0.26f else 0.16f
             val brush = Brush.verticalGradient(
-                0f to scrimColor,
-                0.6f to scrimColor.copy(alpha = 0.85f),
+                0f to scrimColor.copy(alpha = topAlpha),
+                0.55f to scrimColor.copy(alpha = midAlpha),
                 1f to scrimColor.copy(alpha = 0f),
                 startY = 0f,
                 endY = scrimHeight,
@@ -1996,6 +2240,252 @@ private fun TopBar(
             onDrawBehind { drawRect(brush, size = Size(size.width, scrimHeight)) }
         }
     } else Modifier
+    val editTitleWarning = stringResource(R.string.chat_page_edit_title_warning)
+    val provider = chatModel?.findProvider(providers = settings.providers, checkOverwrite = false)
+    val ttsReady = settings.getSelectedTTSProvider() != null
+    val asrReady = settings.getSelectedASRProvider()?.supportsVoiceCalls == true
+
+    if (isGlass) {
+        // 抽屉拖拽时直连 drawerState.currentOffset 实时线性淡出顶栏（零二次插值追尾，零每帧重组），
+        // 杜绝右侧边缘看到 ☰/✚ 串扰（Opus 5.5 #2）
+        fun computeDrawerVisibilityAlpha(): Float {
+            if (bigScreen) return 1f
+            val offset = drawerState.currentOffset
+            val width = drawerWidthPxState?.floatValue ?: 0f
+            val progress = if (!offset.isFinite() || width <= 0f) {
+                if (drawerState.currentValue == DrawerValue.Open) 1f else 0f
+            } else {
+                (1f + offset / width).coerceIn(0f, 1f)
+            }
+            return 1f - progress
+        }
+        val topBarVisibleForHaze by remember(drawerState, bigScreen, drawerWidthPxState) {
+            derivedStateOf { computeDrawerVisibilityAlpha() > 0.2f }
+        }
+        val backdropOnlyHaze = LocalBackdropOnlyHazeState.current
+        val scopeWebViewActive = frontendCardMode || isCurrentScopeWebViewActive()
+        val topBarHazeState = if (scopeWebViewActive) backdropOnlyHaze else LocalHazeState.current
+        val topBarLiveHaze = (!scopeWebViewActive || backdropOnlyHaze != null) && topBarVisibleForHaze
+        // iOS 26 / Safari 26 悬浮液态玻璃顶栏：
+        // 外层容器锁定恒定 60dp 高度（不随折叠变动 Scaffold.innerPadding.top，彻底杜绝下方消息卡片跳位）；
+        // 左右操作组固定 Start/End 原地淡入缩放，中央标题胶囊以统一 collapseProgress 独立插值平滑变形居中
+        val trailingButtonCount = (if (showVnToggle) 1 else 0) +
+            (if (ttsReady && asrReady) 2 else 0) +
+            (if (!settings.displaySetting.hideTopBarListButton) 1 else 0) +
+            (if (!settings.displaySetting.hideTopBarNewChatButton) 1 else 0)
+        val hasTrailing = trailingButtonCount > 0
+        val leadingReserved = if (!bigScreen) 52.dp else 0.dp // 44dp 按钮 + 8dp 间距
+        val trailingReserved = if (hasTrailing) (trailingButtonCount * 38 + 8 + 8).dp else 0.dp
+        val collapseProgress by animateFloatAsState(
+            targetValue = if (collapsed) 1f else 0f,
+            animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+            label = "TopBarCollapse",
+        )
+        val titleText = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) }
+        val collapsedTitleStyle = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+        val textMeasurer = rememberTextMeasurer()
+        val collapsedTextWidthPx = remember(titleText, collapsedTitleStyle) {
+            textMeasurer.measure(
+                text = titleText,
+                style = collapsedTitleStyle,
+                maxLines = 1,
+            ).size.width
+        }
+        val titleInteraction = remember { MutableInteractionSource() }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer { alpha = computeDrawerVisibilityAlpha() }
+                .then(topScrimModifier)
+                .statusBarsPadding()
+                .height(60.dp)
+                .padding(horizontal = 12.dp),
+        ) {
+            // 中央标题与模型状态胶囊：Opus 5.5 P0 统一顶栏玻璃档位（#FFF α 0.56 + blur 30dp）
+            Layout(
+                modifier = Modifier.fillMaxSize(),
+                content = {
+                    Box(
+                        modifier = Modifier
+                            .liquidGlassPressScale(titleInteraction, pressedScale = 0.98f)
+                            .iosLiquidGlass(
+                                shape = CircleShape,
+                                tier = GlassTier.L0_CHROME,
+                                hazeState = topBarHazeState,
+                                elevated = true,
+                                smoothing = 0f,
+                                blurRadius = 30.dp,
+                                bodyAlphaOverride = if (darkMode) 0.54f else 0.58f,
+                                enableLiveHaze = topBarLiveHaze,
+                                frostedBlurOnly = !vnMode,
+                            )
+                            .clickable(
+                                interactionSource = titleInteraction,
+                                indication = null,
+                            ) {
+                                if (collapsed) {
+                                    onExpandTopBar()
+                                } else if (conversation.messageNodes.isNotEmpty()) {
+                                    titleState.open(conversation.title)
+                                } else {
+                                    toaster.show(editTitleWarning, type = ToastType.Warning)
+                                }
+                            }
+                            .padding(horizontal = 16.dp),
+                        contentAlignment = if (collapseProgress > 0.5f) Alignment.Center else Alignment.CenterStart,
+                    ) {
+                        Column(verticalArrangement = Arrangement.Center) {
+                            Text(
+                                text = titleText,
+                                maxLines = 1,
+                                fontWeight = FontWeight.SemiBold,
+                                style = if (collapseProgress > 0.5f) {
+                                    MaterialTheme.typography.labelMedium
+                                } else {
+                                    MaterialTheme.typography.bodyMedium
+                                },
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (collapseProgress < 0.45f && chatModel != null && provider != null) {
+                                val subtitleAlpha = (1f - collapseProgress * 2.5f).coerceIn(0f, 1f)
+                                Text(
+                                    text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} · ${chatModel.displayName}",
+                                    overflow = TextOverflow.Ellipsis,
+                                    maxLines = 1,
+                                    modifier = Modifier.graphicsLayer { alpha = subtitleAlpha },
+                                    color = if (darkMode) Color(0xFFEBEBF5).copy(alpha = 0.64f) else Color(0xFF3C3C43).copy(alpha = 0.62f),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.5.sp,
+                                    )
+                                )
+                            }
+                        }
+                    }
+                },
+            ) { measurables, constraints ->
+                val totalW = constraints.maxWidth
+                val totalH = constraints.maxHeight
+                val leadPx = leadingReserved.roundToPx()
+                val trailPx = trailingReserved.roundToPx()
+                val minPillW = 84.dp.roundToPx()
+                val expandedW = (totalW - leadPx - trailPx).coerceIn(minPillW, totalW.coerceAtLeast(minPillW))
+                val maxCollapsedW = (totalW - 48.dp.roundToPx()).coerceAtLeast(minPillW)
+                val collapsedW = (collapsedTextWidthPx + 36.dp.roundToPx()).coerceIn(minPillW, maxCollapsedW)
+                val expandedX = if (layoutDirection == LayoutDirection.Rtl) trailPx else leadPx
+                val collapsedX = ((totalW - collapsedW) / 2).coerceAtLeast(0)
+                val currentW = (expandedW + (collapsedW - expandedW) * collapseProgress)
+                    .roundToInt()
+                    .coerceIn(1, totalW.coerceAtLeast(1))
+                val expandedH = 44.dp.roundToPx()
+                val collapsedH = 34.dp.roundToPx()
+                val currentH = (expandedH + (collapsedH - expandedH) * collapseProgress)
+                    .roundToInt()
+                    .coerceIn(1, totalH.coerceAtLeast(1))
+                val currentX = (expandedX + (collapsedX - expandedX) * collapseProgress).roundToInt()
+                val currentY = ((totalH - currentH) / 2).coerceAtLeast(0)
+                val placeable = measurables.first().measure(Constraints.fixed(currentW, currentH))
+                layout(totalW, totalH) {
+                    placeable.place(currentX, currentY)
+                }
+            }
+
+            // 左侧菜单按钮：固定 Start 原地缩放淡入淡出，不瞬移居中
+            AnimatedVisibility(
+                modifier = Modifier.align(Alignment.CenterStart),
+                visible = !bigScreen && !collapsed,
+                enter = fadeIn(tween(200)) + scaleIn(tween(220), initialScale = 0.85f),
+                exit = fadeOut(tween(150)) + scaleOut(tween(170), targetScale = 0.85f),
+            ) {
+                LiquidGlassOrbButton(
+                    onClick = {
+                        scope.launch { if (drawerState.isClosed) drawerState.open() else drawerState.close() }
+                    },
+                    size = 44.dp,
+                    tier = GlassTier.L0_CHROME,
+                    hazeState = topBarHazeState,
+                    blurRadius = 30.dp,
+                    bodyAlphaOverride = if (darkMode) 0.54f else 0.58f,
+                    frostedBlurOnly = !vnMode,
+                ) {
+                    me.rerere.rikkahub.ui.theme.LiquidGlassSymbol(HugeIcons.Menu03, "Messages", modifier = Modifier.size(20.dp))
+                }
+            }
+
+            // 右侧操作悬浮玻璃胶囊组：固定 End 原地缩放淡入淡出
+            AnimatedVisibility(
+                modifier = Modifier.align(Alignment.CenterEnd),
+                visible = hasTrailing && !collapsed,
+                enter = fadeIn(tween(200)) + scaleIn(tween(220), initialScale = 0.85f),
+                exit = fadeOut(tween(150)) + scaleOut(tween(170), targetScale = 0.85f),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .height(44.dp)
+                        .iosLiquidGlass(
+                            shape = CircleShape,
+                            tier = GlassTier.L0_CHROME,
+                            hazeState = topBarHazeState,
+                            elevated = true,
+                            smoothing = 0f,
+                            blurRadius = 30.dp,
+                            bodyAlphaOverride = if (darkMode) 0.54f else 0.58f,
+                            enableLiveHaze = topBarLiveHaze,
+                            frostedBlurOnly = !vnMode,
+                        )
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (showVnToggle) {
+                        IconButton(
+                            onClick = onToggleVnMode,
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            me.rerere.rikkahub.ui.theme.LiquidGlassSymbol(
+                                HugeIcons.BookOpen02,
+                                contentDescription = "VN Mode",
+                                modifier = Modifier.size(19.dp),
+                                tint = if (vnMode) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+                            )
+                        }
+                    }
+                    if (ttsReady && asrReady) {
+                        IconButton(
+                            onClick = onVideoCall,
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            me.rerere.rikkahub.ui.theme.LiquidGlassSymbol(HugeIcons.Video01, contentDescription = stringResource(R.string.chat_video_call), modifier = Modifier.size(19.dp))
+                        }
+                        IconButton(
+                            onClick = onVoiceCall,
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            me.rerere.rikkahub.ui.theme.LiquidGlassSymbol(HugeIcons.Telephone, contentDescription = stringResource(R.string.chat_voice_call), modifier = Modifier.size(19.dp))
+                        }
+                    }
+                    if (!settings.displaySetting.hideTopBarListButton) {
+                        IconButton(
+                            onClick = onClickMenu,
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            me.rerere.rikkahub.ui.theme.LiquidGlassSymbol(
+                                if (previewMode) HugeIcons.Cancel01 else HugeIcons.LeftToRightListBullet,
+                                contentDescription = null,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                    }
+                    if (!settings.displaySetting.hideTopBarNewChatButton) {
+                        IconButton(
+                            onClick = onNewChat,
+                            modifier = Modifier.size(38.dp),
+                        ) {
+                            me.rerere.rikkahub.ui.theme.LiquidGlassSymbol(HugeIcons.MessageAdd01, contentDescription = null, modifier = Modifier.size(19.dp))
+                        }
+                    }
+                }
+            }
+        }
+    } else {
     TopAppBar(
         modifier = topScrimModifier,
         colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
@@ -2012,7 +2502,6 @@ private fun TopBar(
             }
         },
         title = {
-            val editTitleWarning = stringResource(R.string.chat_page_edit_title_warning)
             Surface(
                 onClick = {
                     if (conversation.messageNodes.isNotEmpty()) {
@@ -2024,7 +2513,6 @@ private fun TopBar(
                 color = Color.Transparent,
             ) {
                 Column {
-                    val provider = chatModel?.findProvider(providers = settings.providers, checkOverwrite = false)
                     Text(
                         text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
                         maxLines = 1,
@@ -2047,8 +2535,6 @@ private fun TopBar(
         },
         actions = {
             // 语音 / 视频通话：仅在 TTS 与 ASR 均已配置时显示
-            val ttsReady = settings.getSelectedTTSProvider() != null
-            val asrReady = settings.getSelectedASRProvider() != null
             if (ttsReady && asrReady) {
                 IconButton(onClick = onVideoCall) {
                     Icon(HugeIcons.Video01, contentDescription = stringResource(R.string.chat_video_call))
@@ -2072,6 +2558,7 @@ private fun TopBar(
             }
         },
     )
+    }
     titleState.EditStateContent { title, onUpdate ->
         AlertDialog(
             onDismissRequest = { titleState.dismiss() },
@@ -2105,53 +2592,65 @@ private fun GreetingPickerDialog(
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val isGlass = LocalMaterialMode.current.isGlass
+    val dark = me.rerere.rikkahub.ui.theme.LocalDarkMode.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
 
-    ModalBottomSheet(
+    me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = CustomColors.listItemColors.containerColor,
-        dragHandle = {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = stringResource(R.string.chat_page_select_opening),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                IconButton(onClick = {
-                    scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
-                }) {
-                    Icon(HugeIcons.Cancel01, contentDescription = null, modifier = Modifier.size(20.dp))
-                }
-            }
-        },
     ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.chat_page_select_opening),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            IconButton(onClick = {
+                if (isGlass) {
+                    onDismiss()
+                } else {
+                    scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
+                }
+            }) {
+                Icon(HugeIcons.Cancel01, contentDescription = null, modifier = Modifier.size(20.dp))
+            }
+        }
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 32.dp),
+                .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             itemsIndexed(greetings) { index, greeting ->
                 val isSelected = greeting == currentGreeting
+                val cardContainer = when {
+                    isGlass && isSelected -> MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.28f else 0.16f)
+                    isGlass -> if (dark) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.24f)
+                    isSelected -> MaterialTheme.colorScheme.primaryContainer
+                    else -> CustomColors.listItemColors.containerColor
+                }
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable(enabled = !isSelected) { if (!isSelected) onSelect(greeting) },
+                        .clickable { onSelect(greeting) },
                     colors = CardDefaults.cardColors(
-                        containerColor = if (isSelected)
-                            MaterialTheme.colorScheme.primaryContainer
-                        else
-                            CustomColors.listItemColors.containerColor,
+                        containerColor = cardContainer,
                     ),
+                    border = if (isGlass) {
+                        androidx.compose.foundation.BorderStroke(
+                            0.5.dp,
+                            if (dark) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.65f),
+                        )
+                    } else null,
                     shape = RoundedCornerShape(20.dp),
                 ) {
                     Row(
@@ -2205,18 +2704,3 @@ private val WEB_ACTIONS = setOf("copy", "delete", "regenerate", "translate", "fa
 // ChatPage 与 ChatPageContent 共用同一份判定：只有「对话兼容模式」整页交给 WebView
 private fun resolveFrontendCardMode(setting: Settings, conversation: Conversation): Boolean =
     setting.getAssistantOf(conversation).frontendCardMode == FrontendCardMode.CONVERSATION
-
-// WebView 变量域：从设置里取出各个作用域
-private fun buildVariablesJson(settings: Settings): String =
-    kotlinx.serialization.json.buildJsonObject {
-        settings.huadengSettings.webviewVariables.forEach { (scope, vars) ->
-            put(scope, kotlinx.serialization.json.JsonObject(vars))
-        }
-    }.toString()
-
-// 页面回传的变量域快照，转成可持久化的结构（保留原始 JSON 类型）
-private fun parseVariablesJson(json: String): Map<String, Map<String, kotlinx.serialization.json.JsonElement>> = runCatching {
-    val obj = kotlinx.serialization.json.Json.parseToJsonElement(json) as? kotlinx.serialization.json.JsonObject
-        ?: return emptyMap()
-    obj.mapValues { (_, value) -> (value as? kotlinx.serialization.json.JsonObject)?.toMap().orEmpty() }
-}.getOrDefault(emptyMap())

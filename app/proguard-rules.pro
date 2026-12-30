@@ -139,3 +139,7 @@
     *** Companion;
 }
 -dontwarn kotlinx.serialization.**
+
+# Chaquopy Python 桥与通过 kotlin-reflect 反射构造的搜索选项子类
+-keep class me.rerere.rikkahub.data.ai.python.PythonBridge { *; }
+-keep class me.rerere.search.SearchServiceOptions$** { *; }

@@ -19,6 +19,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -38,7 +39,6 @@ import me.rerere.rikkahub.ui.pages.backup.BackupVM
 import me.rerere.rikkahub.ui.pages.backup.components.BackupActionIcon
 import me.rerere.rikkahub.ui.pages.backup.components.backupContentItem
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -51,9 +51,11 @@ fun ImportExportTab(
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val resources = LocalResources.current
     val selectedBackupItems by vm.localBackupItems.collectAsStateWithLifecycle()
     var isExporting by remember { mutableStateOf(false) }
     var isRestoring by remember { mutableStateOf(false) }
+    var isImportingMemory by remember { mutableStateOf(false) }
     var showImportConfirmDialog by remember { mutableStateOf(false) }
     var deepSeekImportResult by remember { mutableStateOf<DeepSeekImportResult?>(null) }
 
@@ -71,27 +73,16 @@ fun ImportExportTab(
             scope.launch {
                 isExporting = true
                 runCatching {
-                    // 导出文件
-                    val exportFile = if (exportType == "upstream") vm.exportUpstreamToFile() else vm.exportToFile()
-
-                    // 复制到用户选择的位置
-                    context.contentResolver.openOutputStream(targetUri)?.use { outputStream ->
-                        FileInputStream(exportFile).use { inputStream ->
-                            inputStream.copyTo(outputStream)
-                        }
-                    }
-
-                    // 清理临时文件
-                    exportFile.delete()
+                    vm.exportToDocument(targetUri, upstreamCompatible = exportType == "upstream")
 
                     toaster.show(
-                        context.getString(R.string.backup_page_backup_success),
+                        resources.getString(R.string.backup_page_backup_success),
                         type = ToastType.Success
                     )
                 }.onFailure { e ->
                     e.printStackTrace()
                     toaster.show(
-                        context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
+                        resources.getString(R.string.tavern_export_failed, e.message ?: ""),
                         type = ToastType.Error
                     )
                 }
@@ -150,7 +141,7 @@ fun ImportExportTab(
                                 val tempFile = File.createTempFile("temp_deepseek_", ".zip", context.cacheDir)
                                 try {
                                     requireNotNull(context.contentResolver.openInputStream(sourceUri)) {
-                                        context.getString(R.string.backup_page_import_deepseek_read_error)
+                                        resources.getString(R.string.backup_page_import_deepseek_read_error)
                                     }.use { input ->
                                         tempFile.outputStream().use { output -> input.copyTo(output) }
                                     }
@@ -182,7 +173,7 @@ fun ImportExportTab(
 
                     if (importType != "deepseek") {
                         toaster.show(
-                            context.getString(R.string.backup_page_restore_success),
+                            resources.getString(R.string.backup_page_restore_success),
                             type = ToastType.Success
                         )
                         onShowRestartDialog()
@@ -190,7 +181,7 @@ fun ImportExportTab(
                 }.onFailure { e ->
                     e.printStackTrace()
                     toaster.show(
-                        context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
+                        resources.getString(R.string.backup_page_restore_failed, e.message ?: ""),
                         type = ToastType.Error
                     )
                 }
@@ -268,7 +259,7 @@ fun ImportExportTab(
             )
 
             item(
-                onClick = if (!isRestoring) {
+                onClick = if (!isRestoring && !isImportingMemory) {
                     {
                         showImportConfirmDialog = true
                     }
@@ -289,11 +280,13 @@ fun ImportExportTab(
             )
         }
 
+        MemoryImportSection(vm, isRestoring || isImportingMemory) { isImportingMemory = it }
+
         CardGroup(
             title = { Text(stringResource(R.string.backup_page_import_from_other_app)) },
         ) {
             item(
-                onClick = if (!isRestoring) {
+                onClick = if (!isRestoring && !isImportingMemory) {
                     {
                         importType = "deepseek"
                         openDocumentLauncher.launch(arrayOf("application/zip"))
@@ -309,7 +302,7 @@ fun ImportExportTab(
             )
 
             item(
-                onClick = if (!isRestoring) {
+                onClick = if (!isRestoring && !isImportingMemory) {
                     {
                         importType = "chatbox"
                         openDocumentLauncher.launch(arrayOf("application/zip"))
@@ -323,7 +316,7 @@ fun ImportExportTab(
             )
 
             item(
-                onClick = if (!isRestoring) {
+                onClick = if (!isRestoring && !isImportingMemory) {
                     {
                         importType = "cherry"
                         openDocumentLauncher.launch(arrayOf("application/zip"))

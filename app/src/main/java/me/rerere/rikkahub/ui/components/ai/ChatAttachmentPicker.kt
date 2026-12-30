@@ -5,17 +5,30 @@ import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
-import androidx.core.content.FileProvider
+import me.rerere.rikkahub.utils.CapturePhoto
+import me.rerere.rikkahub.utils.OpenFileResult
+import me.rerere.rikkahub.utils.fileActionResult
+import me.rerere.rikkahub.utils.providerUri
+import me.rerere.rikkahub.utils.showFileError
+import androidx.core.net.toFile
 import androidx.core.net.toUri
 import me.rerere.ui.toast.ToastType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessagePart
@@ -50,6 +63,16 @@ internal fun rememberChatAttachmentPickerActions(
     inputState: ChatInputState,
     setting: Settings,
     onAttachmentAdded: () -> Unit,
+): ChatAttachmentPickerActions = key(inputState) {
+    // Each ChatVM owns one input state. Replace both the launchers and their jobs together.
+    rememberSessionPicker(inputState, setting, onAttachmentAdded)
+}
+
+@Composable
+private fun rememberSessionPicker(
+    inputState: ChatInputState,
+    setting: Settings,
+    onAttachmentAdded: () -> Unit,
 ): ChatAttachmentPickerActions {
     val context = LocalContext.current
     val resources = LocalResources.current
@@ -58,27 +81,68 @@ internal fun rememberChatAttachmentPickerActions(
     val cameraPermission = rememberPermissionState(PermissionCamera)
     PermissionManager(permissionState = cameraPermission)
 
+    val scope = rememberCoroutineScope()
+    val notifyAdded by rememberUpdatedState(onAttachmentAdded)
+
+    fun reportFailure(name: String, unsupported: Boolean = false) {
+        val message = if (unsupported) R.string.chat_input_unsupported_file_type else R.string.chat_input_file_read_failed
+        toaster.show(resources.getString(message, name), type = ToastType.Error)
+    }
+
+    fun <T> importAttachments(
+        sources: List<T>,
+        temporary: File? = null,
+        copy: suspend (T) -> Uri?,
+        add: (List<Uri>) -> Unit,
+    ) {
+        if (sources.isEmpty()) return
+        val version = inputState.draftVersion
+        // Enter the cleanup block before returning ownership of a camera/crop file.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            copyPickerAttachments(
+                sources, temporary, copy, filesManager::deleteChatFiles,
+                canDeliver = { inputState.draftVersion == version },
+            ) { copied, failures ->
+                if (copied.isNotEmpty()) add(copied)
+                failures.forEach { reportFailure(it.name, it.unsupported) }
+                if (copied.isNotEmpty()) notifyAdded()
+            }
+        }
+    }
+
+    fun importMedia(uris: List<Uri>, add: (List<Uri>) -> Unit, temporary: File? = null) {
+        importAttachments(uris, temporary, copy = { uri ->
+            filesManager.createChatFilesByContents(listOf(uri)).firstOrNull()
+                ?: throw PickerFailure(filesManager.getFileNameFromUri(uri) ?: "file")
+        }, add = add)
+    }
+
+    fun importCrop(uri: Uri) {
+        // useCropLauncher deletes this path immediately after this callback. A same-directory
+        // rename transfers ownership without copying image bytes on the UI thread.
+        val owned = takeCropOutput(uri.toFile())
+        if (owned == null) reportFailure("image.png")
+        else importMedia(listOf(owned.toUri()), inputState::addImages, owned)
+    }
+
     var cameraOutputUri by remember { mutableStateOf<Uri?>(null) }
     var cameraOutputFile by remember { mutableStateOf<File?>(null) }
     val (_, launchCameraCrop) = useCropLauncher(
-        onCroppedImageReady = { croppedUri ->
-            inputState.addImages(filesManager.createChatFilesByContents(listOf(croppedUri)))
-            onAttachmentAdded()
-        },
+        onCroppedImageReady = ::importCrop,
         onCleanup = {
             cameraOutputFile?.delete()
             cameraOutputFile = null
             cameraOutputUri = null
         }
     )
-    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { captureSuccessful ->
+    val cameraLauncher = rememberLauncherForActivityResult(CapturePhoto()) { captureSuccessful ->
         if (captureSuccessful && cameraOutputUri != null) {
             if (setting.displaySetting.skipCropImage) {
-                inputState.addImages(filesManager.createChatFilesByContents(listOf(cameraOutputUri!!)))
-                cameraOutputFile?.delete()
+                val source = cameraOutputUri!!
+                val temporary = cameraOutputFile
                 cameraOutputFile = null
                 cameraOutputUri = null
-                onAttachmentAdded()
+                importMedia(listOf(source), inputState::addImages, temporary)
             } else {
                 launchCameraCrop(cameraOutputUri!!)
             }
@@ -90,131 +154,177 @@ internal fun rememberChatAttachmentPickerActions(
     }
     val onTakePicture: () -> Unit = {
         if (cameraPermission.allRequiredPermissionsGranted) {
-            cameraOutputFile = context.cacheDir.resolve("camera_${Uuid.random()}.jpg")
-            cameraOutputUri = FileProvider.getUriForFile(
-                context, "${context.packageName}.fileprovider", cameraOutputFile!!
-            )
-            cameraLauncher.launch(cameraOutputUri!!)
+            val result = fileActionResult {
+                val file = context.cacheDir.resolve("camera_${Uuid.random()}.jpg")
+                val uri = context.providerUri(file)
+                cameraOutputFile = file
+                cameraOutputUri = uri
+                cameraLauncher.launch(uri)
+                OpenFileResult.Launched
+            }
+            if (result != OpenFileResult.Launched) {
+                cameraOutputFile?.delete()
+                cameraOutputFile = null
+                cameraOutputUri = null
+                context.showFileError(result)
+            }
         } else {
             cameraPermission.requestPermissions()
         }
     }
 
     var preCropTempFile by remember { mutableStateOf<File?>(null) }
+    var preparingCrop by remember { mutableStateOf(false) }
+    DisposableEffect(Unit) {
+        onDispose {
+            cameraOutputFile?.delete()
+            preCropTempFile?.delete()
+        }
+    }
     val (_, launchImageCrop) = useCropLauncher(
-        onCroppedImageReady = { croppedUri ->
-            inputState.addImages(filesManager.createChatFilesByContents(listOf(croppedUri)))
-            onAttachmentAdded()
-        },
+        onCroppedImageReady = ::importCrop,
         onCleanup = {
             preCropTempFile?.delete()
             preCropTempFile = null
+            preparingCrop = false
         }
     )
     val imagePickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
-            if (selectedUris.isNotEmpty()) {
-                Log.d("ImagePickButton", "Selected URIs: $selectedUris")
-                if (setting.displaySetting.skipCropImage) {
-                    inputState.addImages(filesManager.createChatFilesByContents(selectedUris))
-                    onAttachmentAdded()
-                } else if (selectedUris.size == 1) {
-                    val tempFile = File(context.appTempFolder, "pick_temp_${System.currentTimeMillis()}.jpg")
-                    runCatching {
-                        val source = selectedUris.first()
-                        // HEIF/HEIC（尤其 HDR HEIF）交给 UCrop 前先解码转为 JPEG，规避裁剪解码失败
-                        val converted = ImageUtils.isHeifImage(context, source) &&
-                            ImageUtils.convertHeifToJpeg(context, source, tempFile)
-                        if (!converted) {
-                            context.contentResolver.openInputStream(source)?.use { input ->
-                                tempFile.outputStream().use { output -> input.copyTo(output) }
-                            }
-                        }
-                        preCropTempFile = tempFile
-                        launchImageCrop(tempFile.toUri())
-                    }.onFailure {
-                        Log.e("ImagePickButton", "Failed to copy image to temp, falling back", it)
-                        launchImageCrop(selectedUris.first())
-                    }
-                } else {
-                    inputState.addImages(filesManager.createChatFilesByContents(selectedUris))
-                    onAttachmentAdded()
-                }
+            if (setting.displaySetting.skipCropImage || selectedUris.size != 1) {
+                importMedia(selectedUris, inputState::addImages)
             } else {
-                Log.d("ImagePickButton", "No images selected")
+                val source = selectedUris.single()
+                val version = inputState.draftVersion
+                preparingCrop = true
+                scope.launch {
+                    var pending: File? = null
+                    try {
+                        val prepared = withContext(Dispatchers.IO) {
+                            val file = File(context.appTempFolder, "pick_temp_${Uuid.random()}.jpg")
+                            pending = file
+                            if (ImageUtils.isHeifImage(context, source)) {
+                                check(ImageUtils.convertHeifToJpeg(context, source, file))
+                            } else {
+                                checkNotNull(context.contentResolver.openInputStream(source)).use { input ->
+                                    file.outputStream().use { output -> input.copyTo(output) }
+                                }
+                            }
+                            file
+                        }
+                        if (inputState.draftVersion != version) {
+                            preparingCrop = false
+                            return@launch
+                        }
+                        preCropTempFile = prepared
+                        launchImageCrop(prepared.toUri())
+                        pending = null
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        Log.w("ImagePickButton", "Failed to prepare crop, using original URI", e)
+                        preparingCrop = false
+                        preCropTempFile = null
+                        if (inputState.draftVersion == version) launchImageCrop(source)
+                    } finally {
+                        if (pending != null) withContext(NonCancellable + Dispatchers.IO) { pending?.delete() }
+                    }
+                }
             }
         }
 
     val videoPickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
-            if (selectedUris.isNotEmpty()) {
-                inputState.addVideos(filesManager.createChatFilesByContents(selectedUris))
-                onAttachmentAdded()
-            }
+            importMedia(selectedUris, inputState::addVideos)
         }
 
     val audioPickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
-            if (selectedUris.isNotEmpty()) {
-                inputState.addAudios(filesManager.createChatFilesByContents(selectedUris))
-                onAttachmentAdded()
-            }
+            importMedia(selectedUris, inputState::addAudios)
         }
 
     val filePickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            if (uris.isNotEmpty()) {
-                val documents = uris.mapNotNull { uri ->
-                    val fileName = filesManager.getFileNameFromUri(uri) ?: "file"
-                    val mime = filesManager.getFileMimeType(uri) ?: "text/plain"
-                    if (isAllowedFileType(fileName, mime)) {
-                        val localUri = filesManager.createChatFilesByContents(listOf(uri)).firstOrNull()
-                            ?: run {
-                                toaster.show(
-                                    resources.getString(R.string.chat_input_file_read_failed, fileName),
-                                    type = ToastType.Error
-                                )
-                                return@mapNotNull null
-                            }
-                        UIMessagePart.Document(url = localUri.toString(), fileName = fileName, mime = mime)
-                    } else {
-                        toaster.show(
-                            resources.getString(R.string.chat_input_unsupported_file_type, fileName),
-                            type = ToastType.Error
-                        )
-                        null
-                    }
-                }
-                if (documents.isNotEmpty()) {
-                    inputState.addFiles(documents)
-                    onAttachmentAdded()
-                }
+            val documents = mutableListOf<UIMessagePart.Document>()
+            importAttachments(uris, copy = { uri ->
+                val fileName = filesManager.getFileNameFromUri(uri) ?: "file"
+                val mime = filesManager.getFileMimeType(uri) ?: "text/plain"
+                if (!isAllowedFileType(fileName, mime)) throw PickerFailure(fileName, unsupported = true)
+                val local = filesManager.createChatFilesByContents(listOf(uri)).firstOrNull()
+                    ?: throw PickerFailure(fileName)
+                documents += UIMessagePart.Document(url = local.toString(), fileName = fileName, mime = mime)
+                local
+            }) {
+                inputState.addFiles(documents)
             }
         }
 
-    val scope = rememberCoroutineScope()
     var showSketch by remember { mutableStateOf(false) }
     if (showSketch) {
         SketchDialog(
             onDismiss = { showSketch = false },
             onConfirm = { result ->
                 showSketch = false
-                scope.launch {
-                    inputState.addImages(listOfNotNull(filesManager.createChatFileBySketch(result)))
-                    onAttachmentAdded()
-                }
+                importAttachments(listOf(result), copy = filesManager::createChatFileBySketch, add = inputState::addImages)
             },
         )
     }
 
     return ChatAttachmentPickerActions(
         onTakePicture = onTakePicture,
-        onPickImage = { imagePickerLauncher.launch("image/*") },
+        onPickImage = { if (!preparingCrop) imagePickerLauncher.launch("image/*") },
         onPickVideo = { videoPickerLauncher.launch("video/*") },
         onPickAudio = { audioPickerLauncher.launch("audio/*") },
         onPickFile = { filePickerLauncher.launch(arrayOf("*/*")) },
         onSketch = { showSketch = true },
     )
+}
+
+internal fun takeCropOutput(source: File): File? {
+    val owned = File(source.parentFile, "attachment_${Uuid.random()}.png")
+    return owned.takeIf { source.renameTo(it) }
+}
+
+internal class PickerFailure(val name: String, val unsupported: Boolean = false) : Exception()
+
+internal suspend fun <T, R : Any> copyPickerAttachments(
+    sources: List<T>,
+    temporary: File?,
+    copy: suspend (T) -> R?,
+    discard: (List<R>) -> Unit,
+    canDeliver: () -> Boolean = { true },
+    deliver: (List<R>, List<PickerFailure>) -> Unit,
+) {
+    // Keep ownership outside withContext: cancellation can discard its return value.
+    val copied = mutableListOf<R>()
+    val failures = mutableListOf<PickerFailure>()
+    var delivered = false
+    try {
+        withContext(Dispatchers.IO) {
+            for (source in sources) {
+                ensureActive()
+                try {
+                    copied += copy(source) ?: throw PickerFailure("file")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failures += e as? PickerFailure ?: PickerFailure("file")
+                }
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        if (!canDeliver()) return
+        deliver(copied, failures)
+        delivered = true
+    } finally {
+        if (temporary != null || (!delivered && copied.isNotEmpty())) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                temporary?.delete()
+                if (!delivered && copied.isNotEmpty()) discard(copied)
+            }
+        }
+    }
 }
 
 /** 把画板的结果存成聊天附件。 */

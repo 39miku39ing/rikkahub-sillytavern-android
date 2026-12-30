@@ -48,6 +48,8 @@ import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
 import me.rerere.rikkahub.ui.components.ui.ItemAction
 import me.rerere.rikkahub.ui.components.ui.ItemActionMenu
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.pages.extensions.extensionCardFill
+import me.rerere.rikkahub.ui.pages.extensions.extensionCardGlass
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import me.rerere.ui.components.RikkaConfirmDialog
@@ -155,9 +157,9 @@ private fun WorkspaceItem(
 ) {
     Surface(
         onClick = onOpen,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().extensionCardGlass(),
         shape = RoundedCornerShape(20.dp),
-        color = CustomColors.listItemColors.containerColor,
+        color = CustomColors.listItemColors.containerColor.extensionCardFill(),
     ) {
         Row(
             modifier = Modifier

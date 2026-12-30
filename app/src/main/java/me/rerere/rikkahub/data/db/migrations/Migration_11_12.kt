@@ -1,12 +1,12 @@
 package me.rerere.rikkahub.data.db.migrations
 
-import android.database.sqlite.SQLiteBlobTooBigException
 import android.util.Log
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkahub.data.db.DatabaseMigrationTracker
 import me.rerere.rikkahub.utils.JsonInstant
@@ -36,65 +36,35 @@ val Migration_11_12 = object : Migration(11, 12) {
             db.execSQL("CREATE INDEX IF NOT EXISTS index_message_node_conversation_id ON message_node(conversation_id)")
 
             // 2. 从 conversationentity.nodes 迁移数据到 message_node
-            val cursor = db.query("SELECT id FROM conversationentity")
             var migratedCount = 0
             var nodeCount = 0
-            var skippedCount = 0
-
-            while (cursor.moveToNext()) {
-                val conversationId = cursor.getString(0)
-                try {
-                    val nodeCursor = db.query(
-                        "SELECT nodes FROM conversationentity WHERE id = ?",
-                        arrayOf(conversationId)
+            MigrationJsonColumn.NODES.forEachRow(db) { conversationId, json ->
+                val nodesArray = JsonInstant.parseToJsonElement(json).jsonArray
+                nodesArray.forEachIndexed { index, nodeElement ->
+                    val nodeObject = nodeElement.jsonObject
+                    val messagesElement = nodeObject["messages"] ?: JsonArray(emptyList())
+                    // 保留原始 JSON，迁移旧版 UIMessagePart 类型名。
+                    val messagesJson = JsonInstant.encodeToString(migrateMessagesElement(messagesElement))
+                    val selectIndex = runCatching {
+                        nodeObject["selectIndex"]?.jsonPrimitive?.int ?: 0
+                    }.getOrDefault(0)
+                    db.execSQL(
+                        "INSERT INTO message_node (id, conversation_id, node_index, messages, select_index) VALUES (?, ?, ?, ?, ?)",
+                        arrayOf<Any>(Uuid.random().toString(), conversationId, index, messagesJson, selectIndex)
                     )
-                    try {
-                        if (!nodeCursor.moveToFirst()) {
-                            continue
-                        }
-                        val nodesJson = nodeCursor.getString(0)
-                        // 使用原始 JSON 解析，避免因 UIMessagePart 类型名变更导致的反序列化失败
-                        // 同时应用类型名映射（与 Migration_13_14 相同的逻辑）
-                        val nodesArray = runCatching {
-                            JsonInstant.parseToJsonElement(nodesJson) as? JsonArray
-                        }.getOrNull() ?: JsonArray(emptyList())
-
-                        nodesArray.forEachIndexed { index, nodeElement ->
-                            val nodeObject = nodeElement as? JsonObject ?: return@forEachIndexed
-                            val messagesElement = nodeObject["messages"] ?: JsonArray(emptyList())
-                            // 迁移消息中的 UIMessagePart 类型名（旧完整类名 -> 新 @SerialName）
-                            val migratedMessages = migrateMessagesElement(messagesElement)
-                            val messagesJson = JsonInstant.encodeToString(migratedMessages)
-                            val selectIndex = runCatching {
-                                nodeObject["selectIndex"]?.jsonPrimitive?.int ?: 0
-                            }.getOrDefault(0)
-                            val nodeId = Uuid.random().toString()
-                            db.execSQL(
-                                "INSERT INTO message_node (id, conversation_id, node_index, messages, select_index) VALUES (?, ?, ?, ?, ?)",
-                                arrayOf(nodeId, conversationId, index, messagesJson, selectIndex)
-                            )
-                            nodeCount++
-                        }
-                        db.execSQL(
-                            "UPDATE conversationentity SET nodes = '[]' WHERE id = ?",
-                            arrayOf(conversationId)
-                        )
-                        migratedCount++
-                    } finally {
-                        nodeCursor.close()
-                    }
-                } catch (e: SQLiteBlobTooBigException) {
-                    skippedCount++
-                    Log.w(TAG, "migrate: skip conversation $conversationId due to large nodes blob", e)
-                    continue
+                    nodeCount++
                 }
+                db.execSQL(
+                    "UPDATE conversationentity SET nodes = '[]' WHERE id = ?",
+                    arrayOf(conversationId)
+                )
+                migratedCount++
             }
-            cursor.close()
 
             db.setTransactionSuccessful()
             Log.i(
                 TAG,
-                "migrate: migrate from 11 to 12 success ($migratedCount conversations, $nodeCount nodes, $skippedCount skipped)"
+                "migrate: migrate from 11 to 12 success ($migratedCount conversations, $nodeCount nodes)"
             )
         } finally {
             db.endTransaction()

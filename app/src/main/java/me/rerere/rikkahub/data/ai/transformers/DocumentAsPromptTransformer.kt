@@ -16,12 +16,18 @@ object DocumentAsPromptTransformer : InputMessageTransformer {
     override suspend fun transform(
         ctx: TransformerContext,
         messages: List<UIMessage>,
-    ): List<UIMessage> = transformDocumentContents(messages)
+    ): List<UIMessage> = transformDocumentContents(
+        messages,
+        includeWorkspacePath = ctx.assistant.workspaceId != null && !ctx.settings.huadengSettings.enableTavernMode,
+    )
 
     /**
      * 将消息中的 Document 部分读出并转为提示词文本（供上下文压缩等后台流程复用）
      */
-    suspend fun transformDocumentContents(messages: List<UIMessage>): List<UIMessage> {
+    suspend fun transformDocumentContents(
+        messages: List<UIMessage>,
+        includeWorkspacePath: Boolean = false,
+    ): List<UIMessage> {
         return withContext(Dispatchers.IO) {
             messages.map { message ->
                 message.copy(
@@ -30,7 +36,8 @@ object DocumentAsPromptTransformer : InputMessageTransformer {
                         if (documents.isNotEmpty()) {
                             documents.forEach { document ->
                                 val content = readDocumentContent(document)
-                                val path = resolveWorkspacePath(document)
+                                // 分支副本的物理文件名会变化，仅工作区工具需要这个路径。
+                                val path = if (includeWorkspacePath) resolveWorkspacePath(document) else null
                                 val pathAttr = path?.let { " path=\"$it\"" } ?: ""
                                 val prompt = """
                   <UploadFile name="${document.fileName}"$pathAttr>

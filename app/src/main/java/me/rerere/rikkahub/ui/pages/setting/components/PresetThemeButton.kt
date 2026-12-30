@@ -37,6 +37,9 @@ import androidx.compose.ui.util.fastForEach
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.ui.theme.PresetTheme
 import me.rerere.rikkahub.ui.theme.PresetThemes
+import androidx.compose.material3.Text
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 
 @Composable
 fun PresetThemeButton(
@@ -52,6 +55,7 @@ fun PresetThemeButton(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
         modifier = modifier
+            .semantics { this.selected = selected }
             .clip(RoundedCornerShape(16.dp))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -126,6 +130,7 @@ fun PresetThemeButtonGroup(
     modifier: Modifier = Modifier,
     onChangeTheme: (String) -> Unit,
 ) {
+    val colors = PresetThemes
     FlowRow(
         modifier = modifier
             .fillMaxWidth()
@@ -134,7 +139,7 @@ fun PresetThemeButtonGroup(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         maxItemsInEachRow = THEME_GRID_COLUMNS,
     ) {
-        PresetThemes.fastForEach { theme ->
+        colors.fastForEach { theme ->
             key(theme.id) {
                 PresetThemeButton(
                     theme = theme,
@@ -147,7 +152,7 @@ fun PresetThemeButtonGroup(
             }
         }
         // 补齐最后一行的空位, 让每列宽度保持一致
-        repeat((THEME_GRID_COLUMNS - PresetThemes.size % THEME_GRID_COLUMNS) % THEME_GRID_COLUMNS) {
+        repeat((THEME_GRID_COLUMNS - colors.size % THEME_GRID_COLUMNS) % THEME_GRID_COLUMNS) {
             Spacer(modifier = Modifier.weight(1f))
         }
     }

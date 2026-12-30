@@ -24,7 +24,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.flow.distinctUntilChanged
+import me.rerere.rikkahub.ui.theme.GlassPageCard
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
+import kotlinx.coroutines.flow.drop
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -204,15 +207,16 @@ private fun BookshelfView(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            Surface(
+            val glass = LocalMaterialMode.current.isGlass
+            GlassPageCard(
                 shape = RoundedCornerShape(28.dp),
-                color = Color(0xFFFFF8F1),
-                border = BorderStroke(1.dp, Color(0xFFECDCCB)),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF8F1), contentColor = LocalContentColor.current),
+                border = if (glass) null else BorderStroke(1.dp, Color(0xFFECDCCB)),
             ) {
                 Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("📖  OUR READING ROOM", color = Color(0xFF9C6A47), style = MaterialTheme.typography.labelLarge)
-                    Text(stringResource(R.string.life_reading_title), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = Color(0xFF4F433B))
-                    Text(stringResource(R.string.life_reading_desc), color = Color(0xFF7A6B61))
+                    Text("📖  OUR READING ROOM", color = if (glass) MaterialTheme.colorScheme.primary else Color(0xFF9C6A47), style = MaterialTheme.typography.labelLarge)
+                    Text(stringResource(R.string.life_reading_title), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = if (glass) LocalContentColor.current else Color(0xFF4F433B))
+                    Text(stringResource(R.string.life_reading_desc), color = if (glass) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF7A6B61))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ReadingStat(stringResource(R.string.life_reading_stat_books), books.size, Modifier.weight(1f))
                         ReadingStat(stringResource(R.string.life_reading_stat_bookmarks), bookmarks.size, Modifier.weight(1f))
@@ -227,7 +231,7 @@ private fun BookshelfView(
 
         if (books.isEmpty()) {
             item {
-                Surface(shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                GlassPageCard(shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                     Column(
                         Modifier.fillMaxWidth().padding(30.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -304,15 +308,17 @@ private fun ReadingRoom(
     var selectedParagraph by remember { mutableStateOf<Pair<Int, String>?>(null) }
     val chapter = chapters.getOrNull(chapterIndex) ?: ReadingChapter(l10n("正文", "Text"), "")
     val paragraphs = remember(chapterIndex, chapter.body) { splitParagraphs(chapter.body) }
-    val listState = rememberLazyListState(initialFirstVisibleItemIndex = book.paragraphIndex.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0)))
+    val initialItem = readingListIndex(if (chapterIndex == book.chapterIndex) book.paragraphIndex else 0, paragraphs.size)
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialItem)
 
-    LaunchedEffect(chapterIndex) {
-        listState.scrollToItem(if (chapterIndex == book.chapterIndex) book.paragraphIndex.coerceAtLeast(0) else 0)
-    }
-    LaunchedEffect(listState, chapterIndex) {
-        snapshotFlow { listState.firstVisibleItemIndex }
-            .distinctUntilChanged()
-            .collect { paragraph -> onProgress(chapterIndex, paragraph) }
+    LaunchedEffect(listState, book.id, chapterIndex) {
+        val currentChapter = chapterIndex
+        listState.scrollToItem(initialItem)
+        onProgress(currentChapter, readingParagraphIndex(initialItem, paragraphs.size))
+        // Near the end the list may fit earlier paragraphs above the restored one.
+        snapshotFlow { readingParagraphIndex(listState.firstVisibleItemIndex, paragraphs.size) }
+            .drop(1)
+            .collect { paragraph -> onProgress(currentChapter, paragraph) }
     }
 
     Column(Modifier.fillMaxSize()) {

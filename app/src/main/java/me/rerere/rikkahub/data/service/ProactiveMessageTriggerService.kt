@@ -7,9 +7,8 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
@@ -23,7 +22,7 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
-import me.rerere.rikkahub.data.model.toMessageNode
+import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.utils.sendNotification
@@ -34,16 +33,7 @@ import kotlin.uuid.Uuid
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-/**
- * AI 主动发消息前台服务.
- *
- * 流程: 取助手 + 最近会话 → 构建主动消息上下文（上次聊天距今、当前时间、电量）
- * → 用 provider.streamText 直接生成（带 maxSteps 上限，流式写入会话）
- * → 空回复/[PASS] 回滚 → 保存 + 通知 + 重排下次。
- *
- * 并发保护: 通过 chatService.tryClaimGeneration 礼貌性抢占会话生成权；
- * 若正在生成（正常聊天或另一路主动消息），直接放弃本次触发，不排队等待、不打断。
- */
+/** 定时生成时只缓存本轮回复，模型返回后按原始会话快照尝试追加。 */
 class ProactiveMessageRunner(
     /**
      * 只依赖 Context，不依赖 Service。
@@ -57,6 +47,7 @@ class ProactiveMessageRunner(
      * 根本不需要前台服务，所以改成普通类由 WorkManager 直接驱动。
      */
     private val appContext: Context,
+    private val immediate: Boolean = false,
 ) : KoinComponent {
     private val settingsStore: SettingsStore by inject()
     private val conversationRepository: ConversationRepository by inject()
@@ -110,12 +101,8 @@ class ProactiveMessageRunner(
         private const val PROACTIVE_NOTIFICATION_ID = 20002
         private const val MAX_TOOL_STEPS = 5 // 主动消息最大工具调用步数
 
-        // 保护 last_triggered_time 的 check-then-act 竞态（防止 AlarmManager 与 WorkManager
-        // 前后脚触发导致"最小间隔"被砍半）。纯同步 SharedPreferences 读写，无挂起点，用对象锁即可。
-        private val prefsLock = Any()
-
-        // 判定沉默时忽略的标记与标点：正文里顺口提到 [PASS] 不该算作放弃
-        private val MARKER_NOISE_REGEX = Regex("[\\s\\p{Punct}。，、！？；：…—－“”‘’（）【】《》]+")
+        // 进程内互斥锁：防止 AlarmManager 与 WorkManager 并发重叠跑出两次主动消息生成。
+        private val runMutex = kotlinx.coroutines.sync.Mutex()
     }
 
     /**
@@ -129,25 +116,28 @@ class ProactiveMessageRunner(
      * 有并发生成、无模型等）。跳过也要算成功——不是错误。
      */
     suspend fun run(): Boolean {
-        var conversationId: Uuid? = null
-        var reachedGeneration = false
-        localNodes = emptyList()
-        loadedConversation = null
+        if (!runMutex.tryLock()) {
+            Log.d(TAG, "Proactive run already in progress, skipping overlapping trigger")
+            return false
+        }
+        try {
+            return runLocked()
+        } finally {
+            runMutex.unlock()
+        }
+    }
 
-        // 本轮生成所操作的对话内容，**全程只存在内存里**。
-        //
-        // 这是重构的核心数据结构。原实现把生成过程写进 ChatService 的
-        // session，再靠 saveConversation 落库，于是「session 从哪来」
-        // 变成了安全问题。现在改成：开工时读一次数据库，之后所有增删改
-        // 都作用在这份本地副本上，成功且校验通过才写回一次。
-        //
-        // 由此得到的结构保证：
-        //   · 不存在「空会话」—— 它只能来自一次成功的数据库读取
-        //   · 写回时的节点数一定 >= 读到的节点数（只追加、或删掉自己刚加的）
-        //   · 用户在这期间的改动会被 update_at 校验发现并放弃保存
+    private suspend fun runLocked(): Boolean {
+        // 在互斥区内重读截止时间。过时的任务直接结束，不进入 finally 重置下一轮。
+        val deadline = ProactiveMessageService.getNextTriggerTime(appContext)
+        if (!immediate && !ProactiveMessageDeadline.isDue(deadline, System.currentTimeMillis())) return false
+
+        var conversationId: Uuid? = null
+        var loadedConversation: Conversation? = null
+        val replies = linkedMapOf<Uuid, UIMessage>()
 
         try {
-                val settings = settingsStore.settingsFlow.first()
+                val settings = settingsStore.awaitLoaded()
                 // 归一化：设置里可能存着非法值，直接拿去算间隔会得到过去的时间点
                 val proactiveSetting = settings.proactiveMessageSetting.normalized()
                 if (!proactiveSetting.enabled) {
@@ -182,7 +172,6 @@ class ProactiveMessageRunner(
                             "${proactiveSetting.minIntervalMinutes} 分钟，本次跳过。" +
                             "（闹钟与 WorkManager 可能各触发一次，这是正常的去重。）",
                     )
-                    ProactiveMessageService.scheduleNext(appContext, proactiveSetting)
                     return false
                 }
 
@@ -196,7 +185,6 @@ class ProactiveMessageRunner(
                 val sinceLastAttemptMin = (System.currentTimeMillis() - lastAttempt) / 60_000L
                 if (lastAttempt > 0 && sinceLastAttemptMin < ProactiveMessageService.FAILURE_BACKOFF_MINUTES) {
                     Log.d(TAG, "Within failure backoff (${sinceLastAttemptMin}m), skipping")
-                    ProactiveMessageService.scheduleNext(appContext, proactiveSetting)
                     return false
                 }
 
@@ -220,7 +208,6 @@ class ProactiveMessageRunner(
                         },
                     )
                     markAttempt(appContext)
-                    ProactiveMessageService.scheduleNext(appContext, proactiveSetting)
                     return false
                 }
                 // 供应商可能已被删除或改名；提前查一次，否则后台只能看到一个笼统的异常
@@ -232,7 +219,6 @@ class ProactiveMessageRunner(
                             "可能是该供应商已被删除或改名。",
                     )
                     markAttempt(appContext)
-                    ProactiveMessageService.scheduleNext(appContext, proactiveSetting)
                     return false
                 }
 
@@ -262,38 +248,18 @@ class ProactiveMessageRunner(
 
                     )
                     markAttempt(appContext)
-                    ProactiveMessageService.scheduleNext(appContext, proactiveSetting)
                     return false
                 }
                 conversationId = conversation.id
                 loadedConversation = conversation
-                localNodes = conversation.messageNodes
+                if (conversation.messageLoadIncomplete || conversation.assistantId != assistantUuid) {
+                    ProactiveMessageLog.log(
+                        appContext, ProactiveMessageLog.Outcome.SKIPPED, "读取对话",
+                        "对话历史加载不完整或助手归属已变化，本轮跳过。",
+                    )
+                    return false
+                }
 
-                // 不借用 ChatService 的会话机制。
-                //
-                // 这是整个重构的核心。原先这里做两件事：
-                //   chatService.addConversationReference(conversationId)
-                //   chatService.updateConversationState(conversationId) { conversation }
-                //
-                // 借用那套机制的代价是致命的：session 是给**前台交互式聊天**
-                // 设计的有状态对象（引用计数、idle 回收、生成权抢占、保存锁），
-                // 后台定时任务去借它，就必然踩到「内存里没有 session 时凭空造
-                // 空会话」这条路径，而空会话一旦经 saveConversation 落库，就是
-                // 整段历史被覆盖。
-                //
-                // 本功能其实只需要三件事：读对话、生成、写回。那就直接做这三件，
-                // 不引入任何中间状态：
-                //   · 读：resolveTargetConversation 已经给了完整内容
-                //   · 生成：在本地内存里追加，不碰数据库
-                //   · 写：成功后才更新一次，且必须基于刚读到的版本
-                //
-                // 这样结构上就不存在「空会话」这个概念——本方法永远只会在
-                // 读到的 conversation 上追加，写回的节点数只会变多。
-                //
-                // 与用户正在聊天时的并发：不再抢占，直接跳过。理由和原来一致
-                // （等对方结束再发，上下文已过时），但判断方式简单得多——看
-                // 数据库里的 update_at 有没有在生成期间被改过，以及目标对话
-                // 是否正被前台生成（通过 ChatService 只读查询）。
                 if (chatService.isGenerating(conversationId)) {
                     Log.d(TAG, "Skip proactive trigger: $conversationId is generating in foreground")
                     ProactiveMessageLog.log(
@@ -334,7 +300,7 @@ class ProactiveMessageRunner(
                             val last = chunk.messages.lastOrNull()
                             if (last != null && last.role == MessageRole.ASSISTANT) {
                                 aiMessage = last
-                                updateOrAppendAiMessage(last)
+                                replies[last.id] = last
                             }
                         }
                     }
@@ -364,22 +330,20 @@ class ProactiveMessageRunner(
                             }
                         }
                     )
-                    updateOrAppendAiMessage(cleanedAiMessage)
+                    replies[cleanedAiMessage.id] = cleanedAiMessage
                 }
 
                 Log.d(TAG, "Proactive message generated: '${replyText.take(100)}' (${replyText.length} chars), shouldJump=$shouldJump")
 
-                if (replyText.isBlank() || isPassReply(rawText)) {
-                    // AI 选择跳过，移除本次生成的 aiMessage node（基于 id 匹配，不误删历史）
-                    Log.d(TAG, "AI chose to skip proactive message")
-                    val aiId = finalAiMessage.id
-                    // AI 选择沉默：把本次追加的 AI 节点从**本地维护的列表**里去掉。
-                    // 因为整个生成过程都在内存里进行（见 generateWithTools 的注释），
-                    // 这里连数据库都不用碰——直接把节点从本轮的 messageNodes 里删掉即可。
-                    localNodes = localNodes.filterNot { node ->
-                        node.messages.any { it.id == aiId }
-                    }
-                    Log.d(TAG, "AI chose to skip; node removed from in-memory list only")
+                val decision = classifyProactiveReply(replyText, replies.values)
+                if (decision == ProactiveReplyDecision.INCOMPLETE) {
+                    ProactiveMessageLog.log(
+                        appContext, ProactiveMessageLog.Outcome.SKIPPED, "工具调用未完成",
+                        "本轮仍有未执行的工具且没有回复正文，跳过发送，不计入触发间隔。",
+                    )
+                    return false
+                }
+                if (decision == ProactiveReplyDecision.PASS) {
                     // 到这里说明整轮生成真的跑完了（AI 主动选择沉默也算成功），
                     // 现在才提交触发时间戳。失败路径一律不写，见上面的去重注释。
                     commitTriggerStamp(prefs)
@@ -397,7 +361,7 @@ class ProactiveMessageRunner(
                 } else {
                     // 有效回复：把本轮内存里累积的节点一次性写回数据库。
                     // 只有写回成功后（并且校验通过）才算真正发送，也才提交时间戳。
-                    val saved = saveProactiveMessage(conversationId)
+                    val saved = saveProactiveMessage(conversation, replies.values.toList())
                     if (!saved) {
                         Log.w(TAG, "Proactive message generated but not persisted; not stamping trigger")
                         return false
@@ -470,61 +434,26 @@ class ProactiveMessageRunner(
                         e.cause?.let { append("底层原因：${it::class.simpleName}: ${it.message}") }
                     },
                 )
-                // 出错后不要碰数据库。
-                //
-                // 这里原本做的是「把当前会话状态存一次」。看着无害，实际是
-                // **清空聊天记录的元凶**：
-                //
-                //   acquireSessionForBackground -> getOrCreateSession
-                //   在内存里没有该会话的 session 时会用一个
-                //   Conversation.ofId(id, ...) 的**空会话**去初始化它
-                //   （ChatService.kt:349-357，零条 messageNodes）。
-                //
-                //   紧接着 getConversationFlow(cid).value 拿到的就是这个空会话，
-                //   saveConversation 又因为「会话已存在」而不走那条
-                //   「新会话且为空就跳过」的保护（ChatService.kt:2582），
-                //   于是直接把空内容 update 回数据库——整个对话的历史没
-                //   了。记忆清空是同一路径的连带后果。
-                //
-                // 触发条件在真机上很容易满足：进程被系统回收后内存里本就没有
-                // session，此时定时触发失败就走了这条路。
-                //
-                // 正确做法：出错时**什么都不写**。流式过程中已经通过
-                // updateOrAppendAiMessage 就地更新过 session，那些更新要么
-                // 已落库、要么会在下次正常保存时带上；不完整的半截 AI 消息
-                // 由各处的 filterInvalidToolMessages / checkInvalidMessages
-                // 处理，不需要靠这次写来「清理」。
                 Log.d(TAG, "Skipping post-error conversation save (never overwrite from a possibly-empty session)")
+                return false
             } finally {
                 // 确保无论成功/失败/取消都安排下一次，避免一次 API 错误或用户打断永久中断定时链。
                 // 用 NonCancellable 包裹：协程被取消后挂起点会立刻抛 CancellationException，
                 // NonCancellable 保证这段收尾逻辑跑完。
                 withContext(NonCancellable) {
                     try {
-                        val currentSettings = settingsStore.settingsFlow.first()
-                        ProactiveMessageService.scheduleNext(
+                        val currentSettings = settingsStore.awaitLoaded()
+                        ProactiveMessageService.scheduleAfterRun(
                             appContext,
-                            currentSettings.proactiveMessageSetting
+                            currentSettings.proactiveMessageSetting,
+                            deadline,
                         )
                     } catch (e: Exception) {
                         Log.e(TAG, "Failed to reschedule after completion/error/cancellation", e)
                     }
                 }
-
-                // 这里不再需要「释放生成权 / 释放会话引用」。
-                //
-                // 那两件事存在的唯一理由是：原实现借用了 ChatService 的
-                // session 机制（tryClaimGeneration 注册 job、
-                // addConversationReference 持有引用计数），而 session 的
-                // isInUse 包含 _generationJob != null，不显式释放就会让
-                // session 永远「正在生成」，导致之后每次触发都被跳过。
-                //
-                // 重构后本功能完全不碰 session，也就没有东西需要释放。
-                // 这比「记得成对释放」可靠得多——它不会因为漏写一行而失效。
-                loadedConversation = null
-                synchronized(localNodesLock) { localNodes = emptyList() }
         }
-        return reachedGeneration
+        return true
     }
 
     /**
@@ -573,76 +502,35 @@ class ProactiveMessageRunner(
         }
     }
 
-    /**
-     * 保存主动消息：流式过程中已实时追加 aiMessage 到 session，这里直接持久化当前 session 状态。
-     * synchronized(session) 防止与用户发送消息等并发操作互相覆盖。
-     */
-    /**
-     * 把本轮生成的结果写回数据库。
-     *
-     * **这是本功能唯一一次写数据库。** 所以安全性集中在这一个函数里，
-     * 可以被完整地检查和测试。
-     *
-     * 写回前做三项校验，任何一项不过就放弃保存：
-     *
-     *   1. 加载过基线 —— loadedConversation 不为 null，说明内容来自一次
-     *      成功的数据库读取，不是凭空造的空壳
-     *   2. 节点只增不减 —— 结果不得少于读到的节点数。本功能只会追加、
-     *      或在 AI 选择沉默时删掉自己刚追加的那一条，永远不会让对话变小
-     *   3. 期间没被别人改过 —— update_at 与读入时一致。否则说明用户正在
-     *      这个对话里聊天，我们手里的内容已经过时，写回会覆盖他的新消息
-     *
-     * 放弃保存的代价只是这一轮主动消息没出现；写错一次的代价是整段历史。
-     * 这个取舍方向必须是明确的。
-     */
-    private suspend fun saveProactiveMessage(conversationId: Uuid): Boolean {
-        val base = loadedConversation ?: run {
-            Log.e(TAG, "Refusing to save: no loaded baseline for $conversationId")
-            return false
+    private suspend fun saveProactiveMessage(base: Conversation, replies: List<UIMessage>): Boolean {
+        // Never create a placeholder or take a generation claim for a background reply.
+        val session = chatService.existingSession(base.id)
+        suspend fun commit(): Boolean {
+            val committed = conversationRepository.appendProactiveMessages(base, replies) {
+                chatService.existingSession(base.id) === session &&
+                    (session == null || (!session.deleted && session.contentTrusted && !session.isGenerating &&
+                        session.state.value.matchesProactiveHistory(base)))
+            }
+            if (committed == null) {
+                Log.w(TAG, "Refusing to save proactive message: conflicting history for ${base.id}")
+                ProactiveMessageLog.log(
+                    appContext, ProactiveMessageLog.Outcome.SKIPPED, "保存校验",
+                    "对话已变化、加载不完整或回复无法安全追加，本轮主动消息没有写入。",
+                )
+                return false
+            }
+            chatService.existingSession(base.id)?.let { active ->
+                synchronized(active) {
+                    val current = active.state.value
+                    if (!active.deleted && active.contentTrusted && !active.isGenerating && current.matchesProactiveHistory(base)) {
+                        active.publishCommitted(current.copy(messageNodes = committed.messageNodes, updateAt = committed.updateAt))
+                    }
+                }
+            }
+            conversationRepository.refreshProactiveIndex(committed)
+            return true
         }
-        val nodes = synchronized(localNodesLock) { localNodes }
-
-        // 校验 1 + 2：只能基于读到的内容做增量
-        if (nodes.size < base.messageNodes.size) {
-            Log.e(
-                TAG,
-                "Refusing to save proactive message for $conversationId: " +
-                    "node count would shrink ${base.messageNodes.size} -> ${nodes.size}",
-            )
-            return false
-        }
-
-        // 校验 3：期间数据库没被改过（用户没在聊天）
-        val latest = runCatching { conversationRepository.getConversationById(conversationId) }
-            .getOrNull()
-        if (latest == null) {
-            Log.e(TAG, "Refusing to save: conversation $conversationId vanished")
-            return false
-        }
-        if (latest.updateAt != base.updateAt) {
-            Log.w(
-                TAG,
-                "Skipping proactive save for $conversationId: conversation changed underneath " +
-                    "(updateAt ${base.updateAt} -> ${latest.updateAt}); user is probably chatting.",
-            )
-            ProactiveMessageLog.log(
-                appContext, ProactiveMessageLog.Outcome.SKIPPED, "保存校验",
-                "生成期间该对话有了新消息（你可能正在聊天），为避免覆盖你的内容，" +
-                    "本轮主动消息没有写入。",
-            )
-            return false
-        }
-
-        val updated = latest.copy(
-            messageNodes = nodes,
-            updateAt = java.time.Instant.now(),
-        )
-        conversationRepository.updateConversation(updated)
-        // 对话可能正开着：session 是内存里的那份，只写库页面不会刷新，
-        // 于是「执行日志显示已发送」但聊天窗口里什么都没有
-        chatService.publishConversationUpdate(updated)
-        Log.d(TAG, "Saved proactive message to $conversationId (${nodes.size} nodes)")
-        return true
+        return if (session == null) commit() else session.saveMutex.withLock { commit() }
     }
 
     private fun showProactiveNotification(
@@ -676,63 +564,6 @@ class ProactiveMessageRunner(
     }
 
     /**
-     * 基于 AI 消息 id 在对话里就地更新（保留 MessageNode.id，避免 Compose 重建/状态丢失）
-     * 或追加新 node。synchronized(session) 保护 read-modify-write，防止并发覆盖。
-     */
-    /**
-     * 把流式产出的 AI 消息合并进本轮的本地节点列表。
-     *
-     * **只改内存，不碰数据库。** 原实现每收到一个 chunk 就
-     * updateConversationState + saveConversation 落库一次，这不只是慢，
-     * 更要命的是它把「session 从哪来」变成了安全问题——session 若是
-     * 凭空造的空壳，第一次落库就把历史覆盖了。
-     *
-     * 现在流式过程完全不落库，落库只在整轮结束后做一次（见 persistResult），
-     * 而那时手里握着的是「读到的内容 + 本次新增」，结构上不可能变少。
-     */
-    private fun updateOrAppendAiMessage(aiMessage: UIMessage) {
-        synchronized(localNodesLock) {
-            val existingNodeIndex = localNodes.indexOfFirst { node ->
-                node.messages.any { it.id == aiMessage.id }
-            }
-            localNodes = if (existingNodeIndex >= 0) {
-                val oldNode = localNodes[existingNodeIndex]
-                val updatedNode = oldNode.copy(
-                    messages = oldNode.messages.map {
-                        if (it.id == aiMessage.id) aiMessage else it
-                    }
-                )
-                localNodes.toMutableList().apply { this[existingNodeIndex] = updatedNode }
-            } else {
-                localNodes + aiMessage.toMessageNode()
-            }
-        }
-    }
-
-    private val localNodesLock = Any()
-
-    /**
-     * 本轮生成所操作的对话内容，**全程只存在内存里**。
-     *
-     * 这是重构的核心。原实现把生成过程写进 ChatService 的 session，再靠
-     * saveConversation 落库，于是「session 从哪来」变成了安全问题——空壳
-     * session 一落库就是整段历史被覆盖。
-     *
-     * 现在：开工时读一次数据库存进 [loadedConversation]，之后所有增删改
-     * 都作用在 [loadedConversation] 的节点列表上，成功且校验通过才写回一次。
-     *
-     * 由此得到的结构保证：
-     *   · 不存在「空会话」——内容只能来自一次成功的数据库读取
-     *   · 写回时节点数一定 >= 读到的节点数（只追加，或删掉自己刚加的）
-     *   · 期间用户改了对话会被 updateAt 校验发现并放弃保存
-     */
-    @Volatile
-    private var loadedConversation: me.rerere.rikkahub.data.model.Conversation? = null
-
-    @Volatile
-    private var localNodes: List<me.rerere.rikkahub.data.model.MessageNode> = emptyList()
-
-    /**
      * 过滤历史消息中"悬空"的工具调用：
      * 若某条消息存在未执行且不可恢复的工具调用，说明工具调用链没有走完，
      * 直接把整条消息剔除，避免把结构不完整的 tool_use 发给 API 触发 400。
@@ -747,16 +578,23 @@ class ProactiveMessageRunner(
             !hasResumableTool
         }
     }
-
-    /**
-     * 整段回复只剩标记与标点才算沉默，避免正文里出现 "[PASS]" 就当放弃。
-     */
-    private fun isPassReply(text: String): Boolean {
-        val stripped = text
-            .replace(Regex("\\[JUMP]", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\[PASS]", RegexOption.IGNORE_CASE), "")
-            .replace(MARKER_NOISE_REGEX, "")
-        return stripped.isEmpty()
-    }
-
 }
+
+private val MARKER_NOISE_REGEX = Regex("[\\s\\p{Punct}。，、！？；：…—－“”‘’（）【】《》]+")
+
+internal enum class ProactiveReplyDecision { SEND, PASS, INCOMPLETE }
+
+/** replyText 已去掉跳转标记；正文里提到 [PASS] 仍应正常发送。 */
+internal fun classifyProactiveReply(replyText: String, replies: Collection<UIMessage>): ProactiveReplyDecision {
+    val body = replyText.replace("[PASS]", "", ignoreCase = true).replace(MARKER_NOISE_REGEX, "")
+    return when {
+        body.isNotEmpty() -> ProactiveReplyDecision.SEND
+        replies.any { message -> message.getTools().any { !it.isExecuted } } -> ProactiveReplyDecision.INCOMPLETE
+        else -> ProactiveReplyDecision.PASS
+    }
+}
+
+internal fun Conversation.matchesProactiveHistory(base: Conversation): Boolean =
+    !messageLoadIncomplete && !base.messageLoadIncomplete && id == base.id && assistantId == base.assistantId &&
+        createAt.toEpochMilli() == base.createAt.toEpochMilli() && updateAt.toEpochMilli() == base.updateAt.toEpochMilli() &&
+        rollingContextSummary == base.rollingContextSummary && messageNodes == base.messageNodes

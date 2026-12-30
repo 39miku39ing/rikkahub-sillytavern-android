@@ -4,12 +4,16 @@ import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.ServiceCompat
 import me.rerere.rikkahub.CHAT_GENERATION_FOREGROUND_CHANNEL_ID
 import me.rerere.rikkahub.utils.l10n
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 前台 Service — 后台生成时保持进程存活。
@@ -26,6 +30,7 @@ class GenerationForegroundService : Service() {
         const val EXTRA_TEXT = "extra_text"
         const val EXTRA_CONVERSATION_ID = "extra_conversation_id"
         private const val NOTIFICATION_ID = 3001
+        internal val isRunning = AtomicBoolean(false)
     }
 
     private var title: String = l10n("正在生成回复", "Generating reply")
@@ -36,10 +41,16 @@ class GenerationForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning.set(true)
         // 尽早调 startForeground()，避免 Android 12+ 超时崩溃
         // title/text 有默认值，onStartCommand 收到 intent 后会更新为实际内容
         try {
-            startForeground(NOTIFICATION_ID, buildNotification())
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), fgsType)
         } catch (e: Exception) {
             Log.e(TAG, "startForeground in onCreate failed", e)
         }
@@ -56,12 +67,27 @@ class GenerationForegroundService : Service() {
                 text = intent.getStringExtra(EXTRA_TEXT) ?: text
                 updateNotification()
             }
-            ACTION_STOP -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+            ACTION_STOP, null -> {
+                stopAndRemove()
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "dataSync foreground service reached timeout, stopping gracefully")
+        stopAndRemove()
+    }
+
+    override fun onDestroy() {
+        isRunning.set(false)
+        super.onDestroy()
+    }
+
+    private fun stopAndRemove() {
+        isRunning.set(false)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
     }
 
     private fun buildNotification(): Notification {
@@ -79,6 +105,14 @@ class GenerationForegroundService : Service() {
     }
 
     private fun updateNotification() {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.POST_NOTIFICATIONS,
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, buildNotification())
     }
 }

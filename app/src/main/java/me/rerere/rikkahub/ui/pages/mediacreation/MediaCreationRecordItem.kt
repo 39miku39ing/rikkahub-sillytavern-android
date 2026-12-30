@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -88,6 +89,10 @@ import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.components.ui.VideoPlayerDialog
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.ui.theme.GlassTier
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.iosLiquidGlass
+import me.rerere.rikkahub.ui.theme.isGlass
 import me.rerere.rikkahub.utils.toMessageTimeString
 import me.rerere.rikkahub.utils.writeClipboardText
 import me.rerere.ui.components.RikkaConfirmDialog
@@ -119,9 +124,13 @@ internal fun MediaCreationRecordItem(
     var preview by remember { mutableStateOf<MediaPreview?>(null) }
     val haptic = LocalHapticFeedback.current
 
+    val glass = LocalMaterialMode.current.isGlass
+    val shape = MaterialTheme.shapes.extraLarge
+    val rounded = shape as? RoundedCornerShape ?: RoundedCornerShape(28.dp)
     Card(
         modifier = modifier
             .fillMaxWidth()
+            .then(if (glass) Modifier.iosLiquidGlass(rounded, GlassTier.L1_CARD, enableLiveHaze = false) else Modifier)
             .then(
                 if (selected == null) {
                     // 里面的按钮、预览自己处理点按，只有点在空白处的长按会落到这里
@@ -138,8 +147,8 @@ internal fun MediaCreationRecordItem(
                 }
             ),
         // 内容离边 16dp，里面的小块圆角 12dp，和外圈同心
-        shape = MaterialTheme.shapes.extraLarge,
-        colors = CustomColors.cardColors,
+        shape = if (glass) rounded else shape,
+        colors = if (glass) CustomColors.cardColors.copy(containerColor = Color.Transparent) else CustomColors.cardColors,
         border = if (selected ?: editing) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
     ) {
         Box {
@@ -155,13 +164,14 @@ internal fun MediaCreationRecordItem(
                 )
                 when {
                     record.status.isActive -> RecordProgress(record)
-                    record.status == MediaCreationStatus.SUCCEEDED -> RecordOutputs(
+                    record.status != MediaCreationStatus.SUCCEEDED -> RecordFailure(record)
+                }
+                if (record.outputs.isNotEmpty()) {
+                    RecordOutputs(
                         record = record,
                         vm = vm,
                         onPreview = { preview = it },
                     )
-
-                    else -> RecordFailure(record)
                 }
                 RecordActions(node = node, vm = vm)
             }
@@ -312,7 +322,9 @@ private fun RecordProgress(record: MediaCreationRecord) {
         }
     }
     Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        color = MaterialTheme.colorScheme.surfaceContainerHighest.let {
+            if (LocalMaterialMode.current.isGlass) it.copy(alpha = 0.36f) else it
+        },
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -353,7 +365,8 @@ private fun RecordFailure(record: MediaCreationRecord) {
             Text(
                 text = when {
                     !cancelled -> record.error ?: record.status.label
-                    record.taskId != null -> stringResource(R.string.media_creation_page_cancelled_task_running)
+                    record.taskId != null && record.pendingOutputs.isEmpty() ->
+                        stringResource(R.string.media_creation_page_cancelled_task_running)
                     else -> record.status.label
                 },
                 style = MaterialTheme.typography.bodySmall,
@@ -464,6 +477,7 @@ private fun OutputMenu(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf(false) }
@@ -521,26 +535,20 @@ private fun OutputMenu(
                     runCatching { saveMediaToGallery(context, file, output.mimeType) }
                         .onSuccess {
                             toaster.show(
-                                context.getString(R.string.media_creation_page_saved_to_gallery),
+                                resources.getString(R.string.media_creation_page_saved_to_gallery),
                                 type = ToastType.Success,
                             )
                         }
                         .onFailure {
                             toaster.show(
-                                it.message ?: context.getString(R.string.media_creation_page_save_failed),
+                                it.message ?: resources.getString(R.string.media_creation_page_save_failed),
                                 type = ToastType.Error,
                             )
                         }
                 }
             }
             MenuItem(stringResource(R.string.share), HugeIcons.Share01) {
-                runCatching { shareMedia(context, file, output.mimeType) }
-                    .onFailure {
-                        toaster.show(
-                            it.message ?: context.getString(R.string.media_creation_page_share_failed),
-                            type = ToastType.Error,
-                        )
-                    }
+                shareMedia(context, file, output.mimeType)
             }
         }
     }
@@ -554,9 +562,11 @@ private fun RecordActions(
     val record = node.record
     val hasVersions = node.versionCount > 1
     val context = LocalContext.current
+    val promptCopied = stringResource(R.string.media_creation_page_prompt_copied)
     val toaster = LocalToaster.current
     var confirmCancel by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var confirmRerun by remember(record.id) { mutableStateOf(false) }
 
     // 右边的版本切换和左边的最后一行对齐
     Row(verticalAlignment = Alignment.Bottom) {
@@ -596,22 +606,13 @@ private fun RecordActions(
                 }
 
                 else -> {
-                    ActionChip(
-                        text = stringResource(
-                            if (record.taskId != null) {
-                                R.string.media_creation_page_resume
-                            } else {
-                                R.string.media_creation_page_retry
-                            }
-                        ),
-                        icon = HugeIcons.Refresh,
-                    ) { vm.retry(record) }
-                    // 服务端的任务可能已经取不回来了（被清掉、结果地址失效），而这一点客户端判断不了：
-                    // 留一个不依赖旧任务的出口，另起一个版本重新提交
-                    if (record.taskId != null) {
-                        ActionChip(stringResource(R.string.media_creation_page_rerun), HugeIcons.Refresh) {
-                            vm.rerun(record)
+                    if (record.canResume) {
+                        ActionChip(stringResource(R.string.media_creation_page_resume), HugeIcons.Refresh) {
+                            vm.retry(record)
                         }
+                    }
+                    ActionChip(stringResource(R.string.media_creation_page_rerun), HugeIcons.Refresh) {
+                        confirmRerun = true
                     }
                 }
             }
@@ -623,7 +624,7 @@ private fun RecordActions(
                 ActionIcon(stringResource(R.string.media_creation_page_copy_prompt), HugeIcons.Copy01) {
                     context.writeClipboardText(record.prompt)
                     toaster.show(
-                        context.getString(R.string.media_creation_page_prompt_copied),
+                        promptCopied,
                         type = ToastType.Success,
                     )
                 }
@@ -639,6 +640,20 @@ private fun RecordActions(
         if (hasVersions) {
             VersionSwitcher(node = node, onSwitch = { vm.switchVersion(node, it) })
         }
+    }
+
+    RikkaConfirmDialog(
+        show = confirmRerun,
+        title = stringResource(R.string.media_creation_page_rerun_title),
+        confirmText = stringResource(R.string.media_creation_page_rerun),
+        dismissText = stringResource(R.string.cancel),
+        onConfirm = {
+            confirmRerun = false
+            vm.rerun(record)
+        },
+        onDismiss = { confirmRerun = false },
+    ) {
+        Text(stringResource(R.string.media_creation_page_rerun_cost))
     }
 
     RikkaConfirmDialog(

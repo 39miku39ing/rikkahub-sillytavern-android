@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.translator
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -25,6 +27,9 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.db.entity.TranslationHistoryEntity
 import me.rerere.rikkahub.ui.components.ai.translationLanguageName
 import me.rerere.rikkahub.ui.components.ui.SwipeToDelete
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
+import me.rerere.rikkahub.ui.theme.liquidGlassHighlight
 import me.rerere.rikkahub.utils.toLocalDateTime
 import java.time.Instant
 import java.util.Locale
@@ -88,11 +93,16 @@ fun TranslationHistoryItem(
         modifier = modifier,
         shape = MaterialTheme.shapes.large,
     ) {
+        val glass = LocalMaterialMode.current.isGlass
+        val shape = MaterialTheme.shapes.large
+        val base = MaterialTheme.colorScheme.surfaceContainer
+        // 滑删底层始终绘制红色，保留实色遮挡，只叠加玻璃高光。
+        val panel = if (glass) Modifier.background(base, shape).liquidGlassHighlight(shape = shape) else Modifier
         Surface(
             onClick = onClick,
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surfaceContainer,
-            modifier = Modifier.fillMaxWidth(),
+            shape = shape,
+            color = if (glass) Color.Transparent else base,
+            modifier = Modifier.fillMaxWidth().then(panel),
         ) {
             Column(
                 modifier = Modifier.padding(16.dp),

@@ -76,12 +76,12 @@ internal object BuiltinSkills {
 }
 
 /**
- * 合并用户技能与内置技能，用户技能在前；与用户技能同名的内置技能会被隐藏。
+ * 应用目录 > 内置 > 公共目录。公共文件不能遮蔽已安装的技能。
  */
 internal fun mergeWithBuiltinSkills(
     local: List<SkillMetadata>,
     builtin: List<SkillMetadata>,
+    shared: List<SkillMetadata> = emptyList(),
 ): List<SkillMetadata> {
-    val localNames = local.mapTo(HashSet()) { it.name }
-    return local + builtin.filter { it.name !in localNames }
+    return (local + builtin + shared).distinctBy { it.name }
 }

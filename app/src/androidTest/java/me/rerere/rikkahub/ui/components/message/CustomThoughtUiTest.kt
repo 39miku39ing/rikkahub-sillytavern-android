@@ -65,11 +65,34 @@ class CustomThoughtUiTest {
         compose.onNodeWithText("自定义思考链").performClick()
         compose.onNodeWithText("CUSTOM_MARKER").assertIsDisplayed()
         compose.runOnIdle { display.value = display.value.copy(hideNativeReasoning = true) }
+        // Removing the preceding block can reattach the Markdown layout on a later frame.
+        compose.waitUntil(timeoutMillis = 3000) { compose.onNodeWithText("CUSTOM_MARKER").isDisplayed() }
         compose.onNodeWithText("CUSTOM_MARKER").assertIsDisplayed()
         compose.runOnIdle { display.value = display.value.copy(customThought = config.copy(enabled = false)) }
         compose.onNodeWithText("自定义思考链").assertDoesNotExist()
         compose.onNodeWithText("BEFORE<rainchain>CUSTOM_MARKER</rainchain>AFTER").assertIsDisplayed()
         assertEquals("BEFORE<rainchain>CUSTOM_MARKER</rainchain>AFTER", (parts.last() as UIMessagePart.Text).text)
+    }
+
+    @Test fun twoThoughtsRemainIndependentWhenBubbleBoundariesChange() {
+        val display = mutableStateOf(DisplaySetting(customThought = config, showAssistantBubble = true))
+        val parts = listOf(UIMessagePart.Text("<rainchain>FIRST</rainchain>one\n\ntwo<rainchain>SECOND</rainchain>"))
+        compose.setContent {
+            MaterialTheme {
+                CompositionLocalProvider(LocalSettings provides Settings(displaySetting = display.value)) {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        MessagePartsBlock(assistant = null, messageDepth = 0, role = MessageRole.ASSISTANT,
+                            model = null, parts = parts, annotations = emptyList(), loading = false, renderCards = false)
+                    }
+                }
+            }
+        }
+        compose.onAllNodesWithText("自定义思考链")[1].performScrollTo().performClick()
+        compose.onNodeWithText("FIRST").assertDoesNotExist()
+        compose.onNodeWithText("SECOND").assertExists()
+        compose.runOnIdle { display.value = display.value.copy(splitAssistantBubble = true) }
+        compose.onNodeWithText("FIRST").assertDoesNotExist()
+        compose.onNodeWithText("SECOND").assertExists()
     }
 
     @Test fun settingsRuleEditingAndThreeSwitchesAreIndependent() {
@@ -79,14 +102,16 @@ class CustomThoughtUiTest {
                 CustomThoughtSettingsEditor(display.value) { update -> display.value = update(display.value) }
             }
         } }
-        compose.onNodeWithTag("hide-native-reasoning").performClick()
+        compose.onNodeWithTag("hide-native-reasoning").performScrollTo().performClick()
         compose.runOnIdle {
             assertTrue(display.value.hideNativeReasoning)
             assertFalse(display.value.customThought.enabled)
             assertFalse(display.value.customThought.excludeFromRequests)
         }
-        compose.onNodeWithTag("enable-custom-thought").performClick()
-        compose.onNodeWithTag("exclude-custom-thought").performClick()
+        compose.onNodeWithTag("enable-custom-thought").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("exclude-custom-thought").performScrollTo().performClick()
+        compose.waitForIdle()
         compose.onNodeWithText("新增规则").performScrollTo().performClick()
         compose.onNodeWithText("开始标签").performScrollTo().performTextInput("<rainchain>")
         compose.onNodeWithText("结束标签").performScrollTo().performTextInput("</rainchain>")

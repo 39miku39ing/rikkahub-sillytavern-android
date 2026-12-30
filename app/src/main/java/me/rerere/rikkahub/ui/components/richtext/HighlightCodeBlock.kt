@@ -98,8 +98,8 @@ fun HighlightCodeBlock(
     // 设置页预览用：拖到一半时 LocalSettings 还没落盘，直接传当前值避免滞后
     fontScaleOverride: Float? = null,
 ) {
-    // 有 WebView 存活时，输入栏的模糊/玻璃效果必须让位
-    TrackWebViewPresence()
+    // 仅在真正创建 WebView 时（CodeBlockPreview / Mermaid）才上报 WebViewPresence，
+    // 普通代码高亮块是纯 Compose 文本，避免误伤顶栏渐隐与输入栏实时液态玻璃。
     val darkMode = LocalDarkMode.current
     val colorPalette = if (darkMode) AtomOneDarkPalette else AtomOneLightPalette
     val scrollState = rememberScrollState()
@@ -109,7 +109,9 @@ fun HighlightCodeBlock(
     val context = LocalContext.current
     val settings = LocalSettings.current
     val normalizedLanguage = remember(language) { language.lowercase() }
-    val canInlinePreview = completeCodeBlock && normalizedLanguage in PREVIEWABLE_LANGUAGES
+    val allowPreview = completeCodeBlock && LocalMessageRenderPolicy.current.allowWebView
+    val canInlinePreview = allowPreview && normalizedLanguage in PREVIEWABLE_LANGUAGES &&
+        remember(code) { hasCompleteCardSource(code) }
     var previewMode by remember(canInlinePreview, code, normalizedLanguage) {
         mutableStateOf(false)
     }
@@ -167,7 +169,6 @@ fun HighlightCodeBlock(
                 code = code,
                 createDocumentLauncher = createDocumentLauncher,
                 navController = navController,
-                completeCodeBlock = completeCodeBlock,
                 previewMode = previewMode,
                 canInlinePreview = canInlinePreview,
                 onTogglePreviewMode = {
@@ -188,7 +189,7 @@ fun HighlightCodeBlock(
                             .height(200.dp),
                     )
                 }
-                completeCodeBlock && normalizedLanguage == "mermaid" -> {
+                allowPreview && normalizedLanguage == "mermaid" -> {
                     Mermaid(
                         code = code,
                         modifier = Modifier.fillMaxWidth(),
@@ -375,7 +376,6 @@ private fun HighlightCodeActions(
     code: String,
     createDocumentLauncher: ManagedActivityResultLauncher<String, Uri?>,
     navController: Navigator,
-    completeCodeBlock: Boolean = true,
     previewMode: Boolean = false,
     canInlinePreview: Boolean = false,
     onTogglePreviewMode: () -> Unit = {},
@@ -466,9 +466,6 @@ private fun HighlightCodeActions(
                         .padding(4.dp)
                         .size(iconSize)
                 )
-            }
-
-            if (completeCodeBlock && normalizedLanguage in PREVIEWABLE_LANGUAGES) {
                 Icon(
                     imageVector = HugeIcons.Eye,
                     contentDescription = stringResource(id = R.string.code_block_preview),
@@ -494,6 +491,9 @@ private fun CodeBlockPreview(
     language: String,
     modifier: Modifier = Modifier,
 ) {
+    // 仅在内联 WebView 预览激活时暂停实时 Haze/离屏层采样，并经 1 帧门控待外层 hazeSource 摘除后再挂 WebView
+    TrackWebViewPresence()
+    val safeToMountWebView = rememberSafeWebViewMountReady()
     val state = rememberWebViewState(
         data = buildCodePreviewHtml(code = code, language = language),
         baseUrl = "https://rikkahub.local",
@@ -506,10 +506,14 @@ private fun CodeBlockPreview(
         }
     )
 
-    WebView(
-        state = state,
-        modifier = modifier.clip(RoundedCornerShape(4.dp)),
-    )
+    if (safeToMountWebView) {
+        WebView(
+            state = state,
+            modifier = modifier.clip(RoundedCornerShape(4.dp)),
+        )
+    } else {
+        Box(modifier = modifier.clip(RoundedCornerShape(4.dp)))
+    }
 }
 
 private fun buildCodePreviewHtml(code: String, language: String): String {

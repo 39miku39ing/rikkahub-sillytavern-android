@@ -33,6 +33,8 @@ private val LONE_WRAPPER_REGEX = Regex(
     RegexOption.IGNORE_CASE,
 )
 
+private val EXCESS_BLANK_LINES_REGEX = Regex("\n{3,}")
+
 object OutputTagCleanupTransformer : OutputMessageTransformer {
 
     override suspend fun visualTransform(
@@ -76,7 +78,7 @@ internal fun String.cleanPresetMarkup(): String {
     text = SIDE_EFFECT_MACRO.replace(text, "")
 
     // 宏删掉后可能留下整行空白，压掉多余空行
-    text = text.replace(Regex("\n{3,}"), "\n\n")
+    text = EXCESS_BLANK_LINES_REGEX.replace(text, "\n\n")
 
     return text.trim()
 }

@@ -7,6 +7,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -24,19 +25,27 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.isActive
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
@@ -48,6 +57,7 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
+import me.rerere.rikkahub.ui.components.richtext.LocalMessageRenderPolicy
 import me.rerere.rikkahub.ui.components.ui.ChainOfThoughtScope
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.modifier.shimmer
@@ -70,12 +80,17 @@ private class ReasoningState(
 ) {
     var expandState by mutableStateOf(ReasoningCardState.Collapsed)
     var duration by mutableStateOf(initialDuration)
+    var autoFollow by mutableStateOf(true)
 
     fun onExpandedChange(nextExpanded: Boolean, loading: Boolean) {
         expandState = if (loading) {
             if (nextExpanded) ReasoningCardState.Expanded else ReasoningCardState.Preview
         } else {
             if (nextExpanded) ReasoningCardState.Expanded else ReasoningCardState.Collapsed
+        }
+        // 流式阶段用户切回预览窗时恢复自动跟随到底部
+        if (loading && expandState == ReasoningCardState.Preview) {
+            autoFollow = true
         }
     }
 }
@@ -84,56 +99,136 @@ private class ReasoningState(
 private fun rememberReasoningState(reasoning: UIMessagePart.Reasoning): Pair<ReasoningState, Boolean> {
     val settings = LocalSettings.current
     val loading = reasoning.finishedAt == null
-    val scrollState = rememberScrollState()
 
-    val state = remember(reasoning.createdAt) {
-        ReasoningState(
-            scrollState = scrollState,
-            initialDuration = reasoning.finishedAt?.let { it - reasoning.createdAt }
-                ?: (Clock.System.now() - reasoning.createdAt)
-        )
-    }
+    return key(reasoning.createdAt) {
+        val scrollState = rememberScrollState()
+        val state = remember {
+            ReasoningState(
+                scrollState = scrollState,
+                initialDuration = reasoning.finishedAt?.let { it - reasoning.createdAt }
+                    ?: (Clock.System.now() - reasoning.createdAt)
+            )
+        }
+        val isDraggedState = scrollState.interactionSource.collectIsDraggedAsState()
 
-    LaunchedEffect(reasoning.reasoning, loading) {
-        if (loading) {
-            if (!state.expandState.expanded && settings.displaySetting.showThinkingContent)
-                state.expandState = ReasoningCardState.Preview
-            scrollState.animateScrollTo(scrollState.maxValue)
-        } else {
-            if (state.expandState.expanded) {
-                state.expandState = if (settings.displaySetting.autoCloseThinking)
-                    ReasoningCardState.Collapsed
-                else
-                    ReasoningCardState.Expanded
+        // 卡片展开/收起生命周期与流式滚动解耦，不再因每个 Token 重启 Effect
+        LaunchedEffect(
+            state,
+            loading,
+            settings.displaySetting.showThinkingContent,
+            settings.displaySetting.autoCloseThinking,
+        ) {
+            if (loading) {
+                if (!state.expandState.expanded && settings.displaySetting.showThinkingContent) {
+                    state.expandState = ReasoningCardState.Preview
+                }
+            } else {
+                if (state.expandState.expanded) {
+                    state.expandState = if (settings.displaySetting.autoCloseThinking)
+                        ReasoningCardState.Collapsed
+                    else
+                        ReasoningCardState.Expanded
+                }
             }
         }
-    }
 
-    LaunchedEffect(loading) {
-        if (loading) {
-            while (isActive) {
-                state.duration = (reasoning.finishedAt ?: Clock.System.now()) - reasoning.createdAt
-                delay(50)
+        // 流式跟随仅监听内容最大滚动范围（maxValue），使用同步 scrollTo 消除高频重启 animateScrollTo 的顿挫；
+        // 在 snapshotFlow 内直接读取 autoFollow / isDraggedState / isScrollInProgress，保护用户拖拽与惯性滚动
+        val isPreviewLoading = loading && state.expandState == ReasoningCardState.Preview
+        LaunchedEffect(state, isPreviewLoading) {
+            if (!isPreviewLoading) return@LaunchedEffect
+            snapshotFlow {
+                val max = scrollState.maxValue
+                if (
+                    !state.autoFollow ||
+                    isDraggedState.value ||
+                    scrollState.isScrollInProgress ||
+                    max == Int.MAX_VALUE ||
+                    max <= 0
+                ) {
+                    -1
+                } else {
+                    max
+                }
+            }
+                .filter { it > 0 }
+                .collect { maxValue ->
+                    if (
+                        state.autoFollow &&
+                        !isDraggedState.value &&
+                        !scrollState.isScrollInProgress &&
+                        scrollState.value < maxValue
+                    ) {
+                        scrollState.scrollTo(maxValue)
+                    }
+                }
+        }
+
+        LaunchedEffect(state, loading, reasoning.finishedAt) {
+            if (loading) {
+                while (isActive) {
+                    state.duration = (Clock.System.now() - reasoning.createdAt).coerceAtLeast(Duration.ZERO)
+                    delay(50)
+                }
+            } else {
+                reasoning.finishedAt?.let { finished ->
+                    state.duration = (finished - reasoning.createdAt).coerceAtLeast(Duration.ZERO)
+                }
             }
         }
-    }
 
-    return state to loading
+        state to loading
+    }
 }
 
 @Composable
 private fun ReasoningContent(
+    extraModeInjectionIds: Set<kotlin.uuid.Uuid>,
+    extraLorebookIds: Set<kotlin.uuid.Uuid>,
     reasoning: UIMessagePart.Reasoning,
     assistant: Assistant?,
-    expandState: ReasoningCardState,
-    scrollState: ScrollState,
+    state: ReasoningState,
     fadeHeight: Float,
     loading: Boolean,
 ) {
-    val reasoningRegexes = LocalSettings.current.allRegexesOf(assistant)
+    val expandState = state.expandState
+    val scrollState = state.scrollState
+    val density = LocalDensity.current
+    val bottomTolerancePx = remember(density) { with(density) { 24.dp.toPx() } }
+    val reasoningNestedScroll = remember(state, bottomTolerancePx) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource,
+            ): Offset {
+                val max = scrollState.maxValue
+                if (max == Int.MAX_VALUE || max <= 0) {
+                    return Offset.Zero
+                }
+                when {
+                    // 仅当思考框实际消费了向历史方向的滚动（consumed.y > 0）时暂停跟随，避免空滚动误锁存
+                    source == NestedScrollSource.UserInput && consumed.y > 0f -> {
+                        state.autoFollow = false
+                    }
+                    // 用户手动或惯性向下滚回底部 24dp 容差内时恢复自动跟随
+                    consumed.y < 0f && (max - scrollState.value) <= bottomTolerancePx -> {
+                        state.autoFollow = true
+                    }
+                    // 已在底部且用户继续向下推动时主动恢复跟随
+                    source == NestedScrollSource.UserInput && available.y < 0f && scrollState.value == max -> {
+                        state.autoFollow = true
+                    }
+                }
+                return Offset.Zero
+            }
+        }
+    }
+    val reasoningRegexes = LocalSettings.current.allRegexesOf(assistant, extraModeInjectionIds, extraLorebookIds)
     // 流式期间不跑正则：每个 chunk 都全量替换会拖慢重组，生成结束后再处理一次
-    val displayReasoning = remember(reasoning.reasoning, reasoningRegexes, loading) {
-        if (loading) {
+    val isStreaming = loading || LocalMessageRenderPolicy.current.isStreaming
+    val displayReasoning = remember(reasoning.reasoning, reasoningRegexes, isStreaming) {
+        if (isStreaming) {
             reasoning.reasoning
         } else {
             reasoning.reasoning.replaceRegexes(
@@ -159,26 +254,38 @@ private fun ReasoningContent(
                     contentModifier
                         .graphicsLayer { alpha = 0.99f }
                         .drawWithCache {
-                            val brush = Brush.verticalGradient(
-                                startY = 0f,
-                                endY = size.height,
-                                colorStops = arrayOf(
-                                    0.0f to Color.Transparent,
-                                    (fadeHeight / size.height) to Color.Black,
-                                    (1 - fadeHeight / size.height) to Color.Black,
-                                    1.0f to Color.Transparent
+                            val stop = if (size.height > 0f) {
+                                (fadeHeight / size.height).coerceIn(0f, 0.5f)
+                            } else {
+                                0f
+                            }
+                            val brush = if (size.height > 0f && stop > 0f) {
+                                Brush.verticalGradient(
+                                    startY = 0f,
+                                    endY = size.height,
+                                    colorStops = arrayOf(
+                                        0.0f to Color.Transparent,
+                                        stop to Color.Black,
+                                        (1f - stop) to Color.Black,
+                                        1.0f to Color.Transparent,
+                                    )
                                 )
-                            )
+                            } else {
+                                null
+                            }
                             onDrawWithContent {
                                 drawContent()
-                                drawRect(
-                                    brush = brush,
-                                    size = Size(size.width, size.height),
-                                    blendMode = BlendMode.DstIn,
-                                )
+                                if (brush != null) {
+                                    drawRect(
+                                        brush = brush,
+                                        size = Size(size.width, size.height),
+                                        blendMode = BlendMode.DstIn,
+                                    )
+                                }
                             }
                         }
                         .heightIn(max = 100.dp)
+                        .nestedScroll(reasoningNestedScroll)
                         .verticalScroll(scrollState)
                 } else {
                     contentModifier
@@ -188,13 +295,15 @@ private fun ReasoningContent(
         val reasoningContent = @Composable {
             MarkdownBlock(
                 content = displayReasoning,
+                isStreaming = isStreaming,
+                renderCards = false,
                 style = reasoningTextStyle,
                 modifier = Modifier.fillMaxSize(),
             )
         }
         // 流式生成期间不启用 SelectionContainer，避免 selectable 列表并发修改导致的
         // ConcurrentModificationException（详见 ChatMessage.kt 文本块同样处理）。
-        if (loading) {
+        if (isStreaming) {
             reasoningContent()
         } else {
             SelectionContainer {
@@ -211,6 +320,8 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
     assistant: Assistant?,
     fadeHeight: Float = 64f,
     collapsedAdaptiveWidth: Boolean = false,
+    extraModeInjectionIds: Set<kotlin.uuid.Uuid> = emptySet(),
+    extraLorebookIds: Set<kotlin.uuid.Uuid> = emptySet(),
 ) {
     val (state, loading) = rememberReasoningState(reasoning)
     val thinkingTitle = reasoning.reasoning.extractThinkingTitle()
@@ -257,10 +368,11 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
         contentVisible = state.expandState != ReasoningCardState.Collapsed,
         content = {
             ReasoningContent(
+                extraModeInjectionIds = extraModeInjectionIds,
+                extraLorebookIds = extraLorebookIds,
                 reasoning = reasoning,
                 assistant = assistant,
-                expandState = state.expandState,
-                scrollState = state.scrollState,
+                state = state,
                 fadeHeight = fadeHeight,
                 loading = loading,
             )

@@ -1,0 +1,3 @@
+<resources>
+    <string name="message_search_failed">搜索失败，请尝试其他关键词或重建消息索引。</string>
+</resources>

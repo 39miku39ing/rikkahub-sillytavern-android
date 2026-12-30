@@ -40,6 +40,17 @@ fun parseDiffStats(diff: String): DiffStats {
     return DiffStats(additions, deletions)
 }
 
+internal const val DIFF_LINE_MAX_CHARS = 1000
+
+/** 仅限制参与 IntrinsicSize.Max 测量的文本，避免超长行宽度超过 Compose Constraints 上限。 */
+internal fun truncateDiffLine(line: String, maxChars: Int = DIFF_LINE_MAX_CHARS): String {
+    require(maxChars >= 0)
+    if (line.length <= maxChars) return line
+    val splitsPair = maxChars > 0 && line[maxChars - 1].isHighSurrogate() && line[maxChars].isLowSurrogate()
+    val end = if (splitsPair) maxChars - 1 else maxChars
+    return "${line.substring(0, end)}… +${line.length - end} chars"
+}
+
 /**
  * 渲染 unified diff 文本, 按行前缀着色, 支持横向滚动; 纵向滚动由调用方容器提供
  *
@@ -109,7 +120,7 @@ private fun DiffLine(line: String) {
             MaterialTheme.colorScheme.onSurface to Color.Transparent
     }
     Text(
-        text = line.ifEmpty { " " },
+        text = remember(line) { truncateDiffLine(line).ifEmpty { " " } },
         color = textColor,
         fontFamily = FontFamily.Monospace,
         fontSize = 11.sp,

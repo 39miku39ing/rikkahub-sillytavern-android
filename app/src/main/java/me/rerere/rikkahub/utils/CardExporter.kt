@@ -4,10 +4,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
-import android.util.Base64
+import java.util.Base64
+import java.nio.ByteBuffer
+import me.rerere.rikkahub.ui.pages.assistant.detail.TavernCardAssetOffloader
 import kotlinx.serialization.json.*
 import java.io.ByteArrayOutputStream
-import java.io.OutputStream
+import java.io.File
 import java.util.zip.CRC32
 
 /**
@@ -15,6 +17,10 @@ import java.util.zip.CRC32
  * 对齐 SillyTavern V3 spec
  */
 object CardExporter {
+    private const val MIB = 1024 * 1024
+    private const val MAX_JSON = 16 * MIB
+    private const val MAX_PNG = 64 * MIB
+    private val signature = byteArrayOf(0x89.toByte(), 80, 78, 71, 13, 10, 26, 10)
 
     /**
      * 将角色卡 JSON 嵌入到已有图片的 PNG tEXt chunk 中
@@ -22,54 +28,72 @@ object CardExporter {
      */
     fun embedCardToPng(imageUri: Uri, context: Context, cardJson: String): ByteArray? {
         val originalBytes = try {
-            context.contentResolver.openInputStream(imageUri)?.use { it.readBytes() }
-        } catch (_: Exception) { null } ?: return null
+            context.contentResolver.openInputStream(imageUri)?.use { input ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    require(out.size() + count <= MAX_PNG) { "原图超过 64 MiB，请更换小图" }
+                    out.write(buffer, 0, count)
+                }
+                out.toByteArray()
+            }
+        } catch (_: java.io.IOException) { null } ?: return null
 
         // 检查是否为有效 PNG
-        val isPng = originalBytes.size >= 8 &&
-            originalBytes[0] == 0x89.toByte() &&
-            originalBytes[1] == 0x50.toByte()
+        val isPng = originalBytes.size >= 8 && signature.indices.all { originalBytes[it] == signature[it] }
 
         val pngBytes = if (isPng) {
             originalBytes
         } else {
-            // 非PNG格式 → 转PNG
+            // 先检查尺寸，避免压缩体积很小的超大头像在转换时耗尽内存。
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(originalBytes, 0, originalBytes.size, bounds)
+            require(bounds.outWidth in 1..TavernCardAssetOffloader.MAX_IMAGE_DIMENSION &&
+                bounds.outHeight in 1..TavernCardAssetOffloader.MAX_IMAGE_DIMENSION) {
+                "头像无法解码或尺寸超过 4096 像素，请更换图片"
+            }
             val bitmap = try {
                 BitmapFactory.decodeByteArray(originalBytes, 0, originalBytes.size)
             } catch (_: Exception) { null } ?: return null
             val stream = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-            bitmap.recycle()
+            try {
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) return null
+            } finally {
+                bitmap.recycle()
+            }
             stream.toByteArray()
         }
 
-        // 官方双 chunk 写法：chara=V2 兼容格式，ccv3=V3 格式（导入时 ccv3 优先）
-        val parsed = try {
-            Json.parseToJsonElement(cardJson).jsonObject
-        } catch (_: Exception) { null } ?: return null
-
-        val v2Json = JsonObject(parsed.toMap() + mapOf(
-            "spec" to JsonPrimitive("chara_card_v2"),
-            "spec_version" to JsonPrimitive("2.0")
-        )).toString()
-        val charaB64 = Base64.encodeToString(v2Json.toByteArray(), Base64.NO_WRAP)
-        val result = injectTextChunk(pngBytes, "chara", charaB64)
-
-        // ccv3 chunk：与官方一致，强制 spec=chara_card_v3 / spec_version=3.0
-        val v3Json = JsonObject(parsed.toMap() + mapOf(
-            "spec" to JsonPrimitive("chara_card_v3"),
-            "spec_version" to JsonPrimitive("3.0")
-        )).toString()
-        val ccv3B64 = Base64.encodeToString(v3Json.toByteArray(), Base64.NO_WRAP)
-        return injectTextChunk(result, "ccv3", ccv3B64)
+        return replaceCardChunks(pngBytes, cardJson)
     }
 
     /**
-     * 构建 V3 spec JSON — 对齐 SillyTavern chara_card_v3 官方格式
+     * 构建 V3 spec JSON — 对齐 SillyTavern chara_card_v3 官方格式。
+     * 传入 [context] 时，对本地落盘的 `embedded://assets/...` 资产按需回填 `data:<mime>;base64,...`
+     * 单文件 ≤8MiB，最终 JSON ≤16MiB；无法携带本地资产时终止导出。
      */
-    fun buildV3CardJson(assistant: me.rerere.rikkahub.data.model.Assistant): String {
+    fun buildV3CardJson(
+        assistant: me.rerere.rikkahub.data.model.Assistant,
+        context: Context? = null,
+        onSkippedBackfill: ((Int) -> Unit)? = null,
+    ): String {
+        val assetDir = context?.let {
+            me.rerere.rikkahub.data.st.expressions.SpriteRepository.charxAssetDir(it, assistant.id)
+        }
+        return buildV3CardJsonFromDir(assistant, assetDir, onSkippedBackfill)
+    }
+
+    internal fun buildV3CardJsonFromDir(
+        assistant: me.rerere.rikkahub.data.model.Assistant,
+        assetDir: File?,
+        onSkippedBackfill: ((Int) -> Unit)? = null,
+    ): String {
         val tav = assistant.tavernData
-        return buildJsonObject {
+        var remainingBackfillBytes = MAX_JSON / 4 * 3
+        var fileCount = 0
+        val resultJson = buildJsonObject {
             put("spec", "chara_card_v3")
             // 官方 ccv3 与 V3 JSON 导出均强制 3.0，不沿用导入时的旧版本号
             put("spec_version", "3.0")
@@ -90,12 +114,39 @@ object CardExporter {
                 putJsonArray("group_only_greetings") { tav?.groupOnlyGreetings?.forEach { add(it) } }
                 if (tav?.assets?.isNotEmpty() == true) {
                     putJsonArray("assets") {
-                        tav.assets.forEach { asset ->
+                        val plan = TavernCardAssetOffloader.InlineAssetPlan(tav.assets)
+                        tav.assets.forEachIndexed { index, asset ->
+                            val uri = asset.uri.trim()
+                            val exportUri = when {
+                                TavernCardAssetOffloader.isExternalOrDefaultUri(uri) -> uri
+                                uri.startsWith("data:", true) -> {
+                                    if (plan.needsFile(index, uri)) {
+                                        require(TavernCardAssetOffloader.decodeBoundedDataUri(uri) != null) {
+                                            "资产 ${asset.name} 无效或超过 8 MiB，已取消导出"
+                                        }
+                                    }
+                                    uri
+                                }
+                                else -> {
+                                    val file = assetDir?.let { resolveExportAssetFile(it, uri) }
+                                    val bytes = file?.let { readExportAsset(it, remainingBackfillBytes) }
+                                    if (file == null || bytes == null) {
+                                        onSkippedBackfill?.invoke(1)
+                                        error("资产 ${asset.name} 缺失、无法读取、超过单文件 8 MiB 或角色卡容量限制，已取消导出")
+                                    }
+                                    remainingBackfillBytes -= bytes.size
+                                    val mime = TavernCardAssetOffloader.extToMime(asset.ext.ifBlank { file.extension })
+                                    "data:$mime;base64,${Base64.getEncoder().encodeToString(bytes)}"
+                                }
+                            }
+                            if (plan.needsFile(index, exportUri)) {
+                                require(++fileCount <= TavernCardAssetOffloader.MAX_INLINE_DATA_ASSETS) { "需落盘的资产超过 64 个，已取消导出" }
+                            }
                             addJsonObject {
                                 put("type", asset.type)
                                 put("name", asset.name)
-                                put("uri", asset.uri)
-                                put("ext", asset.ext)
+                                put("uri", exportUri)
+                                put("ext", asset.ext.trim().removePrefix(".").lowercase().ifBlank { "unknown" })
                             }
                         }
                     }
@@ -118,9 +169,9 @@ object CardExporter {
                 if (!tav?.extensionsRaw.isNullOrBlank()) {
                     // 有原始 JSON 时原样带回（无损）
                     put("extensions", kotlinx.serialization.json.Json.parseToJsonElement(tav!!.extensionsRaw))
-                } else if (tav?.extensions?.isNotEmpty() == true) {
+                } else {
                     putJsonObject("extensions") {
-                        tav.extensions.forEach { (k, v) -> put(k, v) }
+                        tav?.extensions?.forEach { (k, v) -> put(k, v) }
                     }
                 }
                 if (tav?.embeddedBook != null) {
@@ -129,14 +180,24 @@ object CardExporter {
                         put("description", tav.embeddedBook.description)
                         if (!tav.embeddedBook.extensionsRaw.isNullOrBlank()) {
                             put("extensions", kotlinx.serialization.json.Json.parseToJsonElement(tav.embeddedBook.extensionsRaw))
-                        } else if (tav.embeddedBook.extensions.isNotEmpty()) {
+                        } else {
                             putJsonObject("extensions") {
                                 tav.embeddedBook.extensions.forEach { (k, v) -> put(k, v) }
                             }
                         }
-                        putJsonObject("entries") {
+                        // SillyTavern convertCharacterBook 使用 entries.forEach，内嵌书必须是数组。
+                        putJsonArray("entries") {
+                            // 先预留所有原始 ID，避免给重复项分配到后续条目的 ID。
+                            val reserved = tav.embeddedBook.entries.mapTo(mutableSetOf()) { it.id }
+                            val written = mutableSetOf<Int>()
+                            var nextId = 0
                             tav.embeddedBook.entries.forEach { entry ->
-                                put(entry.id.toString(), buildJsonObject {
+                                val exportId = if (written.add(entry.id)) entry.id else {
+                                    while (nextId in reserved) nextId++
+                                    nextId++
+                                }
+                                addJsonObject {
+                                    put("id", exportId)
                                     putJsonArray("keys") { entry.keys.forEach { add(it) } }
                                     putJsonArray("secondary_keys") { entry.secondaryKeys.forEach { add(it) } }
                                     put("content", entry.content)
@@ -151,10 +212,13 @@ object CardExporter {
                                     // 官方 V2/V3 character_book 规范字段是 insertion_order（world-info.js: order: entry.insertion_order）
                                     put("insertion_order", entry.priority)
                                     put("disable", entry.disable)
+                                    put("enabled", !entry.disable)
+                                    put("case_sensitive", entry.caseSensitive)
                                     put("caseSensitive", entry.caseSensitive)
                                     put("useRegex", entry.useRegex)
                                     // 官方 V2 规范字段名（convertCharacterBook 不读，但 spec 与第三方工具按此识别）
-                                    put("use_regex", true)
+                                    put("use_regex", entry.useRegex)
+                                    if (entry.outletName.isNotBlank()) put("outlet_name", entry.outletName)
                                     put("probability", entry.probability)
                                     put("sticky", entry.sticky)
                                     put("cooldown", entry.cooldown)
@@ -181,6 +245,8 @@ object CardExporter {
                                     }
                                     // 官方 convertCharacterBook 只从 extensions 读取这些字段（顶层写了也会被忽略）
                                     extMap["position"] = JsonPrimitive(entry.position)
+                                    if (entry.outletName.isBlank()) extMap.remove("outlet_name")
+                                    else extMap["outlet_name"] = JsonPrimitive(entry.outletName)
                                     extMap["depth"] = JsonPrimitive(entry.depth)
                                     extMap["selectiveLogic"] = JsonPrimitive(entry.selectiveLogic)
                                     extMap["role"] = JsonPrimitive(entry.role)
@@ -222,86 +288,135 @@ object CardExporter {
                                     // 官方 convertWorldInfoToCharacterBook：probability 与 useProbability 都写进 extensions
                                     extMap["probability"] = JsonPrimitive(entry.probability)
                                     extMap["useProbability"] = JsonPrimitive(entry.useProbability)
+                                    // Imported aliases must not override edits when this card is opened again.
+                                    extMap.remove("use_probability")
+                                    extMap.remove("selective_logic")
+                                    extMap.remove("outletName")
+                                    extMap.remove("outlet")
+                                    extMap.remove("scanDepth")
+                                    extMap.remove("automationId")
+                                    extMap.remove("inclusionGroup")
+                                    extMap.remove("displayIndex")
+                                    extMap.remove("displayPosition")
+                                    extMap["use_regex"] = JsonPrimitive(entry.useRegex)
                                     put("extensions", JsonObject(extMap))
-                                })
+                                }
                             }
                         }
                     }
                 }
             }
         }.toString()
+        require(resultJson.length <= MAX_JSON && resultJson.toByteArray().size <= MAX_JSON) { "角色卡 JSON 超过 16 MiB，已取消导出" }
+        return resultJson
     }
 
-    /**
-     * 在 PNG 字节流中注入 tEXt chunk
-     * PNG 结构: [IHDR][...chunks...][tEXt][IEND]
-     */
-    private fun injectTextChunk(pngBytes: ByteArray, keyword: String, text: String): ByteArray {
-        val output = ByteArrayOutputStream(pngBytes.size + keyword.length + text.length + 256)
-
-        // 写入 PNG 签名
-        output.write(pngBytes, 0, 8)
-
-        // 找 IEND chunk 位置，在此之前插入 tEXt
-        var pos = 8
-        val iendPos = findIendChunk(pngBytes)
-        val keywordBytes = keyword.toByteArray(Charsets.ISO_8859_1)
-        val textBytes = text.toByteArray(Charsets.ISO_8859_1)
-
-        // 复制 IEND 之前的所有 chunk
-        while (pos < iendPos) {
-            val chunkLen = readInt32BE(pngBytes, pos)
-            output.write(pngBytes, pos, chunkLen + 12)
-            pos += chunkLen + 12
-        }
-
-        // 写入 tEXt chunk
-        val tEXtData = ByteArray(keywordBytes.size + 1 + textBytes.size)
-        System.arraycopy(keywordBytes, 0, tEXtData, 0, keywordBytes.size)
-        tEXtData[keywordBytes.size] = 0 // null separator
-        System.arraycopy(textBytes, 0, tEXtData, keywordBytes.size + 1, textBytes.size)
-
-        // Chunk length (4 bytes, big-endian)
-        output.write(byteArrayOf(
-            ((tEXtData.size shr 24) and 0xFF).toByte(),
-            ((tEXtData.size shr 16) and 0xFF).toByte(),
-            ((tEXtData.size shr 8) and 0xFF).toByte(),
-            (tEXtData.size and 0xFF).toByte(),
-        ))
-
-        // Chunk type: "tEXt"
-        output.write("tEXt".toByteArray())
-
-        // Chunk data
-        output.write(tEXtData)
-
-        // CRC32 of type + data
-        val crc = CRC32()
-        crc.update("tEXt".toByteArray())
-        crc.update(tEXtData)
-        val crcVal = crc.value
-        output.write(byteArrayOf(
-            ((crcVal shr 24) and 0xFF).toByte(),
-            ((crcVal shr 16) and 0xFF).toByte(),
-            ((crcVal shr 8) and 0xFF).toByte(),
-            (crcVal and 0xFF).toByte(),
-        ))
-
-        // 复制剩余的 IEND + 之后
-        output.write(pngBytes, iendPos, pngBytes.size - iendPos)
-
-        return output.toByteArray()
+    private fun resolveExportAssetFile(root: File, uri: String): File? {
+        // 两种导入器都发布为扁平的内部 URI。保留文件名中的 #、%XX，不对缺失引用做立绘搜索。
+        val prefix = TavernCardAssetOffloader.EMBEDDED_ASSET_PREFIX
+        if (!uri.startsWith(prefix, true)) return null
+        val name = uri.drop(prefix.length)
+        if (name.isBlank() || '/' in name || '\\' in name) return null
+        val file = File(root, name)
+        return file.takeIf { it.isFile && it.canonicalFile.parentFile == root.canonicalFile }
     }
 
-    private fun findIendChunk(pngBytes: ByteArray): Int {
-        var pos = 8
-        while (pos + 12 <= pngBytes.size) {
-            val len = readInt32BE(pngBytes, pos)
-            val type = String(pngBytes, pos + 4, 4)
-            if (type == "IEND") return pos
-            pos += len + 12
+    internal fun readExportAsset(file: java.io.File, remaining: Int): ByteArray? {
+        val maxBytes = minOf(remaining, TavernCardAssetOffloader.MAX_SINGLE_ASSET_BYTES)
+        if (maxBytes <= 0) return null
+        val len = file.length()
+        if (len <= 0L || len > maxBytes.toLong()) return null
+        return try {
+            file.inputStream().use { input ->
+                val out = ByteArrayOutputStream(minOf(len.toInt(), 64 * 1024))
+                val buf = ByteArray(8192)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    if (out.size() + n > maxBytes) return null
+                    out.write(buf, 0, n)
+                }
+                if (out.size().toLong() == len) out.toByteArray() else null
+            }
+        } catch (_: Exception) {
+            null
         }
-        return pngBytes.size - 12 // fallback
+    }
+
+    // 部分卡在扩展内也存有大 data URI，兼容副本保留结构但不再复制这些二进制数据。
+    private fun slimV2(element: JsonElement): JsonElement = when (element) {
+        is JsonObject -> JsonObject(element.mapValues { slimV2(it.value) })
+        is JsonArray -> JsonArray(element.map(::slimV2))
+        is JsonPrimitive -> if (element.isString &&
+            element.content.length > TavernCardAssetOffloader.INLINE_DATA_URI_OFFLOAD_THRESHOLD &&
+            element.content.startsWith("data:", ignoreCase = true) &&
+            element.content.take(128).contains(";base64,", ignoreCase = true)
+        ) JsonPrimitive("") else element
+    }
+
+    internal fun replaceCardChunks(png: ByteArray, cardJson: String): ByteArray {
+        require(png.size >= 8 && signature.indices.all { png[it] == signature[it] }) { "PNG 签名无效" }
+        require(cardJson.length <= MAX_JSON) { "角色卡 JSON 超过 16 MiB" }
+        val parsed = Json.parseToJsonElement(cardJson).jsonObject
+        fun encode(version: Int, source: JsonObject): ByteArray {
+            val bytes = JsonObject(source + mapOf(
+                "spec" to JsonPrimitive("chara_card_v$version"),
+                "spec_version" to JsonPrimitive("$version.0"),
+            )).toString().toByteArray()
+            require((bytes.size + 2L) / 3 * 4 + 6 <= 16 * MIB) {
+                "角色卡编码后超过 PNG 单块 16 MiB 限制，请导出 JSON"
+            }
+            return Base64.getEncoder().encode(bytes)
+        }
+        val v3 = encode(3, parsed)
+        // 第一遍计算保留长度，第二遍直接拷贝到最终数组，避免复制整张 PNG。
+        fun copyChunks(out: ByteBuffer?): Int {
+            var pos = 8
+            var kept = 8
+            while (pos <= png.size - 12) {
+                val len = readInt32BE(png, pos)
+                require(len in 0..(png.size - pos - 12)) { "PNG 数据块长度无效" }
+                val type = String(png, pos + 4, 4, Charsets.US_ASCII)
+                if (type == "IEND") {
+                    require(len == 0 && pos == png.size - 12) { "PNG 结束块无效" }
+                    return kept
+                }
+                val card = when (type) {
+                    "tEXt", "iTXt", "zTXt" -> {
+                        val key = String(png, pos + 8, minOf(len, 6), Charsets.ISO_8859_1)
+                        key.startsWith("ccv3\u0000", true) || key.startsWith("chara\u0000", true)
+                    }
+                    else -> false
+                }
+                if (!card) {
+                    out?.put(png, pos, len + 12)
+                    kept += len + 12
+                }
+                pos += len + 12
+            }
+            error("PNG 缺少结束块")
+        }
+        val size = copyChunks(null).toLong() + 12 + 17 + v3.size
+        require(size <= MAX_PNG) { "导出 PNG 超过 64 MiB，请更换小图或导出 JSON" }
+        // V2 不支持 assets。仅从兼容副本剔除，完整资产始终留在 ccv3。
+        val v2Data = JsonObject(parsed.getValue("data").jsonObject - "assets")
+        val v2 = encode(2, JsonObject(parsed + ("data" to slimV2(v2Data))))
+        val totalSize = size + 18 + v2.size
+        require(totalSize <= MAX_PNG) { "双版本 PNG 超过 64 MiB，请更换小图或导出 JSON" }
+        val out = ByteBuffer.allocate(totalSize.toInt())
+        out.put(signature)
+        copyChunks(out)
+        fun writeCard(key: String, payload: ByteArray) {
+            out.putInt(key.length + 1 + payload.size)
+            val start = out.position()
+            out.put("tEXt$key\u0000".toByteArray()).put(payload)
+            val crc = CRC32().apply { update(out.array(), start, out.position() - start) }
+            out.putInt(crc.value.toInt())
+        }
+        writeCard("chara", v2)
+        writeCard("ccv3", v3)
+        out.put(png, png.size - 12, 12)
+        return out.array()
     }
 
     private fun readInt32BE(bytes: ByteArray, offset: Int): Int {

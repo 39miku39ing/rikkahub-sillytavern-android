@@ -14,12 +14,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import me.rerere.rikkahub.ui.theme.GlassPageCard as Card
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -89,6 +93,7 @@ private enum class MemoFilter { ALL, PINNED, TODO, DONE }
 @Composable
 fun LifeHubPage() {
     val context = LocalContext.current
+    val resources = LocalResources.current
     var section by remember { mutableStateOf(LifeSection.HOME) }
     var entries by remember { mutableStateOf(loadEntries(context)) }
     var showAdd by remember { mutableStateOf(false) }
@@ -102,11 +107,11 @@ fun LifeHubPage() {
 
     val bookImporter = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            val name = uri.lastPathSegment?.substringAfterLast('/') ?: context.getString(R.string.life_imported_novel)
+            val name = uri.lastPathSegment?.substringAfterLast('/') ?: resources.getString(R.string.life_imported_novel)
             val preview = runCatching {
                 context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText().take(800) }
             }.getOrNull().orEmpty()
-            saveAll(entries + LifeEntry(section = LifeSection.READING, title = name, detail = preview, tag = context.getString(R.string.life_just_imported)))
+            saveAll(entries + LifeEntry(section = LifeSection.READING, title = name, detail = preview, tag = resources.getString(R.string.life_just_imported)))
             section = LifeSection.READING
         }
     }
@@ -518,6 +523,8 @@ private fun MemoCard(
     onAddCalendar: () -> Unit,
 ) {
     val category = memoCategory(entry.memoCategory)
+    val glass = LocalMaterialMode.current.isGlass
+    val labelColor = if (glass) MaterialTheme.colorScheme.primary else category.accent
     val deleteText = stringResource(R.string.delete)
     val reminderState = entry.reminderAt?.let {
         memoReminderState(
@@ -555,15 +562,16 @@ private fun MemoCard(
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(category.labelRes), style = MaterialTheme.typography.labelMedium, color = category.accent)
-                        if (entry.pinned) Text(stringResource(R.string.life_memo_pinned_tag), style = MaterialTheme.typography.labelSmall, color = category.accent)
+                        Text(stringResource(category.labelRes), style = MaterialTheme.typography.labelMedium, color = labelColor)
+                        if (entry.pinned) Text(stringResource(R.string.life_memo_pinned_tag), style = MaterialTheme.typography.labelSmall, color = labelColor)
                     }
                     Text(
                         entry.title,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         textDecoration = if (entry.completed) TextDecoration.LineThrough else TextDecoration.None,
-                        color = Color(0xFF574A50).copy(alpha = if (entry.completed) 0.60f else 1f),
+                        color = (if (glass) MaterialTheme.colorScheme.onSurface else Color(0xFF574A50))
+                            .copy(alpha = if (entry.completed) 0.60f else 1f),
                     )
                 }
                 TextButton(
@@ -578,7 +586,8 @@ private fun MemoCard(
             if (entry.detail.isNotBlank()) {
                 Text(
                     entry.detail,
-                    color = Color(0xFF6F6167).copy(alpha = if (entry.completed) 0.52f else 0.88f),
+                    color = (if (glass) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF6F6167))
+                        .copy(alpha = if (entry.completed) 0.52f else 0.88f),
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
@@ -607,7 +616,7 @@ private fun MemoCard(
 
             if (entry.completed) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    Text(stringResource(R.string.life_memo_completed_tag), color = category.accent.copy(alpha = 0.72f), style = MaterialTheme.typography.labelMedium)
+                    Text(stringResource(R.string.life_memo_completed_tag), color = if (glass) MaterialTheme.colorScheme.onSurfaceVariant else category.accent.copy(alpha = 0.72f), style = MaterialTheme.typography.labelMedium)
                 }
             }
 

@@ -42,8 +42,10 @@ fun ShareHandlerPage(text: String, image: String?) {
     val scope = rememberCoroutineScope()
     val navController = LocalNavController.current
     Scaffold(
+        containerColor = me.rerere.rikkahub.ui.theme.CustomColors.topBarColors.containerColor,
         topBar = {
             TopAppBar(
+                colors = me.rerere.rikkahub.ui.theme.CustomColors.topBarColors,
                 title = {
                     Text(stringResource(R.string.share_handler_page_title))
                 }

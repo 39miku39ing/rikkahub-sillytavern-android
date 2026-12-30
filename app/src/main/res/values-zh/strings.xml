@@ -1,5 +1,7 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <resources>
+  <string name="chat_history_incomplete">部分消息加载失败。为保护原记录，已暂停保存。请重新打开此对话再试。</string>
+  <string name="browser_activity_label">AI 浏览器</string>
   <string name="about_page_author_repo">作者仓库</string>
   <string name="about_page_author_repo_desc">本定制版的源码仓库</string>
   <string name="about_page_custom_build">华灯定制版 %1$s / %2$s</string>
@@ -32,14 +34,17 @@
   <string name="assistant_extensions_page_tab_quick_messages">快捷消息</string>
   <string name="assistant_extensions_page_tab_skills">Skills</string>
   <string name="assistant_extensions_page_title">扩展管理</string>
+  <string name="assistant_importer_charx_missing_card_json">压缩包缺少根目录 card.json</string>
+  <string name="assistant_importer_charx_missing_card_json_manifest">压缩包缺少根目录 card.json。如果这是 Backyard AI 原生归档（BYAF），请先转换为 CHARX 或 V3 角色卡后再导入。</string>
   <string name="assistant_importer_download_failed">下载失败：%s</string>
   <string name="assistant_importer_downloading">下载中...</string>
   <string name="assistant_importer_file_too_large">文件过大（最大 %1$d MB）</string>
   <string name="assistant_importer_import_failed">导入失败</string>
   <string name="assistant_importer_import_from_url">从 URL 导入</string>
   <string name="assistant_importer_import_success">角色卡导入成功</string>
+  <string name="assistant_importer_import_tavern_charx">导入酒馆角色卡 (CHARX)</string>
   <string name="assistant_importer_import_tavern_json">导入酒馆角色卡 (JSON)</string>
-  <string name="assistant_importer_import_tavern_png">导入酒馆角色卡 (PNG)</string>
+  <string name="assistant_importer_import_tavern_png">导入酒馆角色卡 (PNG / WebP)</string>
   <string name="assistant_importer_importing">导入中...</string>
   <string name="assistant_importer_invalid_url">链接无效（仅支持 http/https）</string>
   <string name="assistant_importer_merge_greetings">多个开场白合并为同一对话的多条消息</string>
@@ -51,7 +56,7 @@
   <string name="assistant_importer_unnamed_character">未命名角色</string>
   <string name="assistant_importer_unsupported_file_type">不支持的文件类型: %s</string>
   <string name="assistant_importer_unsupported_spec">不支持的规格: %s</string>
-  <string name="assistant_importer_url_hint">粘贴角色卡链接（PNG 或 JSON）</string>
+  <string name="assistant_importer_url_hint">粘贴角色卡链接（PNG / WebP / JSON / CHARX）</string>
   <string name="assistant_page_actions">操作</string>
   <string name="assistant_page_add">添加</string>
   <string name="assistant_page_add_body">添加 Body</string>
@@ -321,7 +326,9 @@
   <string name="chat_page_compress_not_enough_messages">消息数量不足，无法压缩。请减少保留的消息数量或添加更多消息。</string>
   <string name="chat_page_compress_target_tokens">目标Token大小</string>
   <string name="chat_page_compress_custom_tokens">自定义</string>
-  <string name="chat_page_compress_warning">⚠️ 压缩上下文将重置当前对话中的所有消息</string>
+  <string name="chat_page_compress_warning">摘要将替换当前对话中参与压缩的消息。不创建备份将无法找回这些原文。</string>
+  <string name="chat_page_compress_create_backup">压缩前创建完整备份分支</string>
+  <string name="chat_page_compress_backup_title">压缩前备份</string>
   <string name="chat_page_compressing">正在压缩...</string>
   <string name="chat_page_conversation_system_prompt">对话系统提示</string>
   <string name="chat_page_conversation_system_prompt_clear">清除</string>
@@ -631,10 +638,13 @@
   <string name="extension_selector_mode_injections_empty">无可用的模式注入</string>
   <string name="extension_selector_quick_messages_empty">暂无快捷消息</string>
   <string name="extension_selector_skills_empty">暂无 Skills</string>
-  <string name="extension_selector_tab_lorebooks">世界书与预设</string>
+  <string name="extension_selector_tab_lorebooks">世界书</string>
+  <string name="extension_content_disabled">全局已关闭</string>
+  <string name="extension_content_embedded">角色卡内嵌世界书 · 已启用 %1$d 条 · 只读</string>
+  <string name="extension_content_character_book">角色世界书</string>
   <string name="extension_selector_tab_mode_injections">模式注入</string>
   <string name="extension_selector_tab_quick_messages">快捷消息</string>
-  <string name="extension_selector_tab_skills">Skills</string>
+  <string name="extension_selector_tab_skills">技能</string>
   <string name="extensions_page_agent_skills">Agent Skills</string>
   <string name="extensions_page_agent_skills_desc">管理可供 AI 按需加载的技能包</string>
   <string name="extensions_page_prompts">世界书和预设及注入</string>
@@ -1152,6 +1162,10 @@
   <string name="plugin_action_create">创建</string>
   <string name="plugin_action_delete">删除</string>
   <string name="plugin_action_save">保存</string>
+  <string name="plugin_empty_title">暂无插件</string>
+  <string name="plugin_empty_hint">请选择包含 %1$s 和入口脚本的 ZIP 插件包。不支持单独导入 JSON 文件。</string>
+  <string name="plugin_empty_import">导入 ZIP 插件</string>
+  <string name="plugin_empty_directory">安装目录：共享存储/%1$s/&lt;插件 ID&gt;/</string>
   <string name="plugin_card_has_settings">⚙ %1$d 项设置</string>
   <string name="plugin_create_folder_label">文件夹名称</string>
   <string name="plugin_create_folder_title">新建文件夹</string>
@@ -2108,7 +2122,7 @@
   <string name="setting_theme_page_tertiary_color">第三色</string>
   <string name="setting_theme_page_preview">预览</string>
   <string name="setting_theme_page_save">保存</string>
-  <string name="setting_theme_page_dynamic_color_hint">动态颜色已开启，请在偏好设置 &gt; 主题中关闭以使用自定义主题。</string>
+  <string name="setting_theme_page_dynamic_color_hint">动态取色已开启。所选色板会保留，关闭动态取色后生效。</string>
   <string name="setting_page_tts_service">语音服务</string>
   <string name="setting_page_tts_service_desc">配置语音合成与语音识别服务提供商</string>
   <string name="setting_page_tts_settings">TTS设置</string>
@@ -2118,14 +2132,14 @@
   <string name="setting_page_web_server_desc">允许你通过网页访问 RikkaHub</string>
   <string name="setting_page_web_server_error">错误</string>
   <string name="setting_page_web_server_jwt_enable">启用身份验证</string>
-  <string name="setting_page_web_server_jwt_enable_desc">访问网页界面时需要密码验证</string>
+  <string name="setting_page_web_server_jwt_enable_desc">默认关闭。请先停止服务并设置密码，再开启 JWT。关闭验证时，能连接服务的设备均可访问 API。</string>
   <string name="setting_page_web_server_lan_address">局域网地址</string>
   <string name="setting_page_web_server_local_address">本机地址</string>
   <string name="setting_page_web_server_localhost_only">仅本地主机</string>
-  <string name="setting_page_web_server_localhost_only_desc">仅监听 localhost (127.0.0.1)，禁用 LAN 和 mDNS 访问</string>
+  <string name="setting_page_web_server_localhost_only_desc">默认仅监听本机（127.0.0.1），关闭后允许局域网访问，建议先开启 JWT。</string>
   <string name="setting_page_web_server_mdns_address">mDNS地址</string>
   <string name="setting_page_web_server_password">访问密码</string>
-  <string name="setting_page_web_server_password_desc">网页界面访问所需的密码</string>
+  <string name="setting_page_web_server_password_desc">仅开启 JWT 时需要访问密码。</string>
   <string name="setting_page_web_server_port">端口</string>
   <string name="setting_page_web_server_port_desc">Web服务器监听端口（1024-65535）</string>
   <string name="setting_page_web_server_start">启动</string>
@@ -3083,6 +3097,7 @@
   <string name="setting_page_media">媒体</string>
   <string name="setting_page_media_desc">图像与视频生成提供商、素材上传</string>
   <string name="setting_media_page_providers">提供商</string>
+  <string name="setting_media_page_chat_image_hint">这里的提供商仅用于媒体创作。聊天生图工具请到「设置 → 模型与服务 → 模型 → 图像生成模型」选择默认模型。</string>
   <string name="setting_media_page_edit_provider">编辑提供商</string>
   <string name="setting_media_page_add_provider">添加提供商</string>
   <string name="setting_media_page_empty">还没有媒体生成提供商，点右上角添加</string>
@@ -3391,9 +3406,9 @@
   <string name="onboarding_api_key">API Key</string>
   <string name="onboarding_paste_here">粘到这里</string>
   <string name="onboarding_testing">测试中…</string>
-  <string name="onboarding_test">测试一下</string>
+  <string name="onboarding_test">保存并刷新模型</string>
   <string name="onboarding_custom_api">自定义 API</string>
-  <string name="onboarding_custom_api_desc">用自己的中转站或自建服务</string>
+  <string name="onboarding_custom_api_desc">新增服务商。本次引导中，相同名称和地址会更新同一项。编辑已有服务商请到设置。</string>
   <string name="onboarding_base_url">接口地址</string>
   <string name="onboarding_name_optional">名称（可留空）</string>
   <string name="onboarding_name_placeholder">随便起个名字</string>
@@ -3617,7 +3632,10 @@
   <string name="setting_model_page_proactive_model_follow_assistant">跟随助手的聊天模型</string>
   <string name="setting_model_page_compress_prompt_vars">变量：{content}、{target_tokens}、{additional_context}</string>
   <string name="setting_model_page_prompt_compress">上下文压缩</string>
-  <string name="theme_name_liquid_glass">液态玻璃</string>
+  <string name="theme_name_liquid_glass">毛玻璃液态玻璃</string>
+  <string name="theme_name_classic_glass">经典液态玻璃</string>
+  <string name="theme_glass_frosted_detail">柔和磨砂 · 静态极光</string>
+  <string name="theme_glass_classic_detail">通透折射 · 明亮边缘</string>
   <string name="chat_page_compress_pending_tools">请先处理未完成的工具调用，或保留包含这些调用的近期消息</string>
   <string name="workspace_export_result_title">导出结果</string>
   <string name="workspace_cancel_multi_select">取消多选</string>
@@ -3792,7 +3810,7 @@
   <string name="rescue_page_action_failed">操作失败</string>
   <string name="backup_page_import_cherry_desc">从 Cherry Studio 备份 ZIP 导入服务商配置。</string>
   <string name="setting_model_page_image_model">图像生成模型</string>
-  <string name="setting_model_page_image_model_desc">情侣空间、酒馆前端卡及生图工具默认使用的图像模型</string>
+  <string name="setting_model_page_image_model_desc">聊天生图工具、情侣空间和酒馆前端卡的默认模型。媒体创作请在「媒体 → 提供商」单独配置。</string>
   <string name="setting_provider_page_novelai_api_token">持久化 API Token</string>
   <string name="setting_provider_page_novelai_api_token_hint">请填写 NovelAI Persistent API Token（pst-...）或 Bearer Token</string>
   <string name="setting_provider_page_novelai_image_base_url">图像 API Base URL</string>
@@ -3836,7 +3854,10 @@
   <string name="setting_provider_page_test_tool_call_unsupported">已跳过（NovelAI /oa/v1 接口不支持 OpenAI Tools 调用）</string>
   <string name="setting_provider_page_test_image_only_hint">纯生图供应商：将通过订阅额度与模型列表检查连通性，不会触发耗费点数的生图请求。</string>
   <string name="local_tool_generate_image_title">图像生成</string>
-  <string name="local_tool_generate_image_desc">允许助手调用已配置的图像生成模型（如 NovelAI）生成图片</string>
+  <string name="local_tool_generate_image_desc">允许助手在聊天中生图。默认模型在「设置 → 模型与服务 → 模型 → 图像生成模型」选择，与媒体创作分开配置。</string>
   <string name="setting_page_preferences_network_force_http1">强制使用 HTTP/1.1</string>
   <string name="setting_page_preferences_network_force_http1_desc">部分代理环境下长对话请求报 \"stream was reset\" 时可尝试开启，重启应用后生效</string>
+  <string name="theme_palette_sky">晴空蓝</string>
+  <string name="glass_style_inactive">风格已独立保存，启用玻璃材质后生效。</string>
+  <string name="settings_load_failed">无法读取设置。请检查存储空间后重启应用，请勿清除应用数据。</string>
 </resources>

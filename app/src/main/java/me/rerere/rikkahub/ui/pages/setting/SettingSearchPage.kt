@@ -32,7 +32,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +41,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.datastore.addSearchService
+import me.rerere.rikkahub.data.datastore.moveSearchService
+import me.rerere.rikkahub.data.datastore.removeSearchService
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.ItemAction
@@ -62,6 +64,7 @@ import org.koin.androidx.compose.koinViewModel
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import kotlin.reflect.full.primaryConstructor
+import kotlin.uuid.Uuid
 
 @Composable
 fun SettingSearchPage(vm: SettingVM = koinViewModel()) {
@@ -78,9 +81,7 @@ fun SettingSearchPage(vm: SettingVM = koinViewModel()) {
                 },
                 actions = {
                     AddSearchProviderButton(onAdd = { options ->
-                        vm.updateSettings {
-                            it.copy(searchServices = listOf(options) + it.searchServices)
-                        }
+                        vm.updateSettings { it.addSearchService(options) }
                     })
                 },
                 scrollBehavior = scrollBehavior,
@@ -123,17 +124,10 @@ internal fun SearchServicesContent(vm: SettingVM, contentPadding: PaddingValues)
     val nav = LocalNavController.current
     var deleteTarget by remember { mutableStateOf<SearchServiceOptions?>(null) }
 
-    val currentServices by rememberUpdatedState(settings.searchServices)
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        val services = currentServices
-        if (from.index in services.indices && to.index in 0..services.size) {
-            val newServices = services.toMutableList().apply {
-                add(to.index, removeAt(from.index))
-            }
-            vm.updateSettings {
-                it.copy(searchServices = newServices)
-            }
-        }
+        val fromId = from.key as? Uuid ?: return@rememberReorderableLazyListState
+        val toId = to.key as? Uuid ?: return@rememberReorderableLazyListState
+        vm.updateSettings { it.moveSearchService(fromId, toId) }
     }
 
     LazyColumn(
@@ -184,9 +178,7 @@ internal fun SearchServicesContent(vm: SettingVM, contentPadding: PaddingValues)
         dismissText = stringResource(R.string.cancel),
         onConfirm = {
             deleteTarget?.let { target ->
-                vm.updateSettings { latest ->
-                    latest.copy(searchServices = latest.searchServices.filter { it.id != target.id })
-                }
+                vm.updateSettings { it.removeSearchService(target.id) }
             }
             deleteTarget = null
         },
@@ -278,7 +270,7 @@ private fun SearchProviderCard(
     canDelete: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    Card(
+    SettingCard(
         onClick = onEdit,
         modifier = modifier,
         colors = CardDefaults.cardColors(
@@ -356,7 +348,7 @@ private fun CommonOptions(
     var commonOptions by remember(settings.searchCommonOptions) {
         mutableStateOf(settings.searchCommonOptions)
     }
-    Card(
+    SettingCard(
         colors = CardDefaults.cardColors(
             containerColor = CustomColors.listItemColors.containerColor
         )

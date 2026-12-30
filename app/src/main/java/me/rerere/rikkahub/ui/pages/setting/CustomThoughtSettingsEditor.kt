@@ -39,7 +39,7 @@ fun CustomThoughtSettingsEditor(
         )
         item(
             headlineContent = { Text("启用自定义思考链解析") },
-            supportingContent = { Text("所有角色共享；只提取剩余正文中最先出现的完整非空标签对。") },
+            supportingContent = { Text("所有角色共享；按正文顺序显示各段思考，生成时可查看尚未闭合的末段。") },
             trailingContent = {
                 Switch(modifier = Modifier.testTag("enable-custom-thought"), checked = display.customThought.enabled, onCheckedChange = { checked ->
                     onUpdate { it.copy(customThought = it.customThought.copy(enabled = checked)) }

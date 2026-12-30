@@ -2,14 +2,16 @@ package me.rerere.rikkahub.ui.pages.favorite
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.db.entity.FavoriteEntity
-import me.rerere.rikkahub.data.repository.NodeFavoriteAdapter
 import me.rerere.rikkahub.data.model.FavoriteType
 import me.rerere.rikkahub.data.repository.FavoriteRepository
+import me.rerere.rikkahub.data.repository.NodeFavoriteAdapter
+import me.rerere.rikkahub.service.ChatService
 import kotlin.uuid.Uuid
 
 data class NodeFavoriteListItem(
@@ -24,6 +26,7 @@ data class NodeFavoriteListItem(
 
 class FavoriteVM(
     private val favoriteRepository: FavoriteRepository,
+    private val chatService: ChatService,
 ) : ViewModel() {
     val nodeFavorites = favoriteRepository
         .listByType(FavoriteType.NODE)
@@ -45,19 +48,23 @@ class FavoriteVM(
         }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    fun removeFavorite(refKey: String) {
-        viewModelScope.launch {
-            favoriteRepository.deleteByRefKey(refKey)
-        }
+    suspend fun removeFavorite(refKey: String) {
+        val entity = favoriteRepository.getByRefKey(refKey) ?: return
+        setFavorite(entity, favorite = false)
     }
 
     suspend fun getEntityByRefKey(refKey: String): FavoriteEntity? {
         return favoriteRepository.getByRefKey(refKey)
     }
 
-    fun restoreFavorite(entity: FavoriteEntity) {
-        viewModelScope.launch {
-            favoriteRepository.upsert(entity)
+    suspend fun restoreFavorite(entity: FavoriteEntity) = setFavorite(entity, favorite = true)
+
+    private suspend fun setFavorite(entity: FavoriteEntity, favorite: Boolean) {
+        val ref = NodeFavoriteAdapter.decodeRef(entity) ?: return
+        // Finish both steps if navigation cancels the snackbar coroutine after the Room write.
+        withContext(NonCancellable) {
+            if (favorite) favoriteRepository.upsert(entity) else favoriteRepository.deleteByRefKey(entity.refKey)
+            chatService.syncExistingMessageFavorite(ref.conversationId, ref.nodeId, favorite)
         }
     }
 }

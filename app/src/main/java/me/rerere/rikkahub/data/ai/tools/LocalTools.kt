@@ -37,23 +37,10 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.tts.provider.TTSManager
 import me.rerere.rikkahub.utils.readClipboardText
 import me.rerere.rikkahub.utils.writeClipboardText
-import java.io.File
+import me.rerere.rikkahub.data.ai.tools.device.runFileTool
 import java.time.ZonedDateTime
 import java.time.format.TextStyle
 import java.util.Locale
-
-/**
- * 清理 present_file 在 cache 目录留下的 shared_ 前缀缓存文件。
- * keep: 当前正在分享的文件——chooser 是异步的，目标 App 稍后才会真正读取 URI，
- * 提前删除会导致打开时 FileNotFoundException（分享静默失败）。
- */
-private fun cleanupPresentFileCache(cacheDir: File, keep: File? = null) {
-    try {
-        cacheDir.listFiles()
-            ?.filter { it.name.startsWith("shared_") && it != keep }
-            ?.forEach { it.delete() }
-    } catch (_: Exception) { }
-}
 
 @Serializable
 sealed class LocalToolOption {
@@ -456,44 +443,7 @@ class LocalTools(
                 )
             },
             execute = {
-                val path = it.jsonObject["path"]?.jsonPrimitive?.content
-                    ?: error("path is required")
-                val file = File(path)
-                if (!file.exists()) error("File not found: $path")
-                if (!file.canRead()) error("Cannot read file: $path")
-
-                // Copy to cache dir for FileProvider sharing
-                val cacheFile = File(context.cacheDir, "shared_" + file.name)
-                cacheFile.parentFile?.mkdirs()
-                file.copyTo(cacheFile, overwrite = true)
-
-                val uri = androidx.core.content.FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    cacheFile
-                )
-
-                val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                    type = guessMimeType(file.name)
-                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(
-                    android.content.Intent.createChooser(intent, null).apply {
-                        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                )
-
-                // 清理旧缓存文件（保留本次分享的文件，见 cleanupPresentFileCache 注释）
-                cleanupPresentFileCache(context.cacheDir, keep = cacheFile)
-
-                val payload = buildJsonObject {
-                    put("success", true)
-                    put("path", path)
-                    put("size", kotlinx.serialization.json.JsonPrimitive(file.length()))
-                }
-                listOf(UIMessagePart.Text(payload.toString()))
+                runFileTool(context, (it.jsonObject["path"] as? JsonPrimitive)?.contentOrNull, share = true)
             }
         )
     }
@@ -611,11 +561,6 @@ class LocalTools(
 fun deduplicateTools(tools: List<Tool>): List<Tool> {
     val seen = LinkedHashSet<String>()
     return tools.filter { seen.add(it.name) }
-}
-
-private fun guessMimeType(fileName: String): String {
-    val ext = fileName.substringAfterLast('.', "").lowercase()
-    return android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
 }
 
 /** 懒加载分组名 */

@@ -1,0 +1,5 @@
+<resources>
+    <string name="media_creation_invalid_output">The provider returned an invalid media file.</string>
+    <string name="media_creation_page_rerun_title">Generate again?</string>
+    <string name="media_creation_page_rerun_cost">This submits a new request for the entire batch. The provider may charge you again. Files already saved will remain in the previous version.</string>
+</resources>

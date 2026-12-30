@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.ui.pages.setting
 
+import me.rerere.rikkahub.ui.theme.dynamicPalette
+import me.rerere.rikkahub.ui.theme.removePalette
 import android.content.ClipData
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -31,7 +33,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet as ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -80,6 +82,9 @@ import me.rerere.rikkahub.ui.pages.setting.components.PresetThemeButtonGroup
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.ui.theme.CustomTheme
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
+import me.rerere.rikkahub.ui.theme.selectPreset
 import me.rerere.rikkahub.utils.plus
 import me.rerere.ui.components.RikkaConfirmDialog
 import org.koin.androidx.compose.koinViewModel
@@ -101,6 +106,10 @@ fun SettingThemePage(vm: SettingVM = koinViewModel()) {
     val scope = rememberCoroutineScope()
     val exportSuccessMsg = stringResource(R.string.setting_theme_page_export_success)
     val importSuccessMsg = stringResource(R.string.setting_theme_page_import_success)
+
+    val materialMode = LocalMaterialMode.current
+    val followDynamic = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+        settings.dynamicPalette
 
     var showEditSheet by remember { mutableStateOf(false) }
     var editingTheme by remember { mutableStateOf<CustomTheme?>(null) }
@@ -124,7 +133,12 @@ fun SettingThemePage(vm: SettingVM = koinViewModel()) {
             contentPadding = innerPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            if (settings.dynamicColor) {
+            item("glassStyle", contentType = "style") {
+                GlassStylePicker(settings.displaySetting.glassStyle, materialMode.isGlass) { style ->
+                    vm.updateSettings { it.copy(displaySetting = it.displaySetting.copy(glassStyle = style)) }
+                }
+            }
+            if (followDynamic) {
                 item("dynamicColorHint") {
                     Box(
                         modifier = Modifier
@@ -141,111 +155,109 @@ fun SettingThemePage(vm: SettingVM = koinViewModel()) {
                 }
             }
 
-            if (!settings.dynamicColor) {
-                item("presetThemes") {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 8.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.setting_theme_page_preset_themes),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 8.dp)
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(MaterialTheme.colorScheme.surfaceBright)
-                        ) {
-                            PresetThemeButtonGroup(
-                                themeId = settings.themeId,
-                                modifier = Modifier.fillMaxWidth(),
-                                onChangeTheme = {
-                                    vm.updateSettings { latest -> latest.copy(themeId = it) }
-                                }
-                            )
-                        }
-                    }
-                }
-
-                item("customThemesHeader") {
-                    Row(
+            item("presetThemes", contentType = "palettes") {
+                Column(
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.setting_theme_page_preset_themes),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 8.dp)
+                    )
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(MaterialTheme.colorScheme.surfaceBright)
+                    ) {
+                        PresetThemeButtonGroup(
+                            themeId = settings.themeId,
+                            modifier = Modifier.fillMaxWidth(),
+                            onChangeTheme = { id ->
+                                vm.updateSettings { latest -> latest.selectPreset(id) }
+                            }
+                        )
+                    }
+                }
+            }
+
+            item("customThemesHeader") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = stringResource(R.string.setting_theme_page_custom_themes),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = { showImportDialog = true }
+                        ) {
+                            Icon(HugeIcons.FileImport, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.setting_theme_page_import_theme))
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                editingTheme = null
+                                showEditSheet = true
+                            }
+                        ) {
+                            Icon(HugeIcons.PlusSign, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.setting_theme_page_add_theme))
+                        }
+                    }
+                }
+            }
+
+            if (settings.customThemes.isEmpty()) {
+                item("emptyCustomThemes") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(32.dp),
+                        contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = stringResource(R.string.setting_theme_page_custom_themes),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.primary,
+                            text = stringResource(R.string.setting_theme_page_no_custom_themes),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(
-                                onClick = { showImportDialog = true }
-                            ) {
-                                Icon(HugeIcons.FileImport, null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(stringResource(R.string.setting_theme_page_import_theme))
-                            }
-                            FilledTonalButton(
-                                onClick = {
-                                    editingTheme = null
-                                    showEditSheet = true
-                                }
-                            ) {
-                                Icon(HugeIcons.PlusSign, null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(stringResource(R.string.setting_theme_page_add_theme))
-                            }
-                        }
                     }
                 }
+            }
 
-                if (settings.customThemes.isEmpty()) {
-                    item("emptyCustomThemes") {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(32.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = stringResource(R.string.setting_theme_page_no_custom_themes),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+            items(settings.customThemes, key = { it.id }) { theme ->
+                CustomThemeItem(
+                    theme = theme,
+                    isSelected = settings.themeId == theme.id,
+                    onSelect = {
+                        vm.updateSettings { it.selectPreset(theme.id) }
+                    },
+                    onExport = {
+                        val json = themeJson.encodeToString(theme)
+                        scope.launch {
+                            clipboardManager.setClipEntry(
+                                ClipEntry(ClipData.newPlainText("theme", json))
                             )
                         }
+                        toaster.show(exportSuccessMsg, type = ToastType.Success)
+                    },
+                    onEdit = {
+                        editingTheme = theme
+                        showEditSheet = true
+                    },
+                    onDelete = {
+                        deletingTheme = theme
                     }
-                }
-
-                items(settings.customThemes, key = { it.id }) { theme ->
-                    CustomThemeItem(
-                        theme = theme,
-                        isSelected = settings.themeId == theme.id,
-                        onSelect = {
-                            vm.updateSettings { it.copy(themeId = theme.id) }
-                        },
-                        onExport = {
-                            val json = themeJson.encodeToString(theme)
-                            scope.launch {
-                                clipboardManager.setClipEntry(
-                                    ClipEntry(ClipData.newPlainText("theme", json))
-                                )
-                            }
-                            toaster.show(exportSuccessMsg, type = ToastType.Success)
-                        },
-                        onEdit = {
-                            editingTheme = theme
-                            showEditSheet = true
-                        },
-                        onDelete = {
-                            deletingTheme = theme
-                        }
-                    )
-                }
+                )
             }
         }
     }
@@ -255,16 +267,10 @@ fun SettingThemePage(vm: SettingVM = koinViewModel()) {
             theme = editingTheme,
             onDismiss = { showEditSheet = false },
             onSave = { theme ->
-                val newThemes = if (editingTheme != null) {
-                    settings.customThemes.map { if (it.id == theme.id) theme else it }
-                } else {
-                    settings.customThemes + theme
-                }
-                vm.updateSettings {
-                    it.copy(
-                        customThemes = newThemes,
-                        themeId = theme.id
-                    )
+                vm.updateSettings { latest ->
+                    val themes = if (editingTheme == null) latest.customThemes + theme
+                        else latest.customThemes.map { if (it.id == theme.id) theme else it }
+                    latest.copy(customThemes = themes).selectPreset(theme.id)
                 }
                 showEditSheet = false
             }
@@ -277,10 +283,7 @@ fun SettingThemePage(vm: SettingVM = koinViewModel()) {
             onImport = { theme ->
                 val importedTheme = theme.copy(id = Uuid.random().toString())
                 vm.updateSettings {
-                    it.copy(
-                        customThemes = it.customThemes + importedTheme,
-                        themeId = importedTheme.id
-                    )
+                    it.copy(customThemes = it.customThemes + importedTheme).selectPreset(importedTheme.id)
                 }
                 showImportDialog = false
                 toaster.show(importSuccessMsg, type = ToastType.Success)
@@ -295,9 +298,7 @@ fun SettingThemePage(vm: SettingVM = koinViewModel()) {
         dismissText = stringResource(android.R.string.cancel),
         onConfirm = {
             deletingTheme?.let { theme ->
-                val newThemes = settings.customThemes.filter { it.id != theme.id }
-                val newThemeId = if (settings.themeId == theme.id) "sakura" else settings.themeId
-                vm.updateSettings { it.copy(customThemes = newThemes, themeId = newThemeId) }
+                vm.updateSettings { it.removePalette(theme.id) }
             }
             deletingTheme = null
         },

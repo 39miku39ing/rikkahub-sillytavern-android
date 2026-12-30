@@ -22,7 +22,10 @@ import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.withClientReference
+import me.rerere.rikkahub.web.ApiException
 import me.rerere.rikkahub.web.BadRequestException
+import me.rerere.rikkahub.web.ConflictException
 import me.rerere.rikkahub.web.NotFoundException
 import me.rerere.rikkahub.web.dto.ConversationDto
 import me.rerere.rikkahub.web.dto.ConversationListInvalidateEvent
@@ -48,6 +51,12 @@ import me.rerere.rikkahub.web.dto.toListDto
 import me.rerere.rikkahub.utils.JsonInstant
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
+
+private suspend inline fun <T> ChatService.withOpenConversation(id: Uuid, block: () -> T): T =
+    withClientReference(id) {
+        initializeConversation(id)
+        block()
+    }
 
 fun Route.conversationRoutes(
     chatService: ChatService,
@@ -198,17 +207,18 @@ fun Route.conversationRoutes(
             val conversation = conversationRepo.getConversationById(uuid)
                 ?: throw NotFoundException("Conversation not found")
 
-            conversationRepo.deleteConversation(conversation)
+            if (!chatService.deleteConversation(conversation)) {
+                call.respond(HttpStatusCode.InternalServerError)
+                return@delete
+            }
             call.respond(HttpStatusCode.NoContent)
         }
 
         // POST /api/conversations/{id}/pin - Toggle pinned status
         post("/{id}/pin") {
             val uuid = call.parameters["id"].toUuid("conversation id")
-            val conversation = conversationRepo.getConversationById(uuid)
-                ?: throw NotFoundException("Conversation not found")
-
-            chatService.saveConversation(uuid, conversation.copy(isPinned = !conversation.isPinned))
+            if (!conversationRepo.existsConversationById(uuid)) throw NotFoundException("Conversation not found")
+            chatService.toggleConversationPinned(uuid)
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
 
@@ -232,10 +242,8 @@ fun Route.conversationRoutes(
                 throw BadRequestException("Title must not be blank")
             }
 
-            val conversation = conversationRepo.getConversationById(uuid)
-                ?: throw NotFoundException("Conversation not found")
-
-            chatService.saveConversation(uuid, conversation.copy(title = title))
+            if (!conversationRepo.existsConversationById(uuid)) throw NotFoundException("Conversation not found")
+            chatService.updateConversationTitle(uuid, title)
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
 
@@ -253,12 +261,14 @@ fun Route.conversationRoutes(
                 lorebookIds = request.lorebookIds,
             )
             // 已开始的会话自己持有注入绑定
-            chatService.updateChatAssistant(uuid) {
-                it.copy(modeInjectionIds = modeInjectionIds, lorebookIds = lorebookIds)
+            val result = chatService.withClientReference(uuid) {
+                chatService.updateChatAssistant(uuid) {
+                    it.copy(modeInjectionIds = modeInjectionIds, lorebookIds = lorebookIds)
+                }
+                val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
+                chatService.getConversationFlow(uuid).first().toDto(isGenerating)
             }
-
-            val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
-            call.respond(HttpStatusCode.OK, chatService.getConversationFlow(uuid).first().toDto(isGenerating))
+            call.respond(HttpStatusCode.OK, result)
         }
 
         // POST /api/conversations/{id}/config - Update the chat configuration held by the conversation
@@ -283,21 +293,23 @@ fun Route.conversationRoutes(
                 }
             }
 
-            if (chatModelId != null || request.reasoningLevel != null || mcpServers != null) {
-                chatService.updateChatAssistant(uuid) { assistant ->
-                    assistant.copy(
-                        chatModelId = chatModelId ?: assistant.chatModelId,
-                        reasoningLevel = request.reasoningLevel ?: assistant.reasoningLevel,
-                        mcpServers = mcpServers ?: assistant.mcpServers,
-                    )
+            val result = chatService.withClientReference(uuid) {
+                if (chatModelId != null || request.reasoningLevel != null || mcpServers != null) {
+                    chatService.updateChatAssistant(uuid) { assistant ->
+                        assistant.copy(
+                            chatModelId = chatModelId ?: assistant.chatModelId,
+                            reasoningLevel = request.reasoningLevel ?: assistant.reasoningLevel,
+                            mcpServers = mcpServers ?: assistant.mcpServers,
+                        )
+                    }
                 }
+                if (request.enableWebSearch != null || request.builtInSearch != null) {
+                    chatService.updateChatSearch(uuid, request.enableWebSearch, request.builtInSearch)
+                }
+                val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
+                chatService.getConversationFlow(uuid).first().toDto(isGenerating)
             }
-            if (request.enableWebSearch != null || request.builtInSearch != null) {
-                chatService.updateChatSearch(uuid, request.enableWebSearch, request.builtInSearch)
-            }
-
-            val isGenerating = chatService.getGenerationJobStateFlow(uuid).first() != null
-            call.respond(HttpStatusCode.OK, chatService.getConversationFlow(uuid).first().toDto(isGenerating))
+            call.respond(HttpStatusCode.OK, result)
         }
 
         // POST /api/conversations/{id}/move - Move conversation to another assistant
@@ -314,7 +326,7 @@ fun Route.conversationRoutes(
             val conversation = conversationRepo.getConversationById(uuid)
                 ?: throw NotFoundException("Conversation not found")
 
-            chatService.saveConversation(uuid, conversation.copy(assistantId = targetAssistantId))
+            chatService.moveConversationToAssistant(uuid, targetAssistantId)
             call.respond(HttpStatusCode.OK, mapOf("status" to "updated"))
         }
 
@@ -345,9 +357,10 @@ fun Route.conversationRoutes(
             val request = call.receive<SendMessageRequest>()
             val folderId = request.folderId?.takeIf { it.isNotBlank() }?.toUuid("folder id")
 
-            chatService.initializeConversation(uuid)
-            if (folderId != null) chatService.updateDraftConversationFolder(uuid, folderId)
-            chatService.sendMessage(uuid, request.parts, answer = true)
+            chatService.withOpenConversation(uuid) {
+                if (folderId != null) chatService.updateDraftConversationFolder(uuid, folderId)
+                chatService.sendMessage(uuid, request.parts, answer = true)
+            }
 
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
@@ -358,8 +371,9 @@ fun Route.conversationRoutes(
             val messageId = call.parameters["messageId"].toUuid("message id")
             val request = call.receive<EditMessageRequest>()
 
-            chatService.initializeConversation(uuid)
-            chatService.editMessage(uuid, messageId, request.parts)
+            chatService.withOpenConversation(uuid) {
+                chatService.editMessage(uuid, messageId, request.parts)
+            }
 
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
@@ -370,8 +384,9 @@ fun Route.conversationRoutes(
             val request = call.receive<ForkConversationRequest>()
             val messageId = request.messageId.toUuid("message id")
 
-            chatService.initializeConversation(uuid)
-            val fork = chatService.forkConversationAtMessage(uuid, messageId)
+            val fork = chatService.withOpenConversation(uuid) {
+                chatService.forkConversationAtMessage(uuid, messageId)
+            }
 
             call.respond(HttpStatusCode.Created, ForkConversationResponse(conversationId = fork.id.toString()))
         }
@@ -381,8 +396,9 @@ fun Route.conversationRoutes(
             val uuid = call.parameters["id"].toUuid("conversation id")
             val messageId = call.parameters["messageId"].toUuid("message id")
 
-            chatService.initializeConversation(uuid)
-            chatService.deleteMessage(uuid, messageId)
+            chatService.withOpenConversation(uuid) {
+                chatService.deleteMessage(uuid, messageId)
+            }
 
             call.respond(HttpStatusCode.OK, mapOf("status" to "deleted"))
         }
@@ -393,8 +409,11 @@ fun Route.conversationRoutes(
             val nodeId = call.parameters["nodeId"].toUuid("node id")
             val request = call.receive<SelectMessageNodeRequest>()
 
-            chatService.initializeConversation(uuid)
-            chatService.selectMessageNode(uuid, nodeId, request.selectIndex)
+            chatService.withOpenConversation(uuid) {
+                request.selectBranch { index, expectedId ->
+                    chatService.selectMessageNode(uuid, nodeId, index, expectedMessageId = expectedId)
+                }
+            }
 
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
@@ -405,12 +424,13 @@ fun Route.conversationRoutes(
             val request = call.receive<RegenerateRequest>()
             val messageId = request.messageId.toUuid("message id")
 
-            val conversation = chatService.getConversationFlow(uuid).first()
-            val node = conversation.getMessageNodeByMessageId(messageId)
-            val message = node?.messages?.find { it.id == messageId }
-                ?: throw NotFoundException("Message not found")
-
-            chatService.regenerateAtMessage(uuid, message)
+            chatService.withOpenConversation(uuid) {
+                val conversation = chatService.getConversationFlow(uuid).first()
+                val node = conversation.getMessageNodeByMessageId(messageId)
+                val message = node?.messages?.find { it.id == messageId }
+                    ?: throw NotFoundException("Message not found")
+                chatService.regenerateAtMessage(uuid, message)
+            }
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
 
@@ -434,14 +454,10 @@ fun Route.conversationRoutes(
             val id = call.parameters["id"] ?: return@sse
             val uuid = runCatching { Uuid.parse(id) }.getOrNull() ?: return@sse
 
-            chatService.initializeConversation(uuid)
-            chatService.addConversationReference(uuid)
-
-            heartbeat {
-                period = 15.seconds
-            }
-
-            try {
+            chatService.withOpenConversation(uuid) {
+                heartbeat {
+                    period = 15.seconds
+                }
                 var sequence = 0L
                 var previousDto: ConversationDto? = null
 
@@ -511,10 +527,23 @@ fun Route.conversationRoutes(
                         }
                     }
                 }
-            } finally {
-                chatService.removeConversationReference(uuid)
             }
         }
+    }
+}
+
+internal inline fun SelectMessageNodeRequest.selectBranch(select: (Int, Uuid?) -> Unit) {
+    if (selectIndex < 0) throw BadRequestException("Invalid selectIndex")
+    val expectedId = expectedMessageId?.toUuid("expectedMessageId")
+    try {
+        // ChatService checks the ID under the same lock as the selection.
+        select(selectIndex, expectedId)
+    } catch (e: ApiException) {
+        // A deletion can shift the index, remove the last branch or remove the entire node.
+        if (expectedId != null && (e is BadRequestException || e is NotFoundException)) {
+            throw ConflictException("Message branch changed")
+        }
+        throw e
     }
 }
 

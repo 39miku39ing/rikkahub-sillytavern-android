@@ -1,5 +1,8 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <resources>
+  <string name="chat_history_incomplete">一部のメッセージを読み込めませんでした。履歴を保護するため保存を停止しました。会話を開き直してください。</string>
+  <string name="browser_activity_label">AI ブラウザ</string>
+  <string name="python_native_page_limit">この Python 拡張機能は 16 KB のメモリページに対応していないため、この端末では無効です。標準ライブラリまたは純粋な Python 実装を使用してください。</string>
   <string name="about_page_author_repo">作者のリポジトリ</string>
   <string name="about_page_author_repo_desc">このカスタム版のソースコード</string>
   <string name="about_page_custom_build">花灯カスタムビルド %1$s / %2$s</string>
@@ -1094,6 +1097,10 @@
   <string name="plugin_action_create">作成</string>
   <string name="plugin_action_delete">削除</string>
   <string name="plugin_action_save">保存</string>
+  <string name="plugin_empty_title">プラグインがありません</string>
+  <string name="plugin_empty_hint">%1$s と起動スクリプトを含む ZIP ファイルを選択してください。JSON ファイル単体ではインポートできません。</string>
+  <string name="plugin_empty_import">プラグイン ZIP をインポート</string>
+  <string name="plugin_empty_directory">インストール先：共有ストレージ/%1$s/&lt;プラグイン ID&gt;/</string>
   <string name="plugin_card_has_settings">⚙ %1$d項の設定</string>
   <string name="plugin_create_folder_label">フォルダ名</string>
   <string name="plugin_create_folder_title">新しいフォルダ</string>
@@ -3241,4 +3248,34 @@
   <string name="history_page_selected_count">%1$d件選択中</string>
   <string name="history_page_exit_selection">選択を終了</string>
   <string name="history_page_delete_selected_text">選択した%1$d件の会話が削除されます。この操作は元に戻せません。</string>
+  <string name="assistant_importer_charx_missing_card_json">アーカイブのルートに card.json がありません</string>
+  <string name="assistant_importer_charx_missing_card_json_manifest">アーカイブのルートに card.json がありません。Backyard AI のアーカイブ（BYAF）の場合は、先に CHARX または V3 キャラクターカードに変換してください。</string>
+  <string name="assistant_importer_import_tavern_charx">タバーンキャラクターカードをインポート (CHARX)</string>
+  <string name="chat_page_open_failed">この会話を読み込めませんでした。</string>
+  <string name="chat_page_compress_create_backup">圧縮前に会話全体を別のブランチにバックアップする</string>
+  <string name="chat_page_compress_backup_title">圧縮前のバックアップ</string>
+  <string name="chat_message_output_limit">返信が出力上限に達しました（%1$s）。</string>
+  <string name="chat_message_context_limit">会話がコンテキストの上限に達しました（%1$s）。</string>
+  <string name="chat_message_filtered">プロバイダーがこの返信をフィルタリングしました（%1$s）。</string>
+  <string name="chat_message_incomplete">返信が途中で終了しました（%1$s）。</string>
+  <string name="message_search_failed">検索に失敗しました。別のキーワードを試すか、メッセージのインデックスを再構築してください。</string>
+  <string name="extension_content_disabled">アプリ全体で無効</string>
+  <string name="extension_content_embedded">キャラクターカードに埋め込み済み · 有効な項目：%1$d 件 · 読み取り専用</string>
+  <string name="extension_content_character_book">キャラクターのロアブック</string>
+  <string name="media_creation_invalid_output">プロバイダーが返したメディアファイルは無効です。</string>
+  <string name="media_creation_page_rerun_title">もう一度生成しますか？</string>
+  <string name="media_creation_page_rerun_cost">バッチ全体の生成リクエストを再送信します。プロバイダーから再度料金を請求される場合があります。保存済みのファイルは以前のバージョンに残ります。</string>
+  <string name="setting_media_page_chat_image_hint">ここで設定するプロバイダーはメディア作成専用です。チャットの画像生成ツールの既定のモデルは「設定 → モデルとサービス → モデル → 画像生成モデル」で選択してください。</string>
+  <string name="setting_model_page_image_model">画像生成モデル</string>
+  <string name="setting_model_page_image_model_desc">チャットの画像生成ツール、カップルスペース、タバーンのカードで使う既定のモデルです。メディア作成は「メディア → プロバイダー」で別途設定してください。</string>
+  <string name="local_tool_generate_image_desc">アシスタントがチャットで画像を生成できるようにします。既定のモデルは「設定 → モデルとサービス → モデル → 画像生成モデル」で選択してください。メディア作成では別のプロバイダー設定を使用します。</string>
+  <string name="onboarding_test">保存してモデル一覧を更新</string>
+  <string name="onboarding_custom_api_desc">プロバイダーを追加します。このセットアップ中に同じ名前と URL を入力すると、同じ項目が更新されます。既存のプロバイダーは「設定」で編集してください。</string>
+  <string name="theme_name_liquid_glass">すりガラス風リキッドグラス</string>
+  <string name="theme_name_classic_glass">クラシックリキッドグラス</string>
+  <string name="theme_glass_frosted_detail">柔らかな曇り · 静かなオーロラ</string>
+  <string name="theme_glass_classic_detail">透明感のある屈折 · 明るい縁取り</string>
+  <string name="theme_palette_sky">スカイブルー</string>
+  <string name="glass_style_inactive">スタイルを保存しました。ガラス素材を有効にすると適用されます。</string>
+  <string name="settings_load_failed">設定を読み込めませんでした。ストレージを確認してアプリを再起動してください。アプリのデータは消去しないでください。</string>
 </resources>

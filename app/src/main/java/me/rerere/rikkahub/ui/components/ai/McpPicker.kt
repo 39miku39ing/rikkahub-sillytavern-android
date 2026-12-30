@@ -1,7 +1,11 @@
 package me.rerere.rikkahub.ui.components.ai
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -54,6 +58,8 @@ import me.rerere.rikkahub.data.ai.mcp.McpStatus
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import me.rerere.ui.components.ToggleSurface
 import org.koin.compose.koinInject
 
@@ -115,7 +121,7 @@ fun McpPickerButton(
         }
     }
     if (showMcpPicker) {
-        ModalBottomSheet(
+        me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet(
             onDismissRequest = { showMcpPicker = false },
             sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
         ) {
@@ -176,13 +182,36 @@ fun McpPickerListItem(
         it.commonOptions.enable && assistant.mcpServers.contains(it.id)
     }
 
+    val isGlass = LocalMaterialMode.current.isGlass
     SegmentedListItem(
         onClick = onClick,
         shapes = shapes,
+        colors = if (isGlass) {
+            ListItemDefaults.segmentedColors(
+                containerColor = Color.Transparent,
+            )
+        } else {
+            ListItemDefaults.segmentedColors()
+        },
         modifier = modifier,
         leadingContent = {
             if (loading) {
                 CircularProgressIndicator(modifier = Modifier.size(24.dp))
+            } else if (isGlass) {
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF30B0C7)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.McpServer,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
             } else {
                 Icon(
                     imageVector = HugeIcons.McpServer,

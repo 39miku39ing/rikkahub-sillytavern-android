@@ -10,6 +10,21 @@ import kotlinx.coroutines.flow.Flow
 import me.rerere.rikkahub.data.db.entity.ConversationEntity
 import me.rerere.rikkahub.data.repository.LightConversationEntity
 
+data class DrawerConversationRow(
+    @androidx.room.Embedded val summary: LightConversationEntity,
+    val floorCount: Int,
+)
+
+// One row per floor, regardless of branch count, compression or gaps in node_index.
+// The (conversation_id, node_index) index covers the count without reading messages.
+private const val DRAWER_SELECT = """
+    SELECT id, assistant_id AS assistantId, title, is_pinned AS isPinned,
+           create_at AS createAt, update_at AS updateAt, folder_id AS folderId,
+           (SELECT COUNT(*) FROM message_node WHERE conversation_id = c.id) AS floorCount
+    FROM conversationentity AS c
+"""
+private const val DRAWER_ORDER = " ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC"
+
 @Dao
 interface ConversationDAO {
     @Query("SELECT * FROM conversationentity ORDER BY is_pinned DESC, update_at DESC")
@@ -24,17 +39,20 @@ interface ConversationDAO {
     @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC")
     fun getConversationsOfAssistantPaging(assistantId: String): PagingSource<Int, LightConversationEntity>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE assistant_id = :assistantId AND (folder_id IS NULL OR folder_id = '' OR folder_id NOT IN (SELECT id FROM conversation_folder)) ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
+    @Query(
+        DRAWER_SELECT + "WHERE assistant_id = :assistantId AND " +
+            "(folder_id IS NULL OR folder_id = '' OR folder_id NOT IN (SELECT id FROM conversation_folder))" + DRAWER_ORDER
+    )
     fun getUnfiledConversationsOfAssistantPaging(
         assistantId: String,
         sortByCreateTime: Boolean,
-    ): PagingSource<Int, LightConversationEntity>
+    ): PagingSource<Int, DrawerConversationRow>
 
-    @Query("SELECT id, assistant_id as assistantId, title, is_pinned as isPinned, create_at as createAt, update_at as updateAt, folder_id as folderId FROM conversationentity WHERE folder_id = :folderId ORDER BY is_pinned DESC, CASE WHEN :sortByCreateTime THEN create_at ELSE update_at END DESC")
+    @Query(DRAWER_SELECT + "WHERE folder_id = :folderId" + DRAWER_ORDER)
     fun getConversationsOfFolderPaging(
         folderId: String,
         sortByCreateTime: Boolean,
-    ): PagingSource<Int, LightConversationEntity>
+    ): PagingSource<Int, DrawerConversationRow>
 
     @Query("SELECT * FROM conversationentity WHERE assistant_id = :assistantId ORDER BY is_pinned DESC, update_at DESC LIMIT :limit")
     suspend fun getRecentConversationsOfAssistant(assistantId: String, limit: Int): List<ConversationEntity>

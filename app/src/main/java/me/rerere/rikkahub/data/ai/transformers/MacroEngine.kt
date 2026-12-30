@@ -405,7 +405,7 @@ class MacroEngine(
     private fun evalVarShorthand(node: Node.Macro, state: EvalState): String {
         val global = node.name.startsWith("$")
         var varName = node.name.drop(1)
-        val chatKey = if (global) null else state.ctx.conversationId?.toString()
+        val chatKey = if (global) null else state.ctx.conversationId?.toString() ?: return ""
         var raw = node.args.map { evaluate(it, state, 1) }.firstOrNull()?.trim() ?: ""
         // '-' 属于宏名字符集，{{.counter--}} 会被解析成名为 ".counter--" 的变量；
         // 参数为空时把粘连在名字尾部的运算符拆出来（仅 "--" 可能发生，++ 不在名字字符集内）
@@ -416,6 +416,12 @@ class MacroEngine(
         if (raw.isEmpty()) return vars.get(chatKey, varName) ?: ""
 
         for (op in VAR_SHORTHAND_OPS) {
+            if (!state.ctx.allowVarMutations && raw.startsWith(op)) {
+                when (op) {
+                    "++", "--", "||=", "??=" -> return vars.get(chatKey, varName).orEmpty()
+                    "=", "+=", "-=" -> return ""
+                }
+            }
             if (raw == op) {
                 return when (op) {
                     "++" -> vars.inc(chatKey, varName)
@@ -587,7 +593,7 @@ class MacroEngine(
                 val prefix = condition[0]
                 val varName = condition.drop(1)
                 if (prefix == '.') {
-                    vars.get(state.ctx.conversationId?.toString(), varName) ?: ""
+                    state.ctx.conversationId?.let { vars.get(it.toString(), varName) }.orEmpty()
                 } else {
                     vars.get(null, varName) ?: ""
                 }
@@ -793,9 +799,10 @@ class MacroEngine(
         val varName = args.getOrNull(0) ?: ""
         val value = args.getOrNull(1) ?: ""
         val chatKey = if (global) null else state.ctx.conversationId?.toString()
+            ?: return if (name == "hasvar" || name == "varexists") "false" else ""
         // 按用户轮冻结：复用冻结快照的后续 agentic 步骤不再执行变量副作用，
         // 否则 incvar/addvar 每步重复累加，{{getvar}} 渲染值逐步变化会改写前缀打断缓存
-        if (state.ctx.turnFrozen != null && !state.ctx.allowVarMutations) {
+        if (!state.ctx.allowVarMutations) {
             return when (name) {
                 "getvar", "getglobalvar" -> vars.get(chatKey, varName) ?: ""
                 "hasvar", "varexists", "hasglobalvar", "globalvarexists" ->

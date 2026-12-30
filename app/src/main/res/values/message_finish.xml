@@ -1,0 +1,6 @@
+<resources>
+    <string name="chat_message_output_limit">Reply reached the output limit (%1$s).</string>
+    <string name="chat_message_context_limit">Conversation reached the context limit (%1$s).</string>
+    <string name="chat_message_filtered">The provider filtered this reply (%1$s).</string>
+    <string name="chat_message_incomplete">The reply ended early (%1$s).</string>
+</resources>

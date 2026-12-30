@@ -78,7 +78,7 @@ class WeixinBotService : Service(), KoinComponent {
         Log.i(TAG, "poll loop started")
         while (true) {
             try {
-                val settings = settingsStore.settingsFlow.first()
+                val settings = settingsStore.awaitLoaded()
                 val botSetting = settings.wechatBotSetting
                 if (!botSetting.enabled || botSetting.botToken.isBlank()) {
                     Log.w(TAG, "disabled or no token, stopping service")
@@ -147,7 +147,7 @@ class WeixinBotService : Service(), KoinComponent {
      * 走 chatService.sendMessage (fire-and-forget) + 监听 generationDoneFlow 等回复.
      */
     private suspend fun handleInboundMessage(text: String, assistantIdStr: String): String {
-        val settings = settingsStore.settingsFlow.first()
+        val settings = settingsStore.awaitLoaded()
         val assistant = if (assistantIdStr.isBlank()) {
             settings.getCurrentAssistant()
         } else {

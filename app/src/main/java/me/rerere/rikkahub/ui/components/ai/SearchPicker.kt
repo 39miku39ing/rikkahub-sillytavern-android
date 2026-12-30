@@ -13,8 +13,10 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -77,6 +79,7 @@ import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.SearchRemove
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.ui.theme.isGlass
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
@@ -105,12 +108,18 @@ fun SearchPickerButton(
     // WebView 工具条代理点击：外部要求打开原生选择器
     forceShow: Boolean = false,
     onForceShowHandled: () -> Unit = {},
+    onOpenStateChange: (Boolean) -> Unit = {},
 ) {
     var showSearchPicker by remember { mutableStateOf(false) }
 
+    fun setPickerOpen(open: Boolean) {
+        showSearchPicker = open
+        onOpenStateChange(open)
+    }
+
     LaunchedEffect(forceShow) {
         if (forceShow) {
-            showSearchPicker = true
+            setPickerOpen(true)
             onForceShowHandled()
         }
     }
@@ -120,7 +129,7 @@ fun SearchPickerButton(
         modifier = modifier,
         checked = enableSearch || model?.tools?.contains(BuiltInTools.Search) == true,
         onClick = {
-            showSearchPicker = true
+            setPickerOpen(true)
         }
     ) {
         Row(
@@ -130,10 +139,37 @@ fun SearchPickerButton(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Box(
-                modifier = Modifier.size(24.dp),
+                modifier = Modifier.size(30.dp),
                 contentAlignment = Alignment.Center
             ) {
-                if (model?.tools?.contains(BuiltInTools.Search) == true) {
+                val isGlassBtn = me.rerere.rikkahub.ui.theme.LocalMaterialMode.current.isGlass
+                val isActive = enableSearch || model?.tools?.contains(BuiltInTools.Search) == true
+                if (isGlassBtn) {
+                    // Opus 5.5 Round 3：去除未激活浅蓝圆底，改为 SF 风格 21dp 线性图标，开启后才露 #007AFF α 0.12 底色；同时尊重酒馆主题自定义图标/色/缩放
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .then(
+                                if (isActive) {
+                                    Modifier.background(
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                        CircleShape,
+                                    )
+                                } else Modifier
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        ThemedIcon(
+                            imageVector = if (model?.tools?.contains(BuiltInTools.Search) == true) HugeIcons.AiSearch02 else HugeIcons.Search01,
+                            contentDescription = stringResource(R.string.use_web_search),
+                            imageUrl = themeIcons.effectiveSearchImageUrl,
+                            tint = themeIcons.effectiveSearchTint?.let { Color(it) }
+                                ?: if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.60f),
+                            scale = themeIcons.effectiveSearchScale,
+                            baseSize = 21.dp,
+                        )
+                    }
+                } else if (model?.tools?.contains(BuiltInTools.Search) == true) {
                     Icon(
                         imageVector = HugeIcons.AiSearch02,
                         contentDescription = stringResource(R.string.use_web_search),
@@ -157,9 +193,9 @@ fun SearchPickerButton(
     }
 
     if (showSearchPicker) {
-        ModalBottomSheet(
-            onDismissRequest = { showSearchPicker = false },
-            sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
+        me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet(
+            onDismissRequest = { setPickerOpen(false) },
+            sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
         ) {
             var selectingProvider by remember { mutableStateOf(false) }
             // 在服务商选择页时，返回键回到上一页而不是关闭 sheet
@@ -196,7 +232,7 @@ fun SearchPickerButton(
                         model = model,
                         themeIcons = themeIcons,
                         onSelectProvider = { selectingProvider = true },
-                        onDismiss = { showSearchPicker = false }
+                        onDismiss = { setPickerOpen(false) }
                     )
                 }
             }
@@ -259,16 +295,26 @@ private fun SearchPicker(
                 }
             },
         ) {
+            val isGlassHero = me.rerere.rikkahub.ui.theme.LocalMaterialMode.current.isGlass
+            val darkHero = me.rerere.rikkahub.ui.theme.LocalDarkMode.current
+            val primaryHero = MaterialTheme.colorScheme.primary
+            val glassSearchAccent = when (currentMode) {
+                SearchMode.OFF -> if (darkHero) Color(0xFF64748B) else Color(0xFF94A3B8)
+                SearchMode.LOCAL -> primaryHero.copy(alpha = 0.82f)
+                SearchMode.BUILT_IN -> primaryHero
+            }
             PickerHero(
                 shapes = modeShapes,
                 index = currentMode.ordinal,
                 icon = currentMode.icon(),
-                containerColor = if (enabled) {
+                containerColor = if (isGlassHero) glassSearchAccent else if (enabled) {
                     MaterialTheme.colorScheme.primaryContainer
                 } else {
                     MaterialTheme.colorScheme.surfaceContainerHighest
                 },
-                contentColor = if (enabled) {
+                contentColor = if (isGlassHero) {
+                    if (darkHero) Color.White else if (enabled) primaryHero else MaterialTheme.colorScheme.onSurfaceVariant
+                } else if (enabled) {
                     MaterialTheme.colorScheme.onPrimaryContainer
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant

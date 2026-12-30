@@ -1,7 +1,6 @@
 package me.rerere.rikkahub.ui.hooks
 
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.ManagedActivityResultLauncher
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -14,7 +13,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import androidx.core.content.FileProvider
+import me.rerere.rikkahub.utils.launchFileAction
+import me.rerere.rikkahub.utils.shareFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -41,25 +41,16 @@ class ExporterState<T>(
     }
 
     fun exportAndShare(fileName: String = this.fileName) {
-        scope.launch {
+        context.launchFileAction {
             val file = withContext(Dispatchers.IO) {
                 val cacheDir = File(context.cacheDir, "export")
                 cacheDir.mkdirs()
-                val file = File(cacheDir, fileName)
+                val file = File(cacheDir, File(fileName).name)
+                require(file.canonicalFile.parentFile == cacheDir.canonicalFile)
                 file.writeText(value)
                 file
             }
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file
-            )
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "application/json"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            context.startActivity(Intent.createChooser(intent, null))
+            context.shareFile(file, "application/json")
         }
     }
 

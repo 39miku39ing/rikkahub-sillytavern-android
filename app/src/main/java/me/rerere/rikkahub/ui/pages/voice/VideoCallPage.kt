@@ -10,7 +10,7 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.os.Handler
-import android.os.HandlerThread
+import android.os.Looper
 import android.os.IBinder
 import android.view.Surface
 import android.view.TextureView
@@ -101,9 +101,9 @@ fun VideoCallPage(conversationId: Uuid, onBack: () -> Unit) {
     val archiveStore = remember { VideoCallArchiveStore(context) }
 
     val activeConversationId by VoiceCallService.activeConversationId
-        .collectAsStateWithLifecycle(initialValue = VoiceCallService.activeConversationId.value)
+        .collectAsStateWithLifecycle()
     val activeSurface by VoiceCallService.activeCallSurface
-        .collectAsStateWithLifecycle(initialValue = VoiceCallService.activeCallSurface.value)
+        .collectAsStateWithLifecycle()
 
     val conversationKey = conversationId.toString()
     val isActiveVideoCall = activeConversationId == conversationKey && activeSurface == VoiceCallSurface.Video
@@ -213,12 +213,13 @@ fun VideoCallPage(conversationId: Uuid, onBack: () -> Unit) {
     LaunchedEffect(service, conversation?.assistantId, displayName) {
         val activeService = service ?: return@LaunchedEffect
         val current = conversation ?: return@LaunchedEffect
+        val activeConversationFlow = activeService.conversation ?: return@LaunchedEffect
         VideoCallArchiveRuntime.attach(
             store = archiveStore,
             conversationId = conversationId,
             assistantId = current.assistantId,
             assistantName = displayName,
-            conversationFlow = activeService.conversation,
+            conversationFlow = activeConversationFlow,
         )
     }
 
@@ -261,7 +262,7 @@ fun VideoCallPage(conversationId: Uuid, onBack: () -> Unit) {
         typedInput = ""
     }
 
-    BackHandler { onBack() }
+    BackHandler(enabled = me.rerere.rikkahub.ui.theme.LocalSceneTopActive.current) { onBack() }
 
     Box(Modifier.fillMaxSize().background(Color(0xFF0D0B0D))) {
         VideoCallBackground(
@@ -695,13 +696,15 @@ private fun FrontCameraPreview(modifier: Modifier = Modifier) {
 
     DisposableEffect(textureView) {
         val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val cameraThread = HandlerThread("story-video-camera").apply { start() }
-        val cameraHandler = Handler(cameraThread.looper)
+        // 与 TextureView 生命周期串行处理，退出后仍能收到并关闭迟到的相机实例。
+        val cameraHandler = Handler(Looper.getMainLooper())
+        var generation = 0L
         var cameraDevice: CameraDevice? = null
         var captureSession: CameraCaptureSession? = null
         var previewSurface: Surface? = null
 
         fun closeCamera() {
+            generation++
             runCatching { captureSession?.close() }
             runCatching { cameraDevice?.close() }
             runCatching { previewSurface?.release() }
@@ -711,41 +714,71 @@ private fun FrontCameraPreview(modifier: Modifier = Modifier) {
         }
 
         fun openCamera() {
-            if (!textureView.isAvailable) return
-            val cameraId = cameraManager.cameraIdList.firstOrNull { id ->
-                cameraManager.getCameraCharacteristics(id)
-                    .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
-            } ?: return
+            val texture = textureView.surfaceTexture ?: return
+            closeCamera()
+            val opening = generation
+
+            fun closeDevice(camera: CameraDevice) {
+                // onError / onDisconnected 可能先于 onOpened 到达。
+                if (cameraDevice !== camera) runCatching { camera.close() }
+                if (opening == generation) closeCamera()
+            }
+
             try {
+                val cameraId = cameraManager.cameraIdList.firstOrNull { id ->
+                    cameraManager.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+                } ?: return
+                if (androidx.core.content.ContextCompat.checkSelfPermission(
+                        context,
+                        android.Manifest.permission.CAMERA,
+                    ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                ) {
+                    return
+                }
                 cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
+                        if (opening != generation) {
+                            runCatching { camera.close() }
+                            return
+                        }
                         cameraDevice = camera
-                        val texture = textureView.surfaceTexture ?: return
-                        previewSurface = Surface(texture)
-                        val surface = previewSurface ?: return
-                        camera.createCaptureSession(
-                            listOf(surface),
-                            object : CameraCaptureSession.StateCallback() {
+                        if (textureView.surfaceTexture !== texture) return closeCamera()
+                        try {
+                            val surface = Surface(texture)
+                            previewSurface = surface
+                            val callback = object : CameraCaptureSession.StateCallback() {
                                 override fun onConfigured(session: CameraCaptureSession) {
+                                    if (opening != generation) {
+                                        runCatching { session.close() }
+                                        return
+                                    }
                                     captureSession = session
-                                    val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                        addTarget(surface)
-                                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                                    }.build()
-                                    runCatching { session.setRepeatingRequest(request, null, cameraHandler) }
+                                    try {
+                                        val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                            addTarget(surface)
+                                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                                        }.build()
+                                        session.setRepeatingRequest(request, null, cameraHandler)
+                                    } catch (_: Exception) {
+                                        closeCamera()
+                                    }
                                 }
 
-                                override fun onConfigureFailed(session: CameraCaptureSession) = Unit
-                            },
-                            cameraHandler,
-                        )
+                                override fun onConfigureFailed(session: CameraCaptureSession) {
+                                    runCatching { session.close() }
+                                    if (opening == generation) closeCamera()
+                                }
+                            }
+                            camera.createCaptureSession(listOf(surface), callback, cameraHandler)
+                        } catch (_: Exception) {
+                            closeCamera()
+                        }
                     }
 
-                    override fun onDisconnected(camera: CameraDevice) = closeCamera()
-                    override fun onError(camera: CameraDevice, error: Int) = closeCamera()
+                    override fun onDisconnected(camera: CameraDevice) = closeDevice(camera)
+                    override fun onError(camera: CameraDevice, error: Int) = closeDevice(camera)
                 }, cameraHandler)
-            } catch (_: SecurityException) {
-                closeCamera()
             } catch (_: Exception) {
                 closeCamera()
             }
@@ -776,7 +809,6 @@ private fun FrontCameraPreview(modifier: Modifier = Modifier) {
         onDispose {
             textureView.surfaceTextureListener = null
             closeCamera()
-            cameraThread.quitSafely()
         }
     }
 }

@@ -71,7 +71,9 @@ import me.rerere.hugeicons.stroke.Reload
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.plugin.model.PluginFolder
 import me.rerere.rikkahub.plugin.model.PluginInfo
+import me.rerere.rikkahub.plugin.scanner.PluginScanner
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.ui.theme.GlassPageCard
 import org.koin.androidx.compose.koinViewModel
 
 private const val TAG = "PluginManagePage"
@@ -260,6 +262,7 @@ fun PluginManagePage(
                         viewModel.togglePlugin(plugin.manifest.id, enabled)
                     },
                     onDeletePlugin = { plugin -> viewModel.deletePlugin(plugin.manifest.id) },
+                    importEnabled = importState !is PluginViewModel.ImportState.Loading && pendingImport == null,
                     onImportPlugin = { filePickerLauncher.launch("application/zip") }
                 )
             }
@@ -343,6 +346,7 @@ private fun PluginFolderContent(
     onPluginClick: (PluginInfo) -> Unit,
     onTogglePlugin: (PluginInfo, Boolean) -> Unit,
     onDeletePlugin: (PluginInfo) -> Unit,
+    importEnabled: Boolean,
     onImportPlugin: () -> Unit
 ) {
     LazyColumn(
@@ -389,7 +393,7 @@ private fun PluginFolderContent(
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.padding(vertical = 4.dp)
                 )
-                IconButton(onClick = onImportPlugin) {
+                IconButton(onClick = onImportPlugin, enabled = importEnabled) {
                     Icon(HugeIcons.PlusSign, contentDescription = stringResource(R.string.plugin_import))
                 }
             }
@@ -416,9 +420,9 @@ private fun PluginFolderContent(
 
         val ungroupedPlugins = plugins.filter { it.folderId == null }
 
-        if (ungroupedPlugins.isEmpty() && folders.isEmpty()) {
+        if (plugins.isEmpty()) {
             item {
-                Card(
+                GlassPageCard(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(20.dp),
                     colors = CardDefaults.cardColors(
@@ -427,12 +431,22 @@ private fun PluginFolderContent(
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Text(stringResource(R.string.plugin_page_ungrouped_empty))
+                        Text(stringResource(R.string.plugin_empty_title), style = MaterialTheme.typography.titleMediumEmphasized)
                         Text(
-                            text = stringResource(R.string.plugin_page_create_folder_hint),
+                            text = stringResource(R.string.plugin_empty_hint, PluginScanner.MANIFEST_FILE),
+                            style = MaterialTheme.typography.bodyMedium,
+                            textAlign = TextAlign.Center
+                        )
+                        Button(onClick = onImportPlugin, enabled = importEnabled) {
+                            Text(stringResource(R.string.plugin_empty_import))
+                        }
+                        Text(
+                            text = stringResource(R.string.plugin_empty_directory, PluginScanner.PLUGINS_DIR),
                             style = MaterialTheme.typography.bodySmall,
+                            textAlign = TextAlign.Center,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -537,6 +551,11 @@ internal fun PluginCard(
                     text = "v${plugin.manifest.version} · ${plugin.manifest.author}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = pluginScopeSummary(plugin.scope),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
                 )
                 if (plugin.manifest.config.isNotEmpty()) {
                     Text(

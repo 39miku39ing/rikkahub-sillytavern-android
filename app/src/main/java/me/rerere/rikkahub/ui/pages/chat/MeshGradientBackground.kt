@@ -1,58 +1,58 @@
 package me.rerere.rikkahub.ui.pages.chat
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
+import me.rerere.rikkahub.ui.theme.LocalLiquidGlassSheetHost
+import me.rerere.rikkahub.ui.theme.LocalSceneCovered
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Gemini 风格动态渐变背景。
- *
- * 原理:
- *  1. 底层一个线性渐变(顶部偏蓝、底部偏白)。
- *  2. 上面叠几个 radialGradient 光斑(中心有色 → 边缘透明),天生就是柔的。
- *  3. 每个光斑用一个独立周期的无限动画,沿正弦/余弦轨迹缓慢漂移。
- *
- * 不依赖 Modifier.blur,全 API 级别可用,性能也更好。
+ * Gemini 风格动态渐变背景（15fps 限帧 + 生命周期感知，避免 120Hz 满频空转重绘与 Haze 反复截屏）。
  */
 @Composable
 fun MeshGradientBackground(
     modifier: Modifier = Modifier,
+    targetFps: Int = 15,
     content: @Composable BoxScope.() -> Unit = {},
 ) {
-    val transition = rememberInfiniteTransition(label = "aurora")
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val sheetOpen = LocalLiquidGlassSheetHost.current?.entries?.isNotEmpty() == true
+    val sceneCovered = LocalSceneCovered.current.value
+    val elapsedSec = remember { mutableFloatStateOf(0f) }
 
-    // 每个光斑一个相位(0..2π),不同时长 → 错落漂移,避免整齐划一
-    // 增加 loops 参数，按需放大目标值和总动画时长
-    @Composable
-    fun phase(durationMillis: Int, loops: Int, label: String) = transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2 * PI * loops).toFloat(),
-        animationSpec = infiniteRepeatable(tween(durationMillis * loops, easing = LinearEasing)),
-        label = label,
-    )
-    // 针对各自身上的乘数，传入消除小数所需的最小公倍数圈数
-    val p1 by phase(5_500, loops = 20, "p1") // 1.15 对应 20 圈 (总长 110秒)
-    val p2 by phase(7_000, loops = 1,  "p2") // 1.0  对应 1 圈
-    val p3 by phase(8_500, loops = 10, "p3") // 0.9  对应 10 圈 (总长 85秒)
-    val p4 by phase(6_200, loops = 10, "p4") // 1.1  对应 10 圈 (总长 62秒)
+    LaunchedEffect(lifecycleOwner, targetFps, sheetOpen, sceneCovered) {
+        if (sheetOpen || sceneCovered) return@LaunchedEffect
+        val frameDelayMs = (1000L / targetFps.coerceIn(1, 60)).coerceAtLeast(16L)
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            var lastNs = System.nanoTime()
+            while (true) {
+                delay(frameDelayMs)
+                val now = System.nanoTime()
+                val dt = ((now - lastNs) / 1_000_000_000f).coerceIn(0f, 0.25f)
+                lastNs = now
+                elapsedSec.floatValue = (elapsedSec.floatValue + dt) % 86400f
+            }
+        }
+    }
 
     val dark = LocalDarkMode.current
     val baseGradient = if (dark) {
@@ -91,6 +91,12 @@ fun MeshGradientBackground(
             .background(Brush.verticalGradient(colorStops = baseGradient)),
     ) {
         Canvas(Modifier.fillMaxSize()) {
+            val t = elapsedSec.floatValue
+            val twoPi = (2.0 * PI).toFloat()
+            val p1 = t * (twoPi / 5.5f)
+            val p2 = t * (twoPi / 7.0f)
+            val p3 = t * (twoPi / 8.5f)
+            val p4 = t * (twoPi / 6.2f)
             val w = size.width
             val h = size.height
             // 光斑半径取屏幕较长边的比例,够大才柔

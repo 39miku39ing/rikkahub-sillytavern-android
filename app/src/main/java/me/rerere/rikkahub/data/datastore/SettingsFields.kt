@@ -3,6 +3,7 @@ package me.rerere.rikkahub.data.datastore
 import android.util.Log
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -11,10 +12,9 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.rikkahub.data.ai.prompts.TITLE_PROMPT_REVISION
 import me.rerere.rikkahub.data.ai.tools.LocalToolOption
-import me.rerere.rikkahub.browser.BrowserSettings
+import me.rerere.rikkahub.data.datastore.migration.SettingsJsonMigrator
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.parseAuthorNotePosition
-import me.rerere.rikkahub.data.model.withMigratedLocalTools
 import me.rerere.rikkahub.data.model.withNewLocalTools
 import me.rerere.rikkahub.utils.JsonInstant
 import kotlin.reflect.KProperty1
@@ -42,14 +42,15 @@ internal class SettingsField<T, P : Any>(
     /** 把这个字段恢复成 key 不存在时的取值。 */
     fun reset(settings: Settings): Settings = settings.set(property.get(MISSING_KEY_DEFAULTS))
 
-    /** key 不存在时保留 [settings] 里原有的值；解不出来也只丢这一个字段，不能让整份设置读不出来。 */
+    /** 缺失的 key 可以补默认值；解码失败的 key 需另行保护。 */
     fun read(preferences: Preferences, settings: Settings): Settings {
         val stored = preferences[key] ?: return settings
         val value = try {
             decode(stored)
         } catch (e: Throwable) {
-            Log.e(TAG, "Failed to decode settings field ${key.name}", e)
-            return settings
+            // 序列化异常的消息可能包含原始配置片段。
+            Log.e(TAG, "Failed to decode settings field ${key.name}: ${e.javaClass.simpleName}")
+            return settings.copy(failedFields = settings.failedFields + key.name)
         }
         return settings.set(value)
     }
@@ -79,18 +80,6 @@ private inline fun <reified T> json(
     set,
     encode = { JsonInstant.encodeToString(it) },
     decode = { JsonInstant.decodeFromString<T>(it) },
-)
-
-/** 存成 JSON 字符串，解析失败时回退默认值，避免一条脏数据让整个设置读不出来。 */
-private inline fun <reified T> jsonSafe(
-    key: Preferences.Key<String>,
-    property: KProperty1<Settings, T>,
-    noinline set: Settings.(T) -> Settings,
-    noinline fallback: () -> T,
-) = SettingsField(
-    key, property, set,
-    encode = { JsonInstant.encodeToString(it) },
-    decode = { stored -> runCatching { JsonInstant.decodeFromString<T>(stored) }.getOrElse { fallback() } },
 )
 
 /**
@@ -152,15 +141,12 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
         json(CUSTOM_THEMES, Settings::customThemes) { copy(customThemes = it) },
         json(DISPLAY_SETTING, Settings::displaySetting) { copy(displaySetting = it) },
         json(NETWORK_SETTING, Settings::networkSetting) { copy(networkSetting = it) },
-        jsonSafe(HUADENG_SETTINGS, Settings::huadengSettings, { copy(huadengSettings = it) }, ::HuaDengSettings),
-        jsonSafe(WECHAT_BOT_SETTING, Settings::wechatBotSetting, { copy(wechatBotSetting = it) }, ::WechatBotSetting),
-        jsonSafe(QQ_BOT_SETTING, Settings::qqBotSetting, { copy(qqBotSetting = it) }, ::QqBotSetting),
-        jsonSafe(
-            PROACTIVE_MESSAGE_SETTING, Settings::proactiveMessageSetting,
-            { copy(proactiveMessageSetting = it) }, ::ProactiveMessageSetting,
-        ),
-        jsonSafe(SECURITY_SETTING, Settings::securitySetting, { copy(securitySetting = it) }, ::SecuritySetting),
-        jsonSafe(BROWSER_SETTINGS, Settings::browserSettings, { copy(browserSettings = it) }, ::BrowserSettings),
+        json(HUADENG_SETTINGS, Settings::huadengSettings) { copy(huadengSettings = it) },
+        json(WECHAT_BOT_SETTING, Settings::wechatBotSetting) { copy(wechatBotSetting = it) },
+        json(QQ_BOT_SETTING, Settings::qqBotSetting) { copy(qqBotSetting = it) },
+        json(PROACTIVE_MESSAGE_SETTING, Settings::proactiveMessageSetting) { copy(proactiveMessageSetting = it) },
+        json(SECURITY_SETTING, Settings::securitySetting) { copy(securitySetting = it) },
+        json(BROWSER_SETTINGS, Settings::browserSettings) { copy(browserSettings = it) },
         plain(DEVELOPER_MODE, Settings::developerMode) { copy(developerMode = it) },
 
         // 模型选择
@@ -368,6 +354,8 @@ private val MISSING_KEY_DEFAULTS = Settings(
     compressModelId = DEFAULT_AUTO_MODEL_ID,
 )
 
+private val normalizedDefaults by lazy { MISSING_KEY_DEFAULTS.normalized() }
+
 /** 解码出的是盘上的原始值，还没有经过 [normalized]。 */
 internal fun Preferences.toSettings(): Settings {
     val settings = SETTINGS_FIELDS.fold(MISSING_KEY_DEFAULTS) { acc, field -> field.read(this, acc) }
@@ -380,17 +368,66 @@ internal fun Preferences.toSettings(): Settings {
     )
 }
 
+/** 只认本次修改实际替换的字段，不能因整份 Settings 经 JSON 往返丢了标记而解除保护。 */
+internal fun Settings.afterEdit(previous: Settings, resetKey: String? = null): Settings {
+    if (previous.failedFields.isEmpty() && failedFields.isEmpty()) return this
+    val unresolved = previous.failedFields.filterTo(mutableSetOf()) { name ->
+        name != resetKey && !SETTINGS_FIELDS.first { it.key.name == name }.changed(previous, this)
+    }
+    return if (unresolved == failedFields) this else copy(failedFields = unresolved)
+}
+
+/** 显式修复前保留原值，副本和替换值在同一次 DataStore edit 中提交。 */
+private fun MutablePreferences.saveOriginal(key: Preferences.Key<*>) {
+    val stored = this[key] ?: return
+    check(stored is String) { "Unexpected stored type for ${key.name}" }
+    var index = 0
+    while (true) {
+        val backup = stringPreferencesKey("${key.name}_corrupt_${index++}")
+        val previous = this[backup]
+        if (previous == stored) return
+        if (previous == null) {
+            this[backup] = stored
+            return
+        }
+    }
+}
+
 /**
  * 把 [settings] 写进 Preferences。
  *
  * 给了 [persisted]（盘上现有的那一份）时只写和它不同的字段：整份设置的 JSON 编码很重，没变的字段不用重新编码。
  */
-internal fun MutablePreferences.putSettings(settings: Settings, persisted: Settings? = null) {
+internal fun MutablePreferences.putSettings(
+    settings: Settings,
+    persisted: Settings? = null,
+    restoring: Boolean = false,
+    skipLaunchCount: Boolean = false,
+    failedOnDisk: Set<String>? = null,
+) {
+    // SettingsStore 已在修改前记录失败键，显式恢复和直接写入则从当前盘值判断。
+    val failures = failedOnDisk ?: persisted?.failedFields ?: toSettings().failedFields
     SETTINGS_FIELDS.forEach { field ->
-        if (persisted == null || field.changed(persisted, settings)) {
-            field.write(this, settings)
+        if (skipLaunchCount && field.key == SettingsStore.LAUNCH_COUNT) return@forEach
+        val failed = field.key.name in failures
+        val changed = persisted != null && field.changed(persisted, settings)
+        if (persisted != null && !changed && !failed) return@forEach
+        if (failed) {
+            val replace = when {
+                restoring -> true
+                failedOnDisk != null -> field.key.name !in settings.failedFields
+                persisted != null -> changed
+                else -> field.changed(MISSING_KEY_DEFAULTS, settings) && field.changed(normalizedDefaults, settings)
+            }
+            // 延续旧版供应商恢复副本约定；其他大字段在真正替换时才复制。
+            if (replace || (persisted == null && field.key == SettingsStore.PROVIDERS && this[field.key] is String)) {
+                saveOriginal(field.key)
+            }
+            if (!replace) return@forEach
         }
+        field.write(this, settings)
     }
     // 标题提示词的 revision 跟着每次写入刷新，读取端靠它判断旧默认值要不要升级
     this[SettingsStore.TITLE_PROMPT_REVISION_KEY] = TITLE_PROMPT_REVISION
+    if (restoring) this[SettingsStore.VERSION] = SettingsJsonMigrator.CURRENT_VERSION
 }

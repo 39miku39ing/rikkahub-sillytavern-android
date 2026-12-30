@@ -21,7 +21,6 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.Icon
@@ -42,7 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -133,6 +132,12 @@ internal fun MediaServicesContent(vm: SettingVM, contentPadding: PaddingValues) 
             text = stringResource(R.string.setting_media_page_providers),
             style = MaterialTheme.typography.titleSmallEmphasized,
             modifier = Modifier.padding(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 4.dp),
+        )
+        Text(
+            text = stringResource(R.string.setting_media_page_chat_image_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp),
         )
         MediaProviderList(
             settings = settings,
@@ -247,7 +252,7 @@ private fun MediaProviderItem(
 ) {
     val name = provider.name.ifEmpty { provider.typeName }
 
-    Card(
+    SettingCard(
         onClick = onEdit,
         modifier = modifier,
         shape = RoundedCornerShape(20.dp),
@@ -391,7 +396,7 @@ private fun MediaUploadS3Tab(
     remoteFileStore: RemoteFileStore = koinInject(),
 ) {
     val toaster = LocalToaster.current
-    val context = LocalContext.current
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     var testing by remember { mutableStateOf(false) }
 
@@ -432,13 +437,13 @@ private fun MediaUploadS3Tab(
                             remoteFileStore.testConnection()
                                 .onSuccess {
                                     toaster.show(
-                                        context.getString(R.string.backup_page_connection_success),
+                                        resources.getString(R.string.backup_page_connection_success),
                                         type = ToastType.Success
                                     )
                                 }
                                 .onFailure {
                                     toaster.show(
-                                        context.getString(R.string.backup_page_connection_failed, it.message ?: ""),
+                                        resources.getString(R.string.backup_page_connection_failed, it.message ?: ""),
                                         type = ToastType.Error
                                     )
                                 }

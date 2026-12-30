@@ -121,7 +121,7 @@ class QqBotService : Service(), KoinComponent {
     // ==================== 连接主流程 ====================
 
     private suspend fun connect() {
-        val setting = settingsStore.settingsFlow.first().qqBotSetting
+        val setting = settingsStore.awaitLoaded().qqBotSetting
         if (!setting.enabled || setting.appId.isBlank() || setting.appSecret.isBlank()) {
             Log.w(TAG, "disabled or missing appId/secret, stopping")
             stopSelf()

@@ -29,7 +29,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -107,6 +107,7 @@ import me.rerere.rikkahub.ui.components.message.tools.ToolUIContext
 import me.rerere.rikkahub.ui.components.message.tools.ToolUIRegistry
 import me.rerere.rikkahub.ui.components.message.tools.toolDisplayName
 import me.rerere.rikkahub.ui.components.richtext.HighlightCodeBlock
+import me.rerere.rikkahub.ui.components.richtext.LocalMessageRenderPolicy
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.components.ui.ChainOfThoughtScope
@@ -731,7 +732,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
 
     if (showResult) {
         if (renderer.toolName == tool.toolName) {
-            ModalBottomSheet(
+            LiquidGlassModalBottomSheet(
                 sheetState = rememberBottomSheetState(
                     initialValue = SheetValue.Hidden,
                     enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
@@ -779,7 +780,7 @@ private fun ToolCallPreviewSheet(
         memoryAction in listOf(MemoryActions.CREATE, MemoryActions.EDIT)
     val memoryId = (content as? JsonObject)?.get("id")?.jsonPrimitiveOrNull?.intOrNull
 
-    ModalBottomSheet(
+    LiquidGlassModalBottomSheet(
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         onDismissRequest = onDismissRequest,
         content = {
@@ -845,6 +846,8 @@ private fun SearchWebPreview(
                 ) {
                     MarkdownBlock(
                         content = answer,
+                        renderCards = false,
+                        isStreaming = LocalMessageRenderPolicy.current.isStreaming,
                         modifier = Modifier
                             .padding(16.dp)
                             .fillMaxWidth(),
@@ -944,6 +947,8 @@ private fun ScrapeWebPreview(content: JsonElement) {
                 Card {
                     MarkdownBlock(
                         content = urlObject["content"]?.jsonPrimitive?.content ?: "",
+                        renderCards = false,
+                        isStreaming = LocalMessageRenderPolicy.current.isStreaming,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(8.dp)

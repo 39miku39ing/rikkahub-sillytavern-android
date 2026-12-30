@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
@@ -11,6 +12,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Conversation
 import org.junit.Assert.assertEquals
@@ -22,6 +24,87 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ConversationSessionTest {
+    @Test
+    fun `alternate without preset id keeps surrounding draft turns and node identity`() = runBlocking {
+        val id = Uuid.random()
+        val draft = Conversation.ofId(id, newConversation = true).updateCurrentMessages(
+            listOf(UIMessage.system("context"), UIMessage.assistant("original"), UIMessage.user("preset")),
+        )
+        val session = ConversationSession(id, Conversation.ofId(id), this, {})
+        session.initialize { draft }
+        val alternate = UIMessage.assistant("alternate")
+        session.resolveDraftGreeting(draft.messageNodes) { alternate }
+        val updated = session.state.value
+        assertEquals(listOf("context", "alternate", "preset"), updated.currentMessages.map { it.toText() })
+        assertEquals(draft.messageNodes.map { it.id }, updated.messageNodes.map { it.id })
+        assertSame(updated.messageNodes, session.committedNodes)
+    }
+
+    @Test
+    fun `select greeting then translate and edit the selected node`() = runBlocking {
+        val id = Uuid.random()
+        val draft = Conversation.ofId(id, newConversation = true).updateCurrentMessages(listOf(UIMessage.assistant("default")))
+        val session = ConversationSession(id, Conversation.ofId(id), this, {})
+        session.initialize { draft }
+        val chosen = UIMessage.assistant("chosen")
+        session.resolveDraftGreeting(draft.messageNodes) {
+            assertTrue(session.saveMutex.isLocked)
+            chosen
+        }
+        val node = session.state.value.messageNodes.single()
+        assertSame(node, session.committedNodes.single())
+        val job = Job()
+        session.trackTranslation(job, chosen.id)
+        session.commitTranslation(chosen.id, job, "translated") { updated, insertGreeting ->
+            assertTrue(insertGreeting)
+            session.publishCommitted(updated)
+            true
+        }
+        job.complete()
+        session.mutateMessages({ current ->
+            val msg = current.currentMessages.single()
+            assertEquals("translated", msg.translation)
+            current.upsertMessage(node.id, msg.copy(parts = listOf(UIMessagePart.Text("edited"))))
+        }) { session.publishCommitted(it) }
+        assertEquals("edited", session.committedNodes.single().currentMessage.toText())
+        assertEquals(chosen.id, session.state.value.currentMessages.single().id)
+    }
+
+    @Test
+    fun `stale picker never runs variable side effects even when waiting for a save`() = runBlocking {
+        val id = Uuid.random()
+        val draft = Conversation.ofId(id, newConversation = true).updateCurrentMessages(listOf(UIMessage.assistant("preview")))
+        val session = ConversationSession(id, Conversation.ofId(id), this, {})
+        session.initialize { draft }
+        session.saveMutex.lock()
+        val picker = launch(start = CoroutineStart.UNDISPATCHED) {
+            session.resolveDraftGreeting(draft.messageNodes) { error("ran discarded macro") }
+        }
+        session.publishCommitted(draft)
+        session.saveMutex.unlock()
+        picker.join()
+        assertSame(draft, session.state.value)
+    }
+
+    @Test
+    fun `late greeting selection only changes the original unsaved draft`() = runBlocking {
+        val id = Uuid.random()
+        val draft = Conversation.ofId(id, newConversation = true).updateCurrentMessages(listOf(UIMessage.assistant("default")))
+        val session = ConversationSession(id, Conversation.ofId(id), this, {})
+        session.initialize { draft }
+        session.updateDraftState { it.copy(title = "new title") }
+        val chosen = UIMessage.assistant("chosen")
+        session.selectDraftGreeting(draft.messageNodes, chosen)
+        val updated = session.state.value
+        assertEquals("new title", updated.title)
+        assertEquals(chosen, updated.currentMessages.single())
+        session.selectDraftGreeting(draft.messageNodes, UIMessage.assistant("late"))
+        assertSame(updated, session.state.value)
+        session.publishCommitted(updated)
+        session.selectDraftGreeting(updated.messageNodes, UIMessage.assistant("after save"))
+        assertSame(updated, session.state.value)
+    }
+
     @Test
     fun `stop does not resume queued approval when predecessor cancels immediately`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)

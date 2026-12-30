@@ -3,7 +3,6 @@ package me.rerere.rikkahub.ui.pages.mediacreation
 import android.Manifest
 import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.os.Build
@@ -40,7 +39,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
+import me.rerere.rikkahub.utils.launchFileAction
+import me.rerere.rikkahub.utils.shareFile
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -317,13 +317,7 @@ internal suspend fun saveMediaToGallery(context: Context, file: File, mimeType: 
 }
 
 internal fun shareMedia(context: Context, file: File, mimeType: String) {
-    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-    val intent = Intent(Intent.ACTION_SEND).apply {
-        type = mimeType
-        putExtra(Intent.EXTRA_STREAM, uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    context.startActivity(Intent.createChooser(intent, null))
+    context.launchFileAction { context.shareFile(file, mimeType) }
 }
 
 @Composable

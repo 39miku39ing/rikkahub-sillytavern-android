@@ -13,6 +13,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.selectPrompts
 import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.Lorebook
 import me.rerere.rikkahub.data.model.PromptInjection
@@ -439,7 +440,13 @@ fun buildLorebookJson(
     onTrimFallback: ((requested: String, stored: String) -> Unit)? = null,
 ): String {
     val tav = assistant?.tavernData
-    val hit = matchLorebook(tav?.embeddedBook, extractWorldName(tav?.extensionsRaw), name, settings)
+    val embedded = assistant?.runtimeEmbeddedBook(settings)
+    if (name.trim() == "current" && assistant != null && tav?.embeddedBook != null && embedded == null) {
+        return settings?.lorebooks?.singleOrNull {
+            it.enabled && it.isCharacterBook && it.id in assistant.lorebookIds
+        }?.let(::lorebookToStJson) ?: "null"
+    }
+    val hit = matchLorebook(embedded, extractWorldName(tav?.extensionsRaw), name, settings)
     return when (hit) {
         is LorebookHit.Embedded -> embeddedBookToStJson(hit.book, hit.bookName)
         is LorebookHit.Global -> {
@@ -451,6 +458,10 @@ fun buildLorebookJson(
 }
 
 /** 卡内嵌书 → ST world info JSON（entries 以 [TavernBookEntry.id] 为 uid）。 */
+internal fun Assistant.runtimeEmbeddedBook(settings: Settings?): TavernEmbeddedBook? =
+    if (tavernData?.embeddedBook == null) null
+    else selectPrompts(emptyList(), settings?.lorebooks.orEmpty(), assistants = settings?.assistants.orEmpty()).embeddedBook
+
 private fun embeddedBookToStJson(book: TavernEmbeddedBook, bookName: String): String = buildJsonObject {
     put("name", JsonPrimitive(bookName))
     put(
@@ -1157,10 +1168,10 @@ fun buildWorldNamesJson(settings: Settings?, assistant: Assistant?): String {
     }
     // ② 角色绑定的主世界书（data.extensions.world）+ 卡内嵌书名：算可用，也并入全局启用（ST 行为）
     val tav = assistant?.tavernData
-    val embeddedBook = tav?.embeddedBook
+    val embeddedBook = assistant?.runtimeEmbeddedBook(settings)
     val worldName = (TavernScriptCompat.cardExtensions(assistant)["world"] as? JsonPrimitive)
         ?.contentOrNull?.takeIf { it.isNotBlank() }
-    if (tav != null) {
+    if (tav != null && (tav.embeddedBook == null || embeddedBook != null)) {
         worldName?.let { if (it.isNotBlank()) { names.add(it); selected.add(it) } }
         embeddedBook?.name?.takeIf { it.isNotBlank() }?.let { names.add(it); selected.add(it) }
     }
@@ -1173,6 +1184,11 @@ fun buildWorldNamesJson(settings: Settings?, assistant: Assistant?): String {
         })
         put("selected", buildJsonArray {
             selected.filter { resolvable(it) }.forEach { add(JsonPrimitive(it)) }
+        })
+        // Native scan needs only the replacement for the embedded source, not all global books.
+        put("boundCharacterBooks", buildJsonArray {
+            settings?.lorebooks?.filter { it.isCharacterBook && it.enabled && it.id in assistant?.lorebookIds.orEmpty() }
+                ?.forEach { add(JsonPrimitive(it.name)) }
         })
         // charLore：按文件名的角色附加书（ST world_info.charLore: [{name, extraBooks}]），宿主暂无此概念 → 空数组保形
         put("charLore", buildJsonArray {})
@@ -1208,7 +1224,7 @@ fun buildCharacterJson(assistant: Assistant?): String {
     val extensions = JsonObject(extensionMap)
 
     val tagsArray = buildJsonArray { tav.tags.forEach { add(JsonPrimitive(it)) } }
-    val book = tav.embeddedBook
+    val book = assistant.runtimeEmbeddedBook(null)
     val characterBook: JsonElement = if (book == null) {
         JsonNull
     } else {

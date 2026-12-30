@@ -18,6 +18,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
@@ -114,8 +115,9 @@ fun ErrorCard(
     val checkFastModelSettings = stringResource(R.string.chat_page_check_fast_model_settings)
     val linkColor = MaterialTheme.colorScheme.primary
 
-    // 5 秒后自动消失
+    // 手动重试需要用户阅读并决定，保留到操作或关闭。
     LaunchedEffect(error.id) {
+        if (error.retryWithoutSignatures != null) return@LaunchedEffect
         delay(5000)
         onDismiss()
     }
@@ -148,10 +150,18 @@ fun ErrorCard(
                 }
                 Text(
                     text = error.error.message ?: "Unknown error",
+                    maxLines = if (error.retryWithoutSignatures != null) 4 else Int.MAX_VALUE,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f),
                     overflow = TextOverflow.Ellipsis,
                 )
+                error.retryWithoutSignatures?.let { retry ->
+                    Text(
+                        "仅清理本会话当前分支中该接口的历史思考签名，保留正文和工具记录。",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    TextButton(onClick = { retry(error.id) }) { Text("清理思考签名并重试") }
+                }
                 if (error.solution == ChatErrorSolution.CheckFastModelSettings) {
                     Text(
                         text = buildAnnotatedString {

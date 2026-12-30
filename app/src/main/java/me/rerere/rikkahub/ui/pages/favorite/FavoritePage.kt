@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.favorite
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,33 +10,46 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.SwipeToDelete
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.pages.history.conversationGlass
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.rikkahub.utils.plus
 import me.rerere.rikkahub.utils.toLocalDateTime
@@ -126,6 +140,32 @@ private fun SwipeableFavoriteCard(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    if (LocalMaterialMode.current.isGlass) {
+        // 透明卡片静止时不能透出 SwipeToDelete 常驻的红色底层。
+        val state = rememberSwipeToDismissBoxState(initialValue = SwipeToDismissBoxValue.Settled)
+        val delete = rememberUpdatedState(onDelete)
+        LaunchedEffect(state.settledValue) {
+            if (state.settledValue == SwipeToDismissBoxValue.EndToStart) delete.value()
+        }
+        SwipeToDismissBox(
+            state = state,
+            modifier = modifier,
+            enableDismissFromStartToEnd = false,
+            backgroundContent = {
+                if (state.dismissDirection == SwipeToDismissBoxValue.EndToStart) {
+                    Box(
+                        modifier = Modifier.fillMaxSize()
+                            .background(MaterialTheme.colorScheme.errorContainer, RoundedCornerShape(24.dp))
+                            .padding(horizontal = 20.dp),
+                        contentAlignment = Alignment.CenterEnd,
+                    ) {
+                        Icon(HugeIcons.Delete01, stringResource(R.string.delete), tint = MaterialTheme.colorScheme.onErrorContainer)
+                    }
+                }
+            },
+        ) { FavoriteCard(item, onClick) }
+        return
+    }
     SwipeToDelete(
         onDelete = onDelete,
         modifier = modifier,
@@ -144,10 +184,13 @@ private fun FavoriteCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val glass = LocalMaterialMode.current.isGlass
+    val glassShape = RoundedCornerShape(24.dp)
     Card(
         onClick = onClick,
-        modifier = modifier.fillMaxWidth(),
-        colors = CustomColors.cardColorsOnSurfaceContainer,
+        modifier = modifier.fillMaxWidth().conversationGlass(glassShape),
+        shape = if (glass) glassShape else CardDefaults.shape,
+        colors = if (glass) CardDefaults.cardColors(containerColor = Color.Transparent) else CustomColors.cardColorsOnSurfaceContainer,
     ) {
         SelectionContainer {
             Column(

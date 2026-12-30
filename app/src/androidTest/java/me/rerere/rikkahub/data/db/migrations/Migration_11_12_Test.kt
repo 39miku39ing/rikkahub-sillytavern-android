@@ -2,7 +2,6 @@ package me.rerere.rikkahub.data.db.migrations
 
 import android.content.ContentValues
 import android.database.sqlite.SQLiteDatabase
-import android.util.Log
 import androidx.room.testing.MigrationTestHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -431,9 +430,7 @@ class Migration_11_12_Test {
                                 role = MessageRole.USER,
                                 parts = listOf(
                                     UIMessagePart.Text(
-                                        "Message $i with some content to increase size " + "x".repeat(
-                                            100
-                                        )
+                                        "Message $i " + "花灯🏮".repeat(40)
                                     )
                                 )
                             ),
@@ -449,7 +446,7 @@ class Migration_11_12_Test {
                                 modelId = Uuid.random()
                             )
                         ),
-                        selectIndex = 0
+                        selectIndex = i % 2
                     )
                 )
             }
@@ -500,55 +497,38 @@ class Migration_11_12_Test {
             close()
         }
 
-        // 运行迁移 - 应该不会失败，即使超大对话无法处理
-        val db = helper.runMigrationsAndValidate(TEST_DB, 12, true, Migration_11_12)
+        helper.runMigrationsAndValidate(TEST_DB, 12, true, Migration_11_12).use { db ->
+            // 即使迁移回归，也不把原始大字段放进 CursorWindow。
+            db.query("SELECT id, nodes = '[]' FROM conversationentity").use { cursor ->
+                assertEquals(2, cursor.count)
+                val ids = mutableSetOf<String>()
+                while (cursor.moveToNext()) {
+                    ids.add(cursor.getString(0))
+                    assertEquals("Original nodes should be cleared", 1, cursor.getInt(1))
+                }
+                assertEquals(setOf(largeConversationId, normalConversationId), ids)
+            }
 
-        // 验证超大对话的消息节点（可能被跳过或成功迁移，取决于实际 blob 大小）
-        val largeCursor = db.query(
-            "SELECT * FROM message_node WHERE conversation_id = ?",
-            arrayOf(largeConversationId)
-        )
-        val largeNodesMigrated = largeCursor.count
-        largeCursor.close()
-
-        // 验证普通对话应该成功迁移
-        val normalCursor = db.query(
-            "SELECT * FROM message_node WHERE conversation_id = ?",
-            arrayOf(normalConversationId)
-        )
-        assertEquals("Normal conversation should be migrated successfully", 1, normalCursor.count)
-        normalCursor.close()
-
-        // 验证两个对话记录都还存在
-        val conversationsCursor = db.query("SELECT id FROM conversationentity")
-        assertEquals("Both conversations should still exist", 2, conversationsCursor.count)
-        conversationsCursor.close()
-
-        // 如果超大对话被跳过，其 nodes 字段应该仍然保留原始数据
-        // 如果成功迁移，nodes 字段应该被清空为 "[]"
-        val largeConvCursor = db.query(
-            "SELECT nodes FROM conversationentity WHERE id = ?",
-            arrayOf(largeConversationId)
-        )
-        assertTrue(largeConvCursor.moveToFirst())
-        val largeConvNodes = largeConvCursor.getString(0)
-        largeConvCursor.close()
-
-        // 验证普通对话的 nodes 应该被清空
-        val normalConvCursor = db.query(
-            "SELECT nodes FROM conversationentity WHERE id = ?",
-            arrayOf(normalConversationId)
-        )
-        assertTrue(normalConvCursor.moveToFirst())
-        val normalConvNodes = normalConvCursor.getString(0)
-        assertEquals("Normal conversation nodes should be cleared", "[]", normalConvNodes)
-        normalConvCursor.close()
-
-        Log.i(
-            "Migration_11_12_Test",
-            "Large conversation migration result: $largeNodesMigrated nodes migrated, nodes field: ${if (largeConvNodes == "[]") "cleared" else "preserved"}"
-        )
-
-        db.close()
+            fun assertNodes(id: String, expected: List<MessageNode>) {
+                db.query(
+                    "SELECT node_index, select_index, messages FROM message_node WHERE conversation_id = ? ORDER BY node_index",
+                    arrayOf(id)
+                ).use { cursor ->
+                    assertEquals(expected.size, cursor.count)
+                    expected.forEachIndexed { index, node ->
+                        assertTrue("Missing node $index", cursor.moveToNext())
+                        assertEquals(index, cursor.getInt(0))
+                        assertEquals(node.selectIndex, cursor.getInt(1))
+                        assertEquals(
+                            "Messages at node $index",
+                            JsonInstant.parseToJsonElement(JsonInstant.encodeToString(node.messages)),
+                            JsonInstant.parseToJsonElement(cursor.getString(2))
+                        )
+                    }
+                }
+            }
+            assertNodes(largeConversationId, largeNodes)
+            assertNodes(normalConversationId, normalNodes)
+        }
     }
 }

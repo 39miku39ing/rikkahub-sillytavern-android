@@ -56,16 +56,21 @@ class SkillManager(
      * 如果存在且有权限，一并加载
      */
     fun getPublicSkillsDir(): File? {
-        val dir = File(android.os.Environment.getExternalStorageDirectory(), "Rikkahub/skills")
-        return if (dir.exists() && dir.canRead()) dir else null
+        return try {
+            val dir = File(android.os.Environment.getExternalStorageDirectory(), "Rikkahub/skills")
+            dir.takeIf { it.isDirectory && it.canRead() }
+        } catch (_: SecurityException) {
+            null
+        }
     }
 
     /**
-     * 列出所有可用技能：用户技能 + 内置技能，同名时用户技能覆盖内置技能。
+     * 公共目录仅补充未安装的技能，不继承同名技能的启用状态。
      */
     fun listSkills(): List<SkillMetadata> = mergeWithBuiltinSkills(
         local = listSkillsIn(getSkillsDir(), builtin = false),
         builtin = listBuiltinSkills(),
+        shared = listPublicSkills(getPublicSkillsDir()),
     )
 
     fun findSkill(name: String): SkillMetadata? = listSkills().firstOrNull { it.name == name }
@@ -86,20 +91,16 @@ class SkillManager(
             }
             // 文件系统顺序不保证稳定：skill 顺序会进 use_skill 工具的 systemPrompt，
             // 乱序会让相同设置在不同进程/重启后前缀不同，打断提示词缓存
-            ?.sortedBy { it.name }
+            ?.sortedWith(compareBy({ it.name }, { it.skillDir.name }))
             ?: emptyList()
     }
 
     fun readSkillBody(skillName: String): String? {
-        val skillFile = resolveSkillDir(skillName)?.resolve("SKILL.md") ?: return null
-        if (!skillFile.exists()) return null
-        return SkillFrontmatterParser.extractBody(skillFile.readText())
+        return readSkillContent(skillName)?.let(SkillFrontmatterParser::extractBody)
     }
 
     fun readSkillContent(skillName: String): String? {
-        val skillFile = resolveSkillDir(skillName)?.resolve("SKILL.md") ?: return null
-        if (!skillFile.exists()) return null
-        return skillFile.readText()
+        return findSkill(skillName)?.readContent()
     }
 
     fun saveSkill(name: String, content: String): SkillMetadata? {
@@ -113,23 +114,25 @@ class SkillManager(
     }
 
     suspend fun deleteSkill(name: String): Boolean = withContext(Dispatchers.IO) {
-        val skill = findSkill(name)?.takeIf { !it.builtin }
-        // 按技能实际所在的目录删除：在工作区里改过 name 的技能，目录名可能和 frontmatter 不一致
-        val skillDir = skill?.skillDir ?: resolveSkillDir(name) ?: return@withContext false
-        deleteSkillDirAndState(skillDir, name)
+        val skill = findSkill(name) ?: return@withContext false
+        deleteSkillDirAndState(skill)
     }
 
     suspend fun deleteSkill(skill: SkillMetadata): Boolean = withContext(Dispatchers.IO) {
-        if (skill.builtin) return@withContext false
-        deleteSkillDirAndState(skill.skillDir, skill.name)
+        val current = findSkill(skill.name) ?: return@withContext false
+        if (current.skillDir != skill.skillDir || current.enableKey != skill.enableKey) return@withContext false
+        deleteSkillDirAndState(current)
     }
 
-    private suspend fun deleteSkillDirAndState(skillDir: File, name: String): Boolean {
+    private suspend fun deleteSkillDirAndState(skill: SkillMetadata): Boolean {
+        if (skill.builtin) return false
+        val skillDir = skill.skillDir
+        val name = skill.enableKey
         // 目录不存在时 deleteRecursively 也返回 true，需提前拦截，避免误清理启用状态
         if (!skillDir.exists()) return false
-        val deleted = skillDir.deleteRecursively()
+        val deleted = if (skill.publicKey != null) deletePublicSkillDir(skillDir) else skillDir.deleteRecursively()
         // 还有同名技能（被覆盖的内置技能或另一个同名用户技能）会继续生效，保留启用状态
-        if (deleted && listSkills().none { it.name == name }) {
+        if (deleted && listSkills().none { it.enableKey == name }) {
             settingsStore.update { settings ->
                 settings.copy(
                     assistants = settings.assistants.map { assistant ->
@@ -153,7 +156,7 @@ class SkillManager(
      */
     suspend fun pruneOrphanedEnabledSkills(): List<SkillMetadata> = withContext(Dispatchers.IO) {
         val skills = listSkills()
-        val existing = skills.mapTo(HashSet()) { it.name }
+        val existing = skills.mapTo(HashSet()) { it.enableKey }
         settingsStore.update { settings ->
             var changed = false
             val newAssistants = settings.assistants.map { assistant ->
@@ -258,8 +261,9 @@ class SkillManager(
     }
 
     fun resolveSkillFile(skillName: String, relativePath: String): File? {
-        val skillDir = resolveSkillDir(skillName) ?: return null
-        return SkillPaths.resolveSkillFile(skillDir, relativePath)
+        val skill = findSkill(skillName) ?: return null
+        if (skill.publicKey != null && relativePath != "SKILL.md") return null
+        return SkillPaths.resolveSkillFile(skill.skillDir, relativePath)
     }
 
     private fun resolveSkillDir(skillName: String): File? {
@@ -295,12 +299,14 @@ class SkillManager(
                 name = name,
                 description = description,
                 compatibility = frontmatter["compatibility"],
-                allowedTools = SkillFrontmatterParser.parseAllowedTools(frontmatter["allowed-tools"])
-                    ?: plugin?.allowedTools ?: emptyList(),
-                userInvocable = frontmatter["user-invocable"]?.toBooleanStrictOrNull() ?: false,
-                disableModelInvocation = frontmatter["disable-model-invocation"]?.toBooleanStrictOrNull() ?: false,
-                triggers = frontmatter["triggers"]?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }?.toList()
-                    ?: plugin?.triggers ?: emptyList(),
+                allowedTools = when (val raw = frontmatter.getRaw("allowed-tools")) {
+                    is List<*> -> frontmatter.getStringList("allowed-tools")
+                    is String -> SkillFrontmatterParser.parseAllowedTools(raw)
+                    else -> null
+                } ?: plugin?.allowedTools ?: emptyList(),
+                userInvocable = frontmatter.getBoolean("user-invocable") ?: false,
+                disableModelInvocation = frontmatter.getBoolean("disable-model-invocation") ?: false,
+                triggers = frontmatter.getStringList("triggers") ?: plugin?.triggers ?: emptyList(),
                 category = frontmatter["category"] ?: plugin?.category,
                 injectPosition = frontmatter["inject_position"] ?: plugin?.injectPosition,
                 version = frontmatter["version"] ?: plugin?.version,
@@ -359,6 +365,8 @@ data class SkillMetadata(
     val skillDir: File,
     /** 内置技能，来自 assets 解压，只读 */
     val builtin: Boolean = false,
+    internal val publicKey: String? = null,
 ) {
+    val enableKey: String get() = publicKey ?: name
     val skillFile: File get() = skillDir.resolve("SKILL.md")
 }

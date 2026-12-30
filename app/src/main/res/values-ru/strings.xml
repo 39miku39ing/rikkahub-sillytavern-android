@@ -1,5 +1,8 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <resources>
+  <string name="chat_history_incomplete">Не удалось загрузить часть сообщений. Для защиты истории сохранение отключено. Откройте чат заново.</string>
+  <string name="browser_activity_label">ИИ-браузер</string>
+  <string name="python_native_page_limit">Это расширение Python не поддерживает страницы памяти размером 16 KB и отключено на этом устройстве. Используйте стандартную библиотеку или реализацию на чистом Python.</string>
   <string name="about_page_author_repo">Репозиторий автора</string>
   <string name="about_page_author_repo_desc">Исходный код этой сборки</string>
   <string name="about_page_custom_build">Пользовательская сборка Huadeng %1$s / %2$s</string>
@@ -1094,6 +1097,10 @@
   <string name="plugin_action_create">Создать</string>
   <string name="plugin_action_delete">Удалить</string>
   <string name="plugin_action_save">Сохранить</string>
+  <string name="plugin_empty_title">Нет установленных плагинов</string>
+  <string name="plugin_empty_hint">Выберите ZIP-архив с файлом %1$s и скриптом запуска. Импорт отдельного файла JSON не поддерживается.</string>
+  <string name="plugin_empty_import">Импортировать плагин из ZIP</string>
+  <string name="plugin_empty_directory">Папка установки: общее хранилище/%1$s/&lt;ID плагина&gt;/</string>
   <string name="plugin_card_has_settings">⚙ Настроек: %1$d</string>
   <string name="plugin_create_folder_label">Имя папки</string>
   <string name="plugin_create_folder_title">Новая папка</string>
@@ -3241,4 +3248,34 @@
   <string name="history_page_selected_count">Выбрано: %1$d</string>
   <string name="history_page_exit_selection">Выйти из выбора</string>
   <string name="history_page_delete_selected_text">Выбранные диалоги (%1$d) будут удалены. Это действие нельзя отменить.</string>
+  <string name="assistant_importer_charx_missing_card_json">В корне архива нет файла card.json</string>
+  <string name="assistant_importer_charx_missing_card_json_manifest">В корне архива нет файла card.json. Если это архив Backyard AI (BYAF), сначала преобразуйте его в CHARX или в карточку персонажа V3.</string>
+  <string name="assistant_importer_import_tavern_charx">Импортировать карточку персонажа Tavern (CHARX)</string>
+  <string name="chat_page_open_failed">Не удалось загрузить этот диалог.</string>
+  <string name="chat_page_compress_create_backup">Перед сжатием сохранить полную копию диалога в отдельной ветке</string>
+  <string name="chat_page_compress_backup_title">Резервная копия до сжатия</string>
+  <string name="chat_message_output_limit">Достигнут лимит длины ответа (%1$s).</string>
+  <string name="chat_message_context_limit">Достигнут лимит контекста диалога (%1$s).</string>
+  <string name="chat_message_filtered">Провайдер отфильтровал этот ответ (%1$s).</string>
+  <string name="chat_message_incomplete">Ответ оборвался (%1$s).</string>
+  <string name="message_search_failed">Ошибка поиска. Попробуйте другое ключевое слово или перестройте индекс сообщений.</string>
+  <string name="extension_content_disabled">Отключено для всего приложения</string>
+  <string name="extension_content_embedded">Встроено в карточку персонажа · Активных записей: %1$d · Только чтение</string>
+  <string name="extension_content_character_book">Лорбук персонажа</string>
+  <string name="media_creation_invalid_output">Провайдер вернул некорректный медиафайл.</string>
+  <string name="media_creation_page_rerun_title">Сгенерировать заново?</string>
+  <string name="media_creation_page_rerun_cost">Будет отправлен новый запрос на генерацию всей партии. Провайдер может повторно списать плату. Уже сохранённые файлы останутся в предыдущей версии.</string>
+  <string name="setting_media_page_chat_image_hint">Эти провайдеры используются только в разделе «Создание медиа». Модель по умолчанию для генерации изображений в чате можно выбрать в разделе «Настройки → Модели и службы → Модель → Модель генерации изображений».</string>
+  <string name="setting_model_page_image_model">Модель генерации изображений</string>
+  <string name="setting_model_page_image_model_desc">Модель по умолчанию для генерации изображений в чате, в разделе «Пространство пары» и в карточках Tavern. Для раздела «Создание медиа» настройте провайдеров отдельно в меню «Медиа → Провайдеры».</string>
+  <string name="local_tool_generate_image_desc">Разрешить ассистенту создавать изображения в чате. Выберите модель по умолчанию в разделе «Настройки → Модели и службы → Модель → Модель генерации изображений». Для раздела «Создание медиа» провайдеры настраиваются отдельно.</string>
+  <string name="onboarding_test">Сохранить и обновить список моделей</string>
+  <string name="onboarding_custom_api_desc">Добавьте провайдера. Если во время этой настройки повторно ввести то же имя и URL, запись обновится. Изменить ранее добавленных провайдеров можно в настройках.</string>
+  <string name="theme_name_liquid_glass">Матовое жидкое стекло</string>
+  <string name="theme_name_classic_glass">Классическое жидкое стекло</string>
+  <string name="theme_glass_frosted_detail">Мягкая матовость · Неподвижное полярное сияние</string>
+  <string name="theme_glass_classic_detail">Чёткое преломление · Яркие края</string>
+  <string name="theme_palette_sky">Небесно-голубой</string>
+  <string name="glass_style_inactive">Стиль сохранён и будет применён при включении эффекта стекла.</string>
+  <string name="settings_load_failed">Не удалось загрузить настройки. Проверьте свободное место в хранилище и перезапустите приложение. Не удаляйте данные приложения.</string>
 </resources>

@@ -1,11 +1,14 @@
 package me.rerere.rikkahub.ui.pages.search
 
+import android.app.Application
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -13,6 +16,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.db.fts.MessageSearchResult
@@ -60,6 +64,8 @@ class SearchVM(
     var results by mutableStateOf<List<MessageSearchResult>>(emptyList())
         private set
     var isLoading by mutableStateOf(false)
+        private set
+    var searchFailed by mutableStateOf(false)
         private set
     var isRebuilding by mutableStateOf(false)
         private set
@@ -122,13 +128,21 @@ class SearchVM(
     }
 
     fun rebuildIndex() {
+        if (isRebuilding) return
         viewModelScope.launch {
             isRebuilding = true
             rebuildProgress = 0 to 0
             try {
-                conversationRepo.rebuildAllIndexes { current, total ->
-                    rebuildProgress = current to total
+                val failures = conversationRepo.rebuildAllIndexes { current, total ->
+                    withContext(Dispatchers.Main.immediate) { rebuildProgress = current to total }
                 }
+                if (failures > 0) Log.w("SearchVM", "Skipped $failures conversations during rebuild")
+                search()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("SearchVM", "Index rebuild failed: ${e.javaClass.simpleName}")
+                searchFailed = true
             } finally {
                 isRebuilding = false
             }
@@ -137,6 +151,7 @@ class SearchVM(
 
     private suspend fun performSearch(request: SearchRequest) {
         results = emptyList()
+        searchFailed = false
         if (request.query.isBlank() ||
             (request.scope == MessageSearchScope.CURRENT_ASSISTANT && request.assistantId == null)
         ) {
@@ -146,6 +161,11 @@ class SearchVM(
         try {
             if (request.debounce) delay(300L)
             results = conversationRepo.searchMessages(request.query, request.sort, request.assistantId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (error: Exception) {
+            Log.w("SearchVM", "Message search failed: ${error.javaClass.simpleName}")
+            searchFailed = true
         } finally {
             isLoading = false
         }

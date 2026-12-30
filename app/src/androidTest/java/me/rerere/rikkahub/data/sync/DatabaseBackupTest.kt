@@ -4,7 +4,9 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.requery.android.database.sqlite.SQLiteDatabase
 import io.requery.android.database.sqlite.SQLiteDatabaseConfiguration
+import me.rerere.rikkahub.data.db.AppDatabaseSchema
 import me.rerere.rikkahub.data.db.SQLiteConfiguration
+import me.rerere.rikkahub.utils.JsonInstant
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -74,6 +76,48 @@ class DatabaseBackupTest {
         open(snapshot).use {
             assertEquals(1L, it.longForQuery("SELECT count(*) FROM messages", null))
             assertEquals(1L, it.longForQuery("SELECT count(*) FROM search WHERE search MATCH 'hello'", null))
+        }
+    }
+
+    private fun createCoreTables(db: SQLiteDatabase, omitSelectIndex: Boolean) {
+        val conversation = AppDatabaseSchema.TABLES.single { it.name == "ConversationEntity" }
+        val node = AppDatabaseSchema.TABLES.single { it.name == "message_node" }
+        db.execSQL(conversation.createSql)
+        db.execSQL(node.createSql)
+        if (omitSelectIndex) db.execSQL("ALTER TABLE message_node DROP COLUMN select_index")
+        db.version = AppDatabaseSchema.VERSION
+    }
+
+    @Test fun missingRequiredColumnCannotReachRoomCompatibilityFallback() {
+        val file = File(directory, "missing-column")
+        open(file).use { createCoreTables(it, omitSelectIndex = true) }
+        val failure = runCatching { DatabaseBackup.upgradeToCurrent(context, file, JsonInstant) }.exceptionOrNull()
+        assertTrue(failure is IllegalArgumentException && failure.message.orEmpty().contains("message_node.select_index"))
+    }
+
+    @Test fun repairableColumnAndLargeUtf8MessageSurviveUpgrade() {
+        val file = File(directory, "large-message")
+        val prefix = "[{\"parts\":[{\"type\":\"text\",\"text\":\""
+        val text = "a".repeat(128 * 1024 - prefix.length - 1) + "你好" + "b".repeat(3 * 1024 * 1024)
+        val part = prefix + text + "\"}"
+        val original = part + """,{"type":"unknown_backup_part"}]}]"""
+        val expected = part + "]}]"
+        open(file).use { db ->
+            createCoreTables(db, omitSelectIndex = false)
+            db.execSQL("ALTER TABLE ConversationEntity DROP COLUMN suggestions")
+            db.execSQL("INSERT INTO ConversationEntity(id,title,nodes,create_at,update_at) VALUES ('c','title','[]',1,1)")
+            db.execSQL(
+                "INSERT INTO message_node(id,conversation_id,node_index,messages,select_index) VALUES ('n','c',0,?,0)",
+                arrayOf<Any>(original),
+            )
+        }
+        DatabaseBackup.upgradeToCurrent(context, file, JsonInstant)
+        open(file).use { db ->
+            assertEquals("[]", db.stringForQuery("SELECT suggestions FROM ConversationEntity", null))
+            db.query("SELECT messages = ? FROM message_node WHERE id = 'n'", arrayOf<Any>(expected)).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(1, cursor.getInt(0))
+            }
         }
     }
 

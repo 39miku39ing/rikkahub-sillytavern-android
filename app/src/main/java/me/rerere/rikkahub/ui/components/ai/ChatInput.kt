@@ -1,10 +1,17 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -39,7 +46,25 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.isTraversalGroup
+import me.rerere.rikkahub.ui.components.richtext.isCurrentScopeWebViewActive
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.graphicsLayer
+import me.rerere.rikkahub.ui.theme.GlassTier
+import me.rerere.rikkahub.ui.theme.LocalBackdropOnlyHazeState
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.iosLiquidGlass
+import me.rerere.rikkahub.ui.theme.isGlass
+import me.rerere.rikkahub.ui.theme.liquidGlassPressScale
+import me.rerere.rikkahub.ui.theme.vibrancyFill
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
@@ -48,15 +73,20 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.contentColorFor
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,12 +96,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -83,9 +118,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.LifecycleStartEffect
 import me.rerere.ui.toast.ToastType
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import me.rerere.ui.components.ToggleSurface
 import me.rerere.ai.core.MessageRole
@@ -107,7 +144,9 @@ import me.rerere.hugeicons.stroke.Package01
 import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.BackgroundEffectType
+import me.rerere.rikkahub.data.datastore.DisplayMaterialMode
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.resolveEffectivePersona
 import me.rerere.rikkahub.data.datastore.getQuickMessagesOfAssistant
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.skills.SkillManager
@@ -118,7 +157,6 @@ import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.service.MessageQueueState
 import me.rerere.rikkahub.service.QueuedMessage
-import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionContext
 import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionItem
 import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionList
 import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionProvider
@@ -189,6 +227,7 @@ fun ChatInput(
     val toaster = LocalToaster.current
     val skillManager: SkillManager = koinInject()
     val slashContext = LocalContext.current
+    val generatingMessage = stringResource(R.string.slash_toast_generating)
     val slashCommands = remember(assistant.enabledSkills) {
         val allSkills = skillManager.listSkills()
         val enabledSkills = allSkills.filter { it.name in assistant.enabledSkills }
@@ -201,17 +240,92 @@ fun ChatInput(
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
 
+    val asr = LocalASRState.current
+    val asrState by asr.state.collectAsState()
+    if (asr.isBatchDictation) {
+        LifecycleStartEffect(asr, state) {
+            onStopOrDispose { asr.cancelDictation() }
+        }
+    }
+
 // 键盘弹出时让底部两角变直角，贴合 IME
     val imeVisible = WindowInsets.isImeVisible
     // /help 弹窗状态：手动输入 /help 和点命令建议共用同一状态
     var showHelpDialog by remember { mutableStateOf(false) }
-    val containerShape: RoundedCornerShape = if (imeVisible) {
-        MaterialTheme.shapes.largeIncreased.let { it as RoundedCornerShape }.copy(
+    var searchSheetOpen by remember { mutableStateOf(false) }
+    var reasoningSheetOpen by remember { mutableStateOf(false) }
+    val anyToolSheetOpen = searchSheetOpen || reasoningSheetOpen || showHelpDialog
+    val isGlassMode = LocalMaterialMode.current.isGlass
+    val vnMode = isGlassMode && settings.displaySetting.visualNovelMode
+    var inputFocused by remember { mutableStateOf(false) }
+    var expandToolsOverride by remember { mutableStateOf(false) }
+    LaunchedEffect(proxyMenu) {
+        when (proxyMenu) {
+            "search" -> {
+                if (!hideToolbar && !settings.displaySetting.hideSearchPicker) {
+                    expandToolsOverride = true
+                } else {
+                    onProxyMenuHandled()
+                }
+            }
+            "reasoning" -> {
+                if (!hideToolbar &&
+                    !settings.displaySetting.hideReasoningPicker &&
+                    chatModel?.abilities?.contains(ModelAbility.REASONING) == true
+                ) {
+                    expandToolsOverride = true
+                } else {
+                    onProxyMenuHandled()
+                }
+            }
+            "more" -> {
+                if (!settings.displaySetting.hideMoreButton) {
+                    onMoreClick()
+                }
+                onProxyMenuHandled()
+            }
+            "model" -> {
+                if (hideToolbar || settings.displaySetting.hideModelPicker) {
+                    onProxyMenuHandled()
+                }
+            }
+        }
+    }
+    val inputEmpty by remember(state) { derivedStateOf { state.isEmpty() } }
+    // 纯换行不可发送，但失焦后仍需保留多行布局。
+    val draftEmpty by remember(state) {
+        derivedStateOf { isCompactDraftEmpty(state) }
+    }
+    val staticInput by remember(state, loading) {
+        derivedStateOf {
+            useStaticInputBackground(
+                loading = loading,
+                editingAssistant = state.isEditing() && (state.editingAssistant || state.editingReasoning != null),
+                length = state.textContent.text.length,
+            )
+        }
+    }
+    val isCompactSingleLine = isGlassMode &&
+        !hideToolbar &&
+        !inputFocused &&
+        !expandToolsOverride &&
+        !anyToolSheetOpen &&
+        !asrState.isRecording &&
+        draftEmpty &&
+        !state.isEditing() &&
+        voiceState.phase == VoicePhase.Off &&
+        !loading
+    val containerShape: RoundedCornerShape = when {
+        isGlassMode -> when {
+            isCompactSingleLine -> RoundedCornerShape(if (vnMode) 22.dp else 26.dp)
+            imeVisible -> RoundedCornerShape(24.dp)
+            else -> RoundedCornerShape(28.dp)
+        }
+        imeVisible -> MaterialTheme.shapes.largeIncreased.let { it as RoundedCornerShape }.copy(
             bottomStart = CornerSize(0.dp),
             bottomEnd = CornerSize(0.dp),
         )
-    } else {
-        MaterialTheme.shapes.largeIncreased as RoundedCornerShape
+        else -> MaterialTheme.shapes.largeIncreased as RoundedCornerShape
     }
     val modelListState = rememberModelListState(
         modelId = chatModel?.id,
@@ -219,19 +333,28 @@ fun ChatInput(
         type = ModelType.CHAT,
     )
 
-    fun sendMessage() {
-        focusManager.clearFocus(force = true)
-        keyboardController?.hide()
-        if (loading) {
-            // 生成中：斜杠命令不打断当前生成（官方 waitUntilCondition 语义
-            val pendingText = state.textContent.text.toString().trimStart()
-            if (pendingText.startsWith("/")) {
-                toaster.show(slashContext.getString(R.string.slash_toast_generating))
-                return
-            }
+    fun handleLoadingAction(): Boolean {
+        if (!loading) return false
+        // 与发送按钮的 showStop 一致：只有空输入才停止，普通消息交给发送队列。
+        if (state.isEmpty()) {
             onCancelClick()
+            return true
+        }
+        if (state.isEditing() || state.textContent.text.toString().trimStart().startsWith("/")) {
+            toaster.show(generatingMessage)
+            return true
+        }
+        return false
+    }
+
+    fun sendMessage() {
+        if (handleLoadingAction()) return
+        if (state.isEditing()) {
+            onSendClick()
             return
         }
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
         val text = state.textContent.text.toString().trimStart()
         if (text.startsWith("/")) {
             val cmd = matchSlashCommand(text, slashCommands)
@@ -278,13 +401,14 @@ fun ChatInput(
     }
 
     fun sendMessageWithoutAnswer() {
-        focusManager.clearFocus(force = true)
-        keyboardController?.hide()
-        if (loading && state.isEmpty()) onCancelClick() else onLongSendClick()
+        if (handleLoadingAction()) return
+        if (!state.isEditing()) {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
+        onLongSendClick()
     }
 
-    val asr = LocalASRState.current
-    val asrState by asr.state.collectAsState()
     val hapticFeedback = LocalHapticFeedback.current
     val soundEffectPlayer: SoundEffectPlayer = koinInject()
     LaunchedEffect(Unit) {
@@ -292,7 +416,6 @@ fun ChatInput(
     }
     val asrPermission = rememberPermissionState(PermissionRecordAudio)
     PermissionManager(permissionState = asrPermission)
-    var asrBaseText by remember { mutableStateOf("") }
     LaunchedEffect(asrState.status) {
         when (asrState.status) {
             ASRStatus.Listening -> {
@@ -314,14 +437,21 @@ fun ChatInput(
         }
     }
 
-    // 底部渐变遮罩：从输入区顶部一直过渡到屏幕底部（键盘弹出时到键盘上沿）
-    val scrimColor = MaterialTheme.colorScheme.background
+    // 录音中熄屏会截断语音输入，放在工具栏 AnimatedVisibility 外保证始终生效
+    if (loading || asrState.isRecording) {
+        KeepScreenOn()
+    }
+
+    // 底部渐变遮罩：液态玻璃模式下用极轻羽化边，让滚动的聊天内容从胶囊下方透出并产生实时折射
+    val scrimColor = MaterialTheme.colorScheme.background.takeIf { it.alpha > 0.5f }
+        ?: MaterialTheme.colorScheme.surface
     val imeInsets = WindowInsets.ime
     Surface(
         color = Color.Transparent,
         modifier = Modifier.drawWithCache {
+            val endAlpha = if (isGlassMode) 0.06f else 1f
             val brush = Brush.verticalGradient(
-                colors = listOf(scrimColor.copy(alpha = 0f), scrimColor),
+                colors = listOf(scrimColor.copy(alpha = 0f), scrimColor.copy(alpha = endAlpha)),
                 startY = 0f,
                 endY = (size.height - imeInsets.getBottom(this)).coerceAtLeast(1f),
             )
@@ -332,8 +462,8 @@ fun ChatInput(
             modifier = modifier
                 .imePadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 8.dp)
-                .padding(bottom = 8.dp),
+                .padding(horizontal = if (isGlassMode) 12.dp else 8.dp)
+                .padding(bottom = if (isGlassMode) 10.dp else 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             MessageQueuePanel(
@@ -343,35 +473,85 @@ fun ChatInput(
                 onFinishEdit = onFinishEditQueuedMessage,
                 onResume = onResumeMessageQueue,
             )
-            // 只要当前有 WebView 存活（内嵌卡片、代码块、Mermaid、界面模式），
-            val webViewLive = hasFrontendCard || me.rerere.rikkahub.ui.components.richtext.WebViewPresence.active
-            Surface(
+            // 当本聊天页存在真实 WebView（内嵌前端卡、HTML 内联预览、Mermaid、对话兼容模式）时，
+            // 优先切到仅采样纯背景层的独立 LocalBackdropOnlyHazeState：继续保持真 GPU 液态玻璃壁纸折射且彻底绕开 WebView 零闪退；
+            // 若无独立纯背景采样源，再平滑降级为静态 AGSL 液态玻璃，同时尊重用户显式关闭 enableBlurEffect。
+            // 玻璃背景层通过 matchParentSize() 与输入编辑层物理隔离：切换玻璃/降级模式绝不重建 TextField 或破坏 IME/焦点。
+            val webViewLive = hasFrontendCard || isCurrentScopeWebViewActive()
+            val backdropOnlyHaze = LocalBackdropOnlyHazeState.current
+            val effectiveInputHaze = when {
+                staticInput -> null
+                webViewLive -> backdropOnlyHaze
+                else -> hazeState
+            }
+            val canLiveInputHaze = effectiveInputHaze != null
+            val staticTranslucent = staticInput && LocalMaterialMode.current == DisplayMaterialMode.TRANSLUCENT
+            val useGlassComposer = settings.displaySetting.enableBlurEffect &&
+                settings.displaySetting.backgroundEffectType == BackgroundEffectType.GLASS
+            val fallbackBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+            val effectiveSurfaceColor = when {
+                useGlassComposer -> Color.Transparent
+                !canLiveInputHaze && !staticTranslucent -> containerColor
+                !settings.displaySetting.enableBlurEffect -> containerColor
+                settings.displaySetting.backgroundEffectType == BackgroundEffectType.BLUR ->
+                    containerColor.copy(alpha = settings.displaySetting.inputEffectAlpha.coerceIn(0.1f, 1f))
+                else -> Color.Transparent
+            }
+            val effectiveContentColor = if (effectiveSurfaceColor == Color.Transparent) {
+                LocalContentColor.current
+            } else {
+                contentColorFor(effectiveSurfaceColor)
+            }
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(containerShape)
-                    .then(
-                        if (webViewLive) Modifier else Modifier.chatInputHaze(
-                            hazeState = hazeState,
-                            displaySetting = settings.displaySetting,
-                            containerColor = containerColor,
-                            shape = containerShape,
-                        )
-                    ),
-                shape = containerShape,
-                tonalElevation = 0.dp,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-                color = when {
-                    // 有 WebView 在时不给透明底（同上）
-                    webViewLive -> containerColor
-                    !settings.displaySetting.enableBlurEffect -> containerColor
-                    settings.displaySetting.backgroundEffectType == BackgroundEffectType.BLUR ->
-                        containerColor.copy(alpha = settings.displaySetting.inputEffectAlpha.coerceIn(0.1f, 1f))
-                    else -> Color.Transparent
-                },
+                    .semantics(mergeDescendants = false) { isTraversalGroup = true }
+                    .pointerInput(Unit) {},
             ) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .then(
+                            when {
+                                useGlassComposer -> Modifier.chatInputHaze(
+                                    hazeState = effectiveInputHaze,
+                                    displaySetting = settings.displaySetting,
+                                    containerColor = containerColor,
+                                    shape = containerShape,
+                                    enableLiveHaze = canLiveInputHaze,
+                                )
+                                canLiveInputHaze -> Modifier
+                                    .clip(containerShape)
+                                    .chatInputHaze(
+                                        hazeState = effectiveInputHaze,
+                                        displaySetting = settings.displaySetting,
+                                        containerColor = containerColor,
+                                        shape = containerShape,
+                                        enableLiveHaze = true,
+                                    )
+                                    .background(effectiveSurfaceColor, containerShape)
+                                    .border(BorderStroke(1.dp, fallbackBorderColor), containerShape)
+                                else -> Modifier
+                                    .clip(containerShape)
+                                    .background(effectiveSurfaceColor, containerShape)
+                                    .border(BorderStroke(1.dp, fallbackBorderColor), containerShape)
+                            }
+                        ),
+                )
+                CompositionLocalProvider(LocalContentColor provides effectiveContentColor) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(containerShape)
+                        .padding(
+                            horizontal = if (isGlassMode) {
+                                if (isCompactSingleLine) 8.dp else 12.dp
+                            } else 8.dp,
+                            vertical = if (isGlassMode) {
+                                if (isCompactSingleLine) 0.dp else 6.dp
+                            } else 4.dp,
+                        ),
+                    verticalArrangement = Arrangement.spacedBy(if (isCompactSingleLine) 0.dp else 2.dp)
                 ) {
                     if (voiceState.phase != VoicePhase.Off) {
                         VoiceModeRow(
@@ -387,35 +567,265 @@ fun ChatInput(
                         MediaFileInputRow(state = state)
                     }
 
-                    TextInputRow(
-                        state = state,
-                        assistant = assistant,
-                        completionProviders = completionProviders,
-                        onSendMessage = { sendMessage() },
-                        toaster = toaster,
-                        onUpdateAssistant = onUpdateAssistant,
-                        onSlashDuplicate = onSlashDuplicate,
-                        onSlashInsert = onSlashInsert,
-                        onSlashPersona = onSlashPersona,
-                        onSlashTrigger = onSlashTrigger,
-                        onSlashSysgen = onSlashSysgen,
-                        onSlashVar = onSlashVar,
-                        onSlashContinue = onSlashContinue,
-                        onSlashImpersonate = onSlashImpersonate,
-                        onSlashRerollPick = onSlashRerollPick,
-                        onSlashGen = onSlashGen,
-                        helpDialogVisible = showHelpDialog,
-                        onDismissHelpDialog = { showHelpDialog = false },
-                        onShowHelp = { showHelpDialog = true },
-                    )
+                    // 紧凑胶囊 ↔ 展开态按钮过渡：
+                    // - 严禁动画 padding/圆角/水平几何以保护 IME 稳定链路；
+                    // - 单一连续进度 compactVisibility (0f..1f) 驱动真实按钮与退场镜像，快速反向切换平滑衔接无闪跳；
+                    // - 退场镜像放置于 matchParentSize() 容器中，通过 SideEffect 提交快照，并在退场边界一次性采样真实动画中间值；
+                    // - 挂载条件包含 (prevCompactSingleLine || showCompactExitGhost)，消除首帧交接空窗。
+                    var prevCompactSingleLine by remember { mutableStateOf(isCompactSingleLine) }
+                    var showCompactExitGhost by remember { mutableStateOf(false) }
+                    val compactVisibility = remember { Animatable(if (isCompactSingleLine) 1f else 0f) }
 
-                            if (!hideToolbar) {
+                    val currentEmpty = inputEmpty
+                    val currentSendSpec = resolveSendButtonVisualSpec(
+                        isGlass = isGlassMode,
+                        loading = loading,
+                        empty = currentEmpty,
+                        themeIcons = settings.displaySetting.themeIcons,
+                        colorScheme = MaterialTheme.colorScheme,
+                    )
+                    val moreDefaultTint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f)
+                    val liveSendVisualReader = remember { arrayOfNulls<() -> SendButtonVisualSpec>(1) }
+                    val lastCompactGhostRef = remember { arrayOfNulls<CompactGhostSnapshot>(1) }
+                    // 退场期间一次性冻结的实时动画中间值（非 State 引用，首帧 Draw/Layout 即可零重组读取，绝不逐帧重采样）
+                    val frozenExitSendSpecRef = remember { arrayOfNulls<SendButtonVisualSpec>(1) }
+
+                    if (isCompactSingleLine) {
+                        val candidateSnapshot = CompactGhostSnapshot(
+                            isGlass = isGlassMode,
+                            showMore = !settings.displaySetting.hideMoreButton,
+                            showModel = !settings.displaySetting.hideModelPicker,
+                            modelId = modelListState.currentModel?.modelId,
+                            sendSpec = currentSendSpec,
+                            moreDefaultTint = moreDefaultTint,
+                            themeIcons = settings.displaySetting.themeIcons,
+                        )
+                        SideEffect {
+                            lastCompactGhostRef[0] = candidateSnapshot
+                            frozenExitSendSpecRef[0] = null
+                        }
+                    }
+
+                    LaunchedEffect(isCompactSingleLine) {
+                        val wasCompact = prevCompactSingleLine
+                        if (wasCompact && !isCompactSingleLine) {
+                            // 若首帧绘制尚未触发采样，此处补一次边界冻结；先置 showCompactExitGhost 再置 prevCompactSingleLine
+                            if (frozenExitSendSpecRef[0] == null) {
+                                frozenExitSendSpecRef[0] = liveSendVisualReader[0]?.invoke()
+                                    ?: lastCompactGhostRef[0]?.sendSpec
+                            }
+                            showCompactExitGhost = true
+                            prevCompactSingleLine = false
+                            try {
+                                compactVisibility.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = tween(durationMillis = 90),
+                                )
+                            } finally {
+                                showCompactExitGhost = false
+                                frozenExitSendSpecRef[0] = null
+                            }
+                        } else if (!wasCompact && isCompactSingleLine) {
+                            showCompactExitGhost = false
+                            frozenExitSendSpecRef[0] = null
+                            prevCompactSingleLine = true
+                            compactVisibility.animateTo(
+                                targetValue = 1f,
+                                animationSpec = tween(durationMillis = 120),
+                            )
+                        } else {
+                            prevCompactSingleLine = isCompactSingleLine
+                        }
+                    }
+
+                    val compactItemLayerModifier = Modifier.graphicsLayer {
+                        val p = compactVisibility.value.coerceIn(0f, 1f)
+                        alpha = p
+                        val s = 0.88f + 0.12f * p
+                        scaleX = s
+                        scaleY = s
+                    }
+
+                    // Opus 5.5 Round 3：未聚焦时收成单行 52dp（VN 模式 44dp）紧凑胶囊：[+] 输入消息…… [✦] [↑]
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (isCompactSingleLine) Modifier.heightIn(min = if (vnMode) 44.dp else 52.dp)
+                                    else Modifier
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(if (isCompactSingleLine) 2.dp else 0.dp),
+                        ) {
+                            if (isCompactSingleLine && !settings.displaySetting.hideMoreButton) {
+                                Box(modifier = compactItemLayerModifier) {
+                                    ActionIconButton(onClick = onMoreClick) {
+                                        val moreIcons = settings.displaySetting.themeIcons
+                                        ThemedIcon(
+                                            imageVector = HugeIcons.Add01,
+                                            contentDescription = stringResource(R.string.more_options),
+                                            imageUrl = moreIcons.extensionsImageUrl,
+                                            tint = moreIcons.extensionsTint?.let { Color(it) }
+                                                ?: moreDefaultTint,
+                                            scale = moreIcons.extensionsScale,
+                                            baseSize = 21.dp,
+                                        )
+                                    }
+                                }
+                            }
+
+                            Box(modifier = Modifier.weight(1f)) {
+                                TextInputRow(
+                                    state = state,
+                                    assistant = assistant,
+                                    completionProviders = completionProviders,
+                                    onSendMessage = { sendMessage() },
+                                    toaster = toaster,
+                                    onUpdateAssistant = onUpdateAssistant,
+                                    onSlashDuplicate = onSlashDuplicate,
+                                    onSlashInsert = onSlashInsert,
+                                    onSlashPersona = onSlashPersona,
+                                    onSlashTrigger = onSlashTrigger,
+                                    onSlashSysgen = onSlashSysgen,
+                                    onSlashVar = onSlashVar,
+                                    onSlashContinue = onSlashContinue,
+                                    onSlashImpersonate = onSlashImpersonate,
+                                    onSlashRerollPick = onSlashRerollPick,
+                                    onSlashGen = onSlashGen,
+                                    helpDialogVisible = showHelpDialog,
+                                    onDismissHelpDialog = { showHelpDialog = false },
+                                    onShowHelp = { showHelpDialog = true },
+                                    compactSingleLine = isCompactSingleLine,
+                                    onFocusStateChanged = { focused ->
+                                        inputFocused = focused
+                                        if (!focused && state.isEmpty() && !anyToolSheetOpen) {
+                                            expandToolsOverride = false
+                                        }
+                                    },
+                                )
+                            }
+
+                            if (isCompactSingleLine) {
+                                // 保持与外层 Row 相同的 spacedBy(2.dp) 水平几何，且每个按钮各自原地缩放无横向漂移
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    if (!settings.displaySetting.hideModelPicker) {
+                                        Box(modifier = compactItemLayerModifier) {
+                                            ModelSelectorButton(
+                                                forceShow = proxyMenu == "model",
+                                                onForceShowHandled = onProxyMenuHandled,
+                                                state = modelListState,
+                                                onlyIcon = true,
+                                                modifier = Modifier,
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.width(2.dp))
+                                    Box(modifier = compactItemLayerModifier) {
+                                        SendButton(
+                                            loading = loading,
+                                            empty = currentEmpty,
+                                            onClick = { sendMessage() },
+                                            onLongClick = { sendMessageWithoutAnswer() },
+                                            themeIcons = settings.displaySetting.themeIcons,
+                                            onRegisterLiveVisualReader = { reader ->
+                                                liveSendVisualReader[0] = reader
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // 紧凑态 → 展开态 90ms 纯绘制层冻结镜像：matchParentSize() 不参与父级测量、禁用点击与语义、首帧零空窗且直取冻结中间值
+                        val frozenGhost = lastCompactGhostRef[0]
+                        if (!isCompactSingleLine && (prevCompactSingleLine || showCompactExitGhost) && frozenGhost != null) {
+                            // 仅在退场边界首次读取时一次性采样真实动画中间值，后续整段 90ms 直接复用冻结结果，零重组、不逐帧重采样
+                            val resolveFrozenSendSpec: () -> SendButtonVisualSpec = {
+                                frozenExitSendSpecRef[0] ?: (
+                                    liveSendVisualReader[0]?.invoke() ?: frozenGhost.sendSpec
+                                ).also { frozenExitSendSpecRef[0] = it }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .clearAndSetSemantics {},
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    if (frozenGhost.showMore) {
+                                        Box(
+                                            modifier = compactItemLayerModifier
+                                                .size(if (frozenGhost.isGlass) 34.dp else 30.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            val moreIcons = frozenGhost.themeIcons
+                                            ThemedIcon(
+                                                imageVector = HugeIcons.Add01,
+                                                contentDescription = null,
+                                                imageUrl = moreIcons.extensionsImageUrl,
+                                                tint = moreIcons.extensionsTint?.let { Color(it) }
+                                                    ?: frozenGhost.moreDefaultTint,
+                                                scale = moreIcons.extensionsScale,
+                                                baseSize = 21.dp,
+                                            )
+                                        }
+                                    } else {
+                                        Spacer(modifier = Modifier.width(1.dp))
+                                    }
+
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        if (frozenGhost.showModel) {
+                                            Box(
+                                                modifier = compactItemLayerModifier.size(48.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                ModelSelectorOnlyIconContent(
+                                                    modelId = frozenGhost.modelId,
+                                                    themeIcons = frozenGhost.themeIcons,
+                                                    contentDescription = null,
+                                                )
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Box(modifier = compactItemLayerModifier) {
+                                            SendButtonStaticVisual(
+                                                baseSpec = frozenGhost.sendSpec,
+                                                frozenSpecProvider = resolveFrozenSendSpec,
+                                                themeIcons = frozenGhost.themeIcons,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = !hideToolbar && !isCompactSingleLine,
+                        enter = expandVertically(
+                            animationSpec = spring(dampingRatio = 0.85f, stiffness = 380f),
+                        ) + fadeIn(animationSpec = tween(durationMillis = 150)),
+                        exit = shrinkVertically(
+                            animationSpec = spring(dampingRatio = 0.85f, stiffness = 380f),
+                        ) + fadeOut(animationSpec = tween(durationMillis = 100)),
+                    ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(if (isGlassMode) 6.dp else 4.dp),
                             ) {
                             Row(
                                 modifier = Modifier
@@ -441,6 +851,12 @@ fun ChatInput(
                                     SearchPickerButton(
                                         forceShow = proxyMenu == "search",
                                         onForceShowHandled = onProxyMenuHandled,
+                                        onOpenStateChange = { open ->
+                                            searchSheetOpen = open
+                                            if (!open && !inputFocused && state.isEmpty()) {
+                                                expandToolsOverride = false
+                                            }
+                                        },
                                         enableSearch = assistant.enableWebSearch,
                                         settings = settings,
                                         themeIcons = settings.displaySetting.themeIcons,
@@ -469,6 +885,12 @@ fun ChatInput(
                                     ReasoningButton(
                                         forceShow = proxyMenu == "reasoning",
                                         onForceShowHandled = onProxyMenuHandled,
+                                        onOpenStateChange = { open ->
+                                            reasoningSheetOpen = open
+                                            if (!open && !inputFocused && state.isEmpty()) {
+                                                expandToolsOverride = false
+                                            }
+                                        },
                                         reasoningLevel = assistant.reasoningLevel,
                                         themeIcons = settings.displaySetting.themeIcons,
                                         onUpdateReasoningLevel = {
@@ -507,12 +929,6 @@ fun ChatInput(
                             }
 
                             if (!settings.displaySetting.hideMoreButton) {
-                                LaunchedEffect(proxyMenu) {
-                                    if (proxyMenu == "more") {
-                                        onMoreClick()
-                                        onProxyMenuHandled()
-                                    }
-                                }
                                 ActionIconButton(
                                     onClick = onMoreClick
                                 ) {
@@ -531,6 +947,7 @@ fun ChatInput(
                             if (!voiceState.isActive && (asrState.isAvailable || asrState.isRecording)) {
                                 AsrButton(
                                     state = asrState,
+                                    cancelPending = asr.isBatchDictation && asrState.status == ASRStatus.Stopping,
                                     onClick = {
                                         when (asrState.status) {
                                             ASRStatus.Listening -> asr.stop()
@@ -538,8 +955,14 @@ fun ChatInput(
                                                 if (!asrPermission.allRequiredPermissionsGranted) {
                                                     asrPermission.requestPermissions()
                                                 } else {
-                                                    asrBaseText = state.textContent.text.toString()
+                                                    val originalText = state.textContent.text.toString()
+                                                    val draftVersion = state.draftVersion
                                                     asr.start { transcript ->
+                                                        if (draftVersion != state.draftVersion) return@start
+                                                        // HTTP dictation returns once, possibly after more typing.
+                                                        val asrBaseText = if (asr.isBatchDictation) {
+                                                            state.textContent.text.toString()
+                                                        } else originalText
                                                         val spacer =
                                                             if (asrBaseText.isBlank() || transcript.isBlank()) "" else " "
                                                         state.setMessageText(asrBaseText + spacer + transcript)
@@ -547,15 +970,11 @@ fun ChatInput(
                                                 }
                                             }
 
-                                            ASRStatus.Connecting, ASRStatus.Stopping -> {}
+                                            ASRStatus.Stopping -> if (asr.isBatchDictation) asr.cancelDictation()
+                                            ASRStatus.Connecting -> {}
                                         }
                                     }
                                 )
-                            }
-
-                            // 录音中熄屏会截断语音输入，两种状态共用一个，避免先结束的清理掉亮屏标记
-                            if (loading || asrState.isRecording) {
-                                KeepScreenOn()
                             }
 
                             AnimatedVisibility(
@@ -565,7 +984,7 @@ fun ChatInput(
                             ) {
                                 SendButton(
                                     loading = loading,
-                                    empty = state.isEmpty(),
+                                    empty = inputEmpty,
                                     onClick = { sendMessage() },
                                     onLongClick = { sendMessageWithoutAnswer() },
                                     themeIcons = settings.displaySetting.themeIcons,
@@ -573,6 +992,7 @@ fun ChatInput(
                             }
                         }
                             }
+                }
                 }
             }
 
@@ -585,6 +1005,116 @@ fun ChatInput(
     )
 }
 
+private data class SendButtonVisualSpec(
+    val isGlass: Boolean,
+    val showStop: Boolean,
+    val active: Boolean,
+    val sizeDp: androidx.compose.ui.unit.Dp,
+    val containerColor: Color,
+    val contentColor: Color,
+    val highlightAlpha: Float,
+    val baseScale: Float,
+)
+
+private data class CompactGhostSnapshot(
+    val isGlass: Boolean,
+    val showMore: Boolean,
+    val showModel: Boolean,
+    val modelId: String?,
+    val sendSpec: SendButtonVisualSpec,
+    val moreDefaultTint: Color,
+    val themeIcons: ThemeIconSet,
+)
+
+private fun resolveSendButtonVisualSpec(
+    isGlass: Boolean,
+    loading: Boolean,
+    empty: Boolean,
+    themeIcons: ThemeIconSet,
+    colorScheme: androidx.compose.material3.ColorScheme,
+): SendButtonVisualSpec {
+    val showStop = loading && empty
+    val active = showStop || !empty
+    // Opus 5.5 Round 3：发送钮未激活时改为 #787880 α 0.16 底 + 白色箭头（告别半透浅蓝像出错态），激活时主色实心圆
+    val containerColor = when {
+        showStop -> if (isGlass) colorScheme.error else colorScheme.errorContainer
+        isGlass && !active -> Color(0xFF787880).copy(alpha = 0.16f)
+        isGlass -> colorScheme.primary
+        empty -> colorScheme.surfaceContainerHigh
+        else -> colorScheme.primary
+    }
+    val baseContentColor = when {
+        showStop -> if (isGlass) colorScheme.onError else colorScheme.onErrorContainer
+        isGlass && !active -> colorScheme.onSurface.copy(alpha = 0.45f)
+        isGlass -> colorScheme.onPrimary
+        empty -> colorScheme.onSurface.copy(alpha = 0.38f)
+        else -> colorScheme.onPrimary
+    }
+    val contentColor = (if (showStop) themeIcons.stopTint else themeIcons.sendTint)
+        ?.let { Color(it) } ?: baseContentColor
+    return SendButtonVisualSpec(
+        isGlass = isGlass,
+        showStop = showStop,
+        active = active,
+        sizeDp = if (isGlass) 32.dp else 30.dp,
+        containerColor = containerColor,
+        contentColor = contentColor,
+        highlightAlpha = if (isGlass && active) 1f else 0f,
+        baseScale = if (!isGlass || active) 1f else 0.96f,
+    )
+}
+
+/**
+ * 纯视觉静态发送钮镜像（与真实 [SendButton] 共享 [SendButtonVisualSpec]，不含点击、语义与 testTag）。
+ * 动态视觉属性（containerColor / contentColor / highlightAlpha / baseScale）全部延迟至 Draw / graphicsLayer 阶段
+ * 通过 [frozenSpecProvider] 读取边界冻结快照，确保首帧绘制不依赖二次重组即可获得准确中间值。
+ */
+@Composable
+private fun SendButtonStaticVisual(
+    baseSpec: SendButtonVisualSpec,
+    frozenSpecProvider: () -> SendButtonVisualSpec,
+    themeIcons: ThemeIconSet,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(baseSpec.sizeDp)
+            .graphicsLayer {
+                val s = frozenSpecProvider().baseScale
+                scaleX = s
+                scaleY = s
+            }
+            .clip(CircleShape)
+            .drawWithCache {
+                val highlightBrush = if (baseSpec.isGlass) {
+                    Brush.verticalGradient(
+                        0f to Color.White.copy(alpha = 0.28f),
+                        0.45f to Color.Transparent,
+                        1f to Color.Black.copy(alpha = 0.12f),
+                    )
+                } else {
+                    null
+                }
+                onDrawBehind {
+                    val live = frozenSpecProvider()
+                    drawCircle(color = live.containerColor)
+                    if (highlightBrush != null && live.highlightAlpha > 0.001f) {
+                        drawCircle(brush = highlightBrush, alpha = live.highlightAlpha)
+                    }
+                }
+            },
+    ) {
+        ThemedIcon(
+            imageVector = if (baseSpec.showStop) HugeIcons.Cancel01 else HugeIcons.ArrowUp02,
+            contentDescription = null,
+            imageUrl = if (baseSpec.showStop) themeIcons.stopImageUrl else themeIcons.sendImageUrl,
+            scale = if (baseSpec.showStop) themeIcons.stopScale else themeIcons.sendScale,
+            baseSize = 18.dp,
+            tintProvider = { frozenSpecProvider().contentColor },
+        )
+    }
+}
+
 @Composable
 private fun SendButton(
     loading: Boolean,
@@ -593,48 +1123,127 @@ private fun SendButton(
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
     themeIcons: ThemeIconSet = ThemeIconSet(),
+    onRegisterLiveVisualReader: ((() -> SendButtonVisualSpec) -> Unit)? = null,
 ) {
-    val showStop = loading && empty
-    val containerColor = when {
-        showStop -> MaterialTheme.colorScheme.errorContainer
-        empty -> MaterialTheme.colorScheme.surfaceContainerHigh
-        else -> MaterialTheme.colorScheme.primary
-    }
-    val contentColor = when {
-        showStop -> MaterialTheme.colorScheme.onErrorContainer
-        empty -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-        else -> MaterialTheme.colorScheme.onPrimary
+    val isGlass = LocalMaterialMode.current.isGlass
+    val spec = resolveSendButtonVisualSpec(
+        isGlass = isGlass,
+        loading = loading,
+        empty = empty,
+        themeIcons = themeIcons,
+        colorScheme = MaterialTheme.colorScheme,
+    )
+    val showStop = spec.showStop
+    val active = spec.active
+    val actionDescription = stringResource(if (showStop) R.string.stop else R.string.send)
+
+    val containerColorState = animateColorAsState(
+        targetValue = spec.containerColor,
+        animationSpec = tween(durationMillis = 150),
+        label = "SendButtonContainerColor",
+    )
+    val contentColorState = animateColorAsState(
+        targetValue = spec.contentColor,
+        animationSpec = tween(durationMillis = 130),
+        label = "SendButtonContentColor",
+    )
+    val highlightAlphaState = animateFloatAsState(
+        targetValue = spec.highlightAlpha,
+        animationSpec = tween(durationMillis = 150),
+        label = "SendButtonHighlightAlpha",
+    )
+    val interactionSource = remember { MutableInteractionSource() }
+    val activeScaleState = animateFloatAsState(
+        targetValue = spec.baseScale,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium,
+        ),
+        label = "SendButtonActiveScale",
+    )
+    if (onRegisterLiveVisualReader != null) {
+        SideEffect {
+            // 仅注册延迟采样闭包，绝不在组合阶段读取动画 State.value
+            onRegisterLiveVisualReader {
+                spec.copy(
+                    containerColor = containerColorState.value,
+                    contentColor = contentColorState.value,
+                    highlightAlpha = highlightAlphaState.value,
+                    baseScale = activeScaleState.value,
+                )
+            }
+        }
     }
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .size(30.dp)
+            .size(spec.sizeDp)
             .testTag("chat_send_button")
+            .semantics {
+                contentDescription = actionDescription
+            }
+            .graphicsLayer {
+                val s = activeScaleState.value
+                scaleX = s
+                scaleY = s
+            }
+            .then(if (isGlass) Modifier.liquidGlassPressScale(interactionSource, pressedScale = 1.08f) else Modifier)
             .clip(CircleShape)
+            .drawWithCache {
+                val highlightBrush = if (isGlass) {
+                    Brush.verticalGradient(
+                        0f to Color.White.copy(alpha = 0.28f),
+                        0.45f to Color.Transparent,
+                        1f to Color.Black.copy(alpha = 0.12f),
+                    )
+                } else {
+                    null
+                }
+                onDrawBehind {
+                    drawCircle(color = containerColorState.value)
+                    if (highlightBrush != null) {
+                        val hlAlpha = highlightAlphaState.value
+                        if (hlAlpha > 0.001f) {
+                            drawCircle(brush = highlightBrush, alpha = hlAlpha)
+                        }
+                    }
+                }
+            }
             .combinedClickable(
-                enabled = showStop || !empty,
+                enabled = active,
+                interactionSource = interactionSource,
+                indication = null,
                 onClick = onClick,
                 onLongClick = onLongClick,
             )
     ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            shape = CircleShape,
-            color = containerColor,
-            content = {},
-        )
-        // 主题可换图/换色/换尺寸（官方 #send_but 支持 background-
-        val themedUrl = if (showStop) themeIcons.stopImageUrl else themeIcons.sendImageUrl
-        val themedTint = (if (showStop) themeIcons.stopTint else themeIcons.sendTint)
-            ?.let { Color(it) } ?: contentColor
-        ThemedIcon(
-            imageVector = if (showStop) HugeIcons.Cancel01 else HugeIcons.ArrowUp02,
-            contentDescription = stringResource(if (showStop) R.string.stop else R.string.send),
-            tint = themedTint,
-            imageUrl = themedUrl,
-            scale = if (showStop) themeIcons.stopScale else themeIcons.sendScale,
-            baseSize = 18.dp,
-        )
+        // 仅对图标做轻量缩放淡入淡出，显式禁用默认 SizeTransform；前景色通过 tintProvider 延迟至 Draw 阶段读取
+        AnimatedContent(
+            targetState = showStop,
+            transitionSpec = {
+                (
+                    (fadeIn(tween(durationMillis = 130)) + scaleIn(
+                        initialScale = 0.84f,
+                        animationSpec = tween(durationMillis = 150),
+                    )) togetherWith (fadeOut(tween(durationMillis = 80)) + scaleOut(
+                        targetScale = 0.84f,
+                        animationSpec = tween(durationMillis = 80),
+                    ))
+                ).using(null)
+            },
+            contentAlignment = Alignment.Center,
+            label = "SendButtonIcon",
+        ) { stopping ->
+            val themedUrl = if (stopping) themeIcons.stopImageUrl else themeIcons.sendImageUrl
+            ThemedIcon(
+                imageVector = if (stopping) HugeIcons.Cancel01 else HugeIcons.ArrowUp02,
+                contentDescription = null,
+                tintProvider = { contentColorState.value },
+                imageUrl = themedUrl,
+                scale = if (stopping) themeIcons.stopScale else themeIcons.sendScale,
+                baseSize = 18.dp,
+            )
+        }
     }
 }
 
@@ -643,9 +1252,19 @@ private fun ActionIconButton(
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val isGlass = LocalMaterialMode.current.isGlass
+    val interactionSource = remember { MutableInteractionSource() }
     Surface(
         onClick = onClick,
-        modifier = Modifier.size(30.dp),
+        modifier = Modifier
+            .size(if (isGlass) 34.dp else 30.dp)
+            .then(
+                if (isGlass) {
+                    // 遵循 iOS 26 HIG：不在液态玻璃输入框内堆叠厚重实心圆盘，保留轻盈弹簧交互
+                    Modifier.liquidGlassPressScale(interactionSource, pressedScale = 1.08f)
+                } else Modifier
+            ),
+        interactionSource = interactionSource,
         shape = CircleShape,
         tonalElevation = 0.dp,
         color = Color.Transparent,
@@ -679,6 +1298,8 @@ private fun TextInputRow(
     helpDialogVisible: Boolean,
     onDismissHelpDialog: () -> Unit,
     onShowHelp: () -> Unit,
+    compactSingleLine: Boolean = false,
+    onFocusStateChanged: (Boolean) -> Unit = {},
 ) {
     val settings = LocalSettings.current
     val filesManager: FilesManager = koinInject()
@@ -698,10 +1319,15 @@ private fun TextInputRow(
     var slashArgs by remember { mutableStateOf("") }
 
     // 监听文本变化，检测斜杠命令
-    val currentText = state.textContent.text
-    LaunchedEffect(currentText) {
-        if (currentText.startsWith("/") && currentText.length <= 30) {
-            val parts = currentText.split(" ", limit = 2)
+    val slashText by remember(state) {
+        derivedStateOf {
+            state.textContent.text.takeIf { it.length <= 30 && it.startsWith('/') }?.toString()
+        }
+    }
+    LaunchedEffect(slashText, slashCommands) {
+        val command = slashText
+        if (command != null) {
+            val parts = command.split(" ", limit = 2)
             val cmdName = parts[0].removePrefix("/").lowercase()
             slashArgs = parts.getOrElse(1) { "" }
             if (slashCommands.any { it.name.lowercase().startsWith(cmdName) }) {
@@ -750,7 +1376,7 @@ private fun TextInputRow(
 
         var isFocused by remember { mutableStateOf(false) }
         var isFullScreen by remember { mutableStateOf(false) }
-        var completionList by remember { mutableStateOf<ChatCompletionList?>(null) }
+        var completionList by remember(state) { mutableStateOf<ChatCompletionList?>(null) }
         val receiveContentListener = remember(
             settings.displaySetting.pasteLongTextAsFile, settings.displaySetting.pasteLongTextThreshold
         ) {
@@ -788,22 +1414,23 @@ private fun TextInputRow(
             }
         }
 
-        LaunchedEffect(completionProviders, isFocused) {
+        LaunchedEffect(state, completionProviders, isFocused) {
             if (!isFocused || completionProviders.isEmpty()) {
                 completionList = null
                 return@LaunchedEffect
             }
 
             snapshotFlow {
-                ChatCompletionContext(
-                    text = state.textContent.text.toString(),
-                    selection = state.textContent.selection,
-                )
-            }.collectLatest { context ->
+                inputCompletionWindow(state.textContent.text, state.textContent.selection)
+            }.collectLatest { window ->
+                completionList = null
+                if (window == null) return@collectLatest
+                delay(120)
                 val lists = completionProviders.mapNotNull { provider ->
                     try {
-                        provider.complete(context)
+                        provider.complete(window.context)
                             ?.takeIf { it.items.isNotEmpty() }
+                            ?.let { window.toDocumentList(it) }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
@@ -838,7 +1465,7 @@ private fun TextInputRow(
         }
 
         // /help 命令列表：复用斜杠弹窗同款卡片样式，列出全部命令 + 完整描述
-        if (helpDialogVisible) {
+        if (!state.isEditing() && helpDialogVisible) {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -960,7 +1587,7 @@ private fun TextInputRow(
         }
 
         // 斜杠命令弹窗
-        if (showSlashPopup && slashCommands.isNotEmpty()) {
+        if (!state.isEditing() && showSlashPopup && slashCommands.isNotEmpty()) {
             val filtered = slashCommands.filter {
                 it.name.contains(slashFilter, ignoreCase = true)
             }
@@ -1038,20 +1665,47 @@ private fun TextInputRow(
             }
         }
 
+        val isGlassInput = LocalMaterialMode.current.isGlass
+        val darkInput = me.rerere.rikkahub.ui.theme.LocalDarkMode.current
+        val focusRequester = remember { FocusRequester() }
+        val keyboard = LocalSoftwareKeyboardController.current
+        LaunchedEffect(state, state.editingMessage) {
+            if (state.isEditing()) {
+                focusRequester.requestFocus()
+                keyboard?.show()
+            }
+        }
         TextField(
             state = state.textContent,
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("chat_input")
+                .focusRequester(focusRequester)
                 .contentReceiver(receiveContentListener)
                 .onFocusChanged {
                     isFocused = it.isFocused
+                    onFocusStateChanged(it.isFocused)
                 },
             shape = MaterialTheme.shapes.largeIncreased,
-            placeholder = {
-                Text(stringResource(R.string.chat_input_placeholder))
+            contentPadding = if (compactSingleLine) {
+                androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+            } else {
+                TextFieldDefaults.contentPaddingWithoutLabel()
             },
-            lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 5),
+            placeholder = {
+                Text(
+                    text = stringResource(R.string.chat_input_placeholder),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = if (isGlassInput) {
+                        if (darkInput) Color(0xFFEBEBF5).copy(alpha = 0.58f)
+                        else Color(0xFF2C2C2E).copy(alpha = 0.58f)
+                    } else {
+                        Color.Unspecified
+                    },
+                )
+            },
+            lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 5),
             keyboardOptions = KeyboardOptions(
                 capitalization = KeyboardCapitalization.Sentences,
                 imeAction = if (settings.displaySetting.sendOnEnter) ImeAction.Send else ImeAction.Default
@@ -1368,7 +2022,7 @@ private fun handleBuiltinSlash(
         }
 
         BuiltinSlashKind.IMPERSONATE -> {
-            if (onSlashImpersonate == null) {
+            if (state.isEditing() || onSlashImpersonate == null) {
                 toaster.show(context.getString(R.string.slash_toast_not_supported))
             } else {
                 // 官方：生成前清空输入框（防递归），结果流式写入输入框
@@ -1390,7 +2044,7 @@ private fun handleBuiltinSlash(
             val parsed = parseGenArgs(args)
             if (parsed.prompt.isBlank()) {
                 toaster.show(context.getString(R.string.slash_toast_gen_usage))
-            } else if (onSlashGen == null) {
+            } else if (state.isEditing() || onSlashGen == null) {
                 toaster.show(context.getString(R.string.slash_toast_not_supported))
             } else {
                 // 官方 /gen 结果走管道（常配 /setinput 写输入框）；本地无管道
@@ -1430,7 +2084,7 @@ private fun handleBuiltinSlash(
                 toaster.show(context.getString(R.string.slash_toast_not_supported))
             } else {
                 onSlashInsert(MessageRole.ASSISTANT, parsed.text, name, parsed.at)
-                state.clearInput()
+                state.setMessageText("")
             }
         }
 
@@ -1442,11 +2096,11 @@ private fun handleBuiltinSlash(
                 toaster.show(context.getString(R.string.slash_toast_not_supported))
             } else {
                 // 官方 /send 默认 name1（当前人设名/用户名）
-                val personaName = settings.personas.firstOrNull { it.id == settings.activePersonaId }?.name
+                val personaName = settings.resolveEffectivePersona(assistant.id)?.name?.takeIf { it.isNotBlank() }
                 val defaultName = personaName
                     ?: settings.displaySetting.userNickname.ifBlank { null }
                 onSlashInsert(MessageRole.USER, parsed.text, parsed.name ?: defaultName, parsed.at)
-                state.clearInput()
+                state.setMessageText("")
             }
         }
 
@@ -1458,7 +2112,7 @@ private fun handleBuiltinSlash(
             } else if (onSlashPersona != null) {
                 val name = args.replace(Regex("mode=(\"[^\"]*\"|\\S+)", RegexOption.IGNORE_CASE), "").trim()
                 onSlashPersona(name, mode)
-                state.clearInput()
+                state.setMessageText("")
             } else {
                 toaster.show(context.getString(R.string.slash_toast_not_supported))
             }
@@ -1467,7 +2121,7 @@ private fun handleBuiltinSlash(
         BuiltinSlashKind.TRIGGER -> {
             if (onSlashTrigger != null) {
                 onSlashTrigger()
-                state.clearInput()
+                state.setMessageText("")
             } else {
                 toaster.show(context.getString(R.string.slash_toast_not_supported))
             }

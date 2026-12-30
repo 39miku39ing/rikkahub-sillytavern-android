@@ -39,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import me.rerere.rikkahub.ui.theme.isGlass
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -137,7 +138,7 @@ private fun AssistantPickerSheet(
         }
     }
 
-    ModalBottomSheet(
+    me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
     ) {
@@ -189,21 +190,36 @@ private fun AssistantPickerSheet(
                 ) {
                     items(filteredAssistants, key = { it.id }) { assistant ->
                         val checked = assistant.id == currentAssistant.id
+                        val isGlass = me.rerere.rikkahub.ui.theme.LocalMaterialMode.current.isGlass
+                        val dark = me.rerere.rikkahub.ui.theme.LocalDarkMode.current
                         Card(
                             onClick = { onAssistantSelected(assistant) },
                             modifier = Modifier.animateItem(),
-                            shape = MaterialTheme.shapes.large,
-                            colors = CardDefaults.cardColors(
-                                containerColor = if (checked) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-                                contentColor = if (checked) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                            ),
+                            shape = if (isGlass) RoundedCornerShape(16.dp) else MaterialTheme.shapes.large,
+                            colors = if (isGlass) {
+                                CardDefaults.cardColors(
+                                    containerColor = when {
+                                        checked -> MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.18f else 0.12f)
+                                        dark -> Color(0xFF2C2C2E).copy(alpha = 0.80f)
+                                        else -> Color.White.copy(alpha = 0.85f)
+                                    },
+                                    contentColor = MaterialTheme.colorScheme.onSurface,
+                                )
+                            } else {
+                                CardDefaults.cardColors(
+                                    containerColor = if (checked) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                                    contentColor = if (checked) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                )
+                            },
                         ) {
                             AssistantItem(
                                 assistant = assistant,
                                 defaultAssistantName = defaultAssistantName,
                                 onEdit = {
                                     scope.launch {
-                                        sheetState.hide()
+                                        if (!isGlass) {
+                                            runCatching { sheetState.hide() }
+                                        }
                                         onDismiss()
                                         navController.navigate(Screen.AssistantDetail(assistant.id.toString()))
                                     }

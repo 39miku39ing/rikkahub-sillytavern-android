@@ -3,8 +3,10 @@
   xmlns:tools="http://schemas.android.com/tools">
 
   <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
   <uses-permission android:name="android.permission.CAMERA" />
   <uses-permission android:name="android.permission.RECORD_AUDIO" />
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
   <uses-permission
     android:name="android.permission.WRITE_EXTERNAL_STORAGE"
     android:maxSdkVersion="28" />
@@ -42,6 +44,9 @@
   <!-- 手机控制：悬浮条（无障碍 overlay 优先，拿不到时退回系统悬浮窗）与通知按钮 -->
   <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
+  <uses-feature
+    android:name="android.hardware.telephony"
+    android:required="false" />
   <uses-feature
     android:name="android.hardware.camera"
     android:required="false" />
@@ -188,7 +193,7 @@
       android:theme="@style/Theme.Rikkahub" />
     <activity
       android:name=".RouteActivity"
-      android:configChanges="keyboardHidden|orientation|screenSize"
+      android:configChanges="keyboardHidden|orientation|screenSize|uiMode"
       android:exported="true"
       android:importantForAutofill="noExcludeDescendants"
       android:theme="@style/Theme.Rikkahub"

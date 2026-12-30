@@ -99,14 +99,29 @@ internal object ForeignBackupCompat {
      *
      * 恢复阶段已经清理过一遍结构，这里是兜底：任何来历不明的消息都不该让整个会话打不开。
      */
-    fun decodeMessages(encoded: String, json: Json): List<UIMessage> {
+    fun decodeMessages(
+        encoded: String,
+        json: Json,
+        onDropped: (Int) -> Unit = {},
+        onSanitized: () -> Unit = {},
+    ): List<UIMessage> {
         runCatching { json.decodeFromString<List<UIMessage>>(encoded) }.getOrNull()?.let { return it }
-        val sanitized = sanitizeMessagesJson(encoded, json) ?: encoded
+        val sanitizedOrNull = sanitizeMessagesJson(encoded, json)
+        val sanitized = if (sanitizedOrNull != null) {
+            onSanitized()
+            sanitizedOrNull
+        } else {
+            encoded
+        }
         runCatching { json.decodeFromString<List<UIMessage>>(sanitized) }.getOrNull()?.let { return it }
-        val array = runCatching { json.parseToJsonElement(sanitized).jsonArray }.getOrNull() ?: return emptyList()
+        val array = runCatching { json.parseToJsonElement(sanitized).jsonArray }.getOrNull() ?: run {
+            onSanitized()
+            return emptyList()
+        }
         Log.w(TAG, "有 ${array.size} 条消息本地读不懂，逐条丢弃后继续")
-        return array.mapNotNull { element ->
-            runCatching { json.decodeFromJsonElement(UIMessage.serializer(), element) }.getOrNull()
+        return array.mapIndexedNotNull { index, element ->
+            runCatching { json.decodeFromJsonElement(UIMessage.serializer(), element) }
+                .onFailure { onDropped(index) }.getOrNull()
         }
     }
 

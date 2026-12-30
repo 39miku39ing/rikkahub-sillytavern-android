@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.onboarding
 
+import me.rerere.rikkahub.ui.theme.pageCardGlass
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -34,6 +35,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,6 +66,9 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.ui.theme.LocalSceneTopActive
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.Switch
 
@@ -110,7 +115,8 @@ fun OnboardingPage(
 
     // 引导内部可以回退，但不允许退出——唯一的出口是右下角那个明确的按钮，
     // 免得用户误触返回键落到一个半配置的界面里。
-    BackHandler(enabled = session.step != OnboardingState.Step.WELCOME) {
+    BackHandler(enabled = session.step != OnboardingState.Step.WELCOME && LocalSceneTopActive.current) {
+        if (session.step == OnboardingState.Step.PROVIDER) vm.resetTestResult()
         session.step = when (session.step) {
             OnboardingState.Step.PROVIDER -> OnboardingState.Step.WELCOME
             OnboardingState.Step.EXTRAS -> OnboardingState.Step.PROVIDER
@@ -123,7 +129,9 @@ fun OnboardingPage(
         onFinish()
     }
 
-    Scaffold { padding ->
+    Scaffold(
+        containerColor = me.rerere.rikkahub.ui.theme.CustomColors.topBarColors.containerColor,
+    ) { padding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -148,8 +156,14 @@ fun OnboardingPage(
 
                     OnboardingState.Step.PROVIDER -> ProviderStep(
                         vm = vm,
-                        onBack = { session.step = OnboardingState.Step.WELCOME },
-                        onDone = { session.step = OnboardingState.Step.EXTRAS },
+                        onBack = {
+                            vm.resetTestResult()
+                            session.step = OnboardingState.Step.WELCOME
+                        },
+                        onDone = {
+                            vm.resetTestResult()
+                            session.step = OnboardingState.Step.EXTRAS
+                        },
                     )
 
                     OnboardingState.Step.EXTRAS -> ExtrasStep(
@@ -179,6 +193,7 @@ private fun WelcomeStep(
     onSkipAll: () -> Unit,
 ) {
     val context = LocalContext.current
+    val openOriginalFailed = stringResource(R.string.onboarding_open_original_failed)
 
     // 检测放在进入这一步时一次做完，用户直接看到结论。
     // 不在按钮回调里现查——那等于把已经知道的答案再问用户一次。
@@ -245,7 +260,7 @@ private fun WelcomeStep(
                                 // 跳不过去就退回给用户一条能走的路，不要静默失败
                                 Toast.makeText(
                                     context,
-                                    context.getString(R.string.onboarding_open_original_failed),
+                                    openOriginalFailed,
                                     Toast.LENGTH_LONG,
                                 ).show()
                             }
@@ -434,12 +449,19 @@ private fun ProviderStep(
     onBack: () -> Unit,
     onDone: () -> Unit,
 ) {
-    val context = LocalContext.current
+    val customDefaultName = stringResource(R.string.onboarding_custom_default_name)
     val testResult by vm.testResult.collectAsStateSafe()
     var expandedId by remember { mutableStateOf<String?>(null) }
     var apiKey by remember { mutableStateOf("") }
     var customName by remember { mutableStateOf("") }
     var customBaseUrl by remember { mutableStateOf("") }
+
+    DisposableEffect(vm) { onDispose { vm.resetTestResult() } }
+
+    fun changeKey(value: String) {
+        if (value != apiKey) vm.resetTestResult()
+        apiKey = value
+    }
 
     StepScaffold(
         onBack = onBack,
@@ -471,8 +493,8 @@ private fun ProviderStep(
             // 原来放在整页最底部：测试成功之后，用户视线在配置卡片上，
             // 而结论和下一步在几十行之外，得往下翻一屏才看得到。
             // 成功信息必须在发生的地方出现。
-            if (testResult is OnboardingVM.TestResult.Ok) {
-                Surface(
+            if (expandedId != null && testResult is OnboardingVM.TestResult.Ok) {
+                OnboardingPanel(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
@@ -512,16 +534,24 @@ private fun ProviderStep(
                 name = customName,
                 baseUrl = customBaseUrl,
                 apiKey = apiKey,
-                onApiKeyChange = { apiKey = it },
-                onNameChange = { customName = it },
-                onBaseUrlChange = { customBaseUrl = it },
+                onApiKeyChange = ::changeKey,
+                onNameChange = {
+                    if (it != customName) vm.resetTestResult()
+                    customName = it
+                },
+                onBaseUrlChange = {
+                    if (it != customBaseUrl) vm.resetTestResult()
+                    customBaseUrl = it
+                },
                 testResult = if (expandedId == CUSTOM_ID) testResult
                 else OnboardingVM.TestResult.Idle,
                 onToggle = {
-                    expandedId = if (expandedId == CUSTOM_ID) null else CUSTOM_ID
+                    val next = if (expandedId == CUSTOM_ID) null else CUSTOM_ID
+                    expandedId = next
                     apiKey = ""
+                    vm.resetTestResult()
                 },
-                onSubmit = { vm.saveAndTest(buildCustomProvider(customName, customBaseUrl, apiKey, context.getString(R.string.onboarding_custom_default_name))) },
+                onSubmit = { vm.saveCustomAndTest(buildCustomProvider(customName, customBaseUrl, apiKey, customDefaultName)) },
             )
 
             if (expandedId != null && expandedId != CUSTOM_ID) {
@@ -537,11 +567,13 @@ private fun ProviderStep(
                     baseUrl = (provider as? me.rerere.ai.provider.ProviderSetting.OpenAI)?.baseUrl,
                     expanded = isOpen,
                     apiKey = apiKey,
-                    onApiKeyChange = { apiKey = it },
+                    onApiKeyChange = ::changeKey,
                     testResult = if (isOpen) testResult else OnboardingVM.TestResult.Idle,
                     onToggle = {
-                        expandedId = if (isOpen) null else pid
+                        val next = if (isOpen) null else pid
+                        expandedId = next
                         apiKey = ""
+                        vm.resetTestResult()
                     },
                     onSubmit = {
                         val openai = provider as? me.rerere.ai.provider.ProviderSetting.OpenAI
@@ -558,6 +590,34 @@ private fun ProviderStep(
 }
 
 @Composable
+private fun OnboardingPanel(
+    color: Color,
+    shape: RoundedCornerShape,
+    modifier: Modifier,
+    onClick: (() -> Unit)? = null,
+    expanded: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    val glass = LocalMaterialMode.current.isGlass
+    val panelShape = if (glass) RoundedCornerShape(24.dp) else shape
+    val panel = if (glass) {
+        modifier.pageCardGlass(panelShape)
+    } else modifier
+    val fill = when {
+        !glass -> color
+        expanded -> MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+        color == MaterialTheme.colorScheme.surfaceContainer ||
+            color == MaterialTheme.colorScheme.surfaceContainerHigh -> Color.Transparent
+        else -> color.copy(alpha = 0.35f)
+    }
+    if (onClick == null) {
+        Surface(modifier = panel, shape = panelShape, color = fill, content = content)
+    } else {
+        Surface(onClick = onClick, modifier = panel, shape = panelShape, color = fill, content = content)
+    }
+}
+
+@Composable
 private fun ProviderCard(
     name: String,
     baseUrl: String?,
@@ -568,7 +628,8 @@ private fun ProviderCard(
     onToggle: () -> Unit,
     onSubmit: () -> Unit,
 ) {
-    Surface(
+    OnboardingPanel(
+        expanded = expanded,
         onClick = onToggle,
         shape = RoundedCornerShape(14.dp),
         color = if (expanded) MaterialTheme.colorScheme.surfaceContainerHigh
@@ -692,7 +753,7 @@ private fun ExtrasStep(
                 tavernMode = vm.isTavernModeEnabled()
             }
 
-            Surface(
+            OnboardingPanel(
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.tertiaryContainer,
                 modifier = Modifier.fillMaxWidth(),
@@ -765,7 +826,7 @@ private fun ExtrasStep(
             if (persona == OnboardingState.Persona.ROLEPLAY ||
                 persona == OnboardingState.Persona.BOTH
             ) {
-                Surface(
+                OnboardingPanel(
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
@@ -874,7 +935,7 @@ private fun BigChoiceButton(
     accent: Boolean,
     onClick: () -> Unit,
 ) {
-    Surface(
+    OnboardingPanel(
         onClick = onClick,
         shape = RoundedCornerShape(18.dp),
         color = if (accent) MaterialTheme.colorScheme.primaryContainer
@@ -937,7 +998,7 @@ private fun OriginalImportRow(
     onLaunchOriginal: (() -> Unit)?,
     onUseBackup: () -> Unit,
 ) {
-    Surface(
+    OnboardingPanel(
         shape = RoundedCornerShape(14.dp),
         color = if (installed) MaterialTheme.colorScheme.secondaryContainer
         else MaterialTheme.colorScheme.surfaceContainer,
@@ -1044,7 +1105,8 @@ private fun CustomProviderCard(
     onToggle: () -> Unit,
     onSubmit: () -> Unit,
 ) {
-    Surface(
+    OnboardingPanel(
+        expanded = expanded,
         onClick = onToggle,
         shape = RoundedCornerShape(14.dp),
         color = if (expanded) MaterialTheme.colorScheme.surfaceContainerHigh
@@ -1179,9 +1241,7 @@ private fun buildCustomProvider(
     defaultName: String,
 ): me.rerere.ai.provider.ProviderSetting.OpenAI =
     me.rerere.ai.provider.ProviderSetting.OpenAI(
-        // 固定 ID：用户在引导里反复展开收起时，认的是同一条
-        id = kotlin.uuid.Uuid.parse("11111111-2222-3333-4444-555555555555"),
-        name = name.ifBlank { defaultName },
+        name = name.trim().ifBlank { defaultName },
         baseUrl = baseUrl.trim().trimEnd('/'),
         apiKey = apiKey.trim(),
         enabled = true,

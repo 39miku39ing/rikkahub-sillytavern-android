@@ -44,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -105,6 +106,7 @@ internal fun SettingDisplayColorContent(vm: SettingVM, contentPadding: PaddingVa
     val settings by vm.settings.collectAsStateWithLifecycle()
     var displaySetting by remember(settings) { mutableStateOf(settings.displaySetting) }
     val context = LocalContext.current
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
 
     fun updateDisplaySetting(setting: DisplaySetting) {
@@ -165,14 +167,14 @@ internal fun SettingDisplayColorContent(vm: SettingVM, contentPadding: PaddingVa
                 val text = withContext(Dispatchers.IO) {
                     context.contentResolver.openInputStream(uri)?.use { stream ->
                         stream.readBytes().toString(Charsets.UTF_8)
-                    } ?: error(context.getString(R.string.setting_display_color_read_file_failed))
+                    } ?: error(resources.getString(R.string.setting_display_color_read_file_failed))
                 }
                 parseSillyTavernTheme(text)
             }.onSuccess { theme ->
                 pendingTheme = theme
             }.onFailure { error ->
                 toaster.show(
-                    context.getString(R.string.setting_display_st_theme_parse_failed, error.message.orEmpty()),
+                    resources.getString(R.string.setting_display_st_theme_parse_failed, error.message.orEmpty()),
                     type = ToastType.Error
                 )
             }
@@ -300,9 +302,9 @@ internal fun SettingDisplayColorContent(vm: SettingVM, contentPadding: PaddingVa
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Throwable) {
-                                bgNote = context.getString(
+                                bgNote = resources.getString(
                                     R.string.setting_display_st_theme_bg_note_failed,
-                                    e.message ?: context.getString(R.string.setting_display_st_theme_unknown_error)
+                                    e.message ?: resources.getString(R.string.setting_display_st_theme_unknown_error)
                                 )
                             }
                         }
@@ -327,9 +329,9 @@ internal fun SettingDisplayColorContent(vm: SettingVM, contentPadding: PaddingVa
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Throwable) {
-                                bgNote += context.getString(
+                                bgNote += resources.getString(
                                     R.string.setting_display_st_theme_bubble_note_failed,
-                                    e.message ?: context.getString(R.string.setting_display_st_theme_unknown_error)
+                                    e.message ?: resources.getString(R.string.setting_display_st_theme_unknown_error)
                                 )
                             }
                         }
@@ -343,22 +345,22 @@ internal fun SettingDisplayColorContent(vm: SettingVM, contentPadding: PaddingVa
                                     chatFontFamily = ChatFontFamily.CUSTOM,
                                     chatCustomFontPath = relativePath,
                                     chatCustomFontName = themeFont.family
-                                        ?: context.getString(R.string.setting_display_st_theme_default_font_name),
+                                        ?: resources.getString(R.string.setting_display_st_theme_default_font_name),
                                 )
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Throwable) {
-                                bgNote += context.getString(
+                                bgNote += resources.getString(
                                     R.string.setting_display_st_theme_font_note_failed,
-                                    e.message ?: context.getString(R.string.setting_display_st_theme_unknown_error)
+                                    e.message ?: resources.getString(R.string.setting_display_st_theme_unknown_error)
                                 )
                             }
                         }
                         if (patched != applied) updateDisplaySetting(patched)
                         toaster.show(
-                            context.getString(
+                            resources.getString(
                                 R.string.setting_display_st_theme_applied_toast,
-                                theme.name ?: context.getString(R.string.setting_display_st_theme_unnamed),
+                                theme.name ?: resources.getString(R.string.setting_display_st_theme_unnamed),
                                 bgNote
                             ),
                             type = if (bgNote.isEmpty()) ToastType.Success else ToastType.Warning
@@ -396,7 +398,7 @@ internal fun SettingDisplayColorContent(vm: SettingVM, contentPadding: PaddingVa
                         onClick = {
                             updateDisplaySetting(resetThemeAppearance(displaySetting))
                             toaster.show(
-                                context.getString(R.string.setting_display_reset_theme_done),
+                                resources.getString(R.string.setting_display_reset_theme_done),
                                 type = ToastType.Success,
                             )
                         },
@@ -904,11 +906,10 @@ private fun storeThemeFont(context: Context, font: ThemeFont): String {
     val fontDir = File(context.filesDir, FileFolders.FONTS).apply { mkdirs() }
     val targetFile = File(fontDir, "theme_font_${System.currentTimeMillis()}.${fetched.extension.ifBlank { "ttf" }}")
     targetFile.writeBytes(fetched.bytes)
-    runCatching { android.graphics.Typeface.createFromFile(targetFile) }
-        .onFailure {
-            targetFile.delete()
-            throw IllegalArgumentException(context.getString(R.string.setting_display_color_font_load_failed), it)
-        }
+    if (me.rerere.rikkahub.ui.theme.validateAndLoadTypeface(targetFile) == null) {
+        targetFile.delete()
+        throw IllegalArgumentException(context.getString(R.string.setting_display_color_font_load_failed))
+    }
     return "${FileFolders.FONTS}/${targetFile.name}"
 }
 

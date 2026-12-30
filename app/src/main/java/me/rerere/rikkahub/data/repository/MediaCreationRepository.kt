@@ -10,7 +10,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import me.rerere.mediagen.model.MediaGenerationOutput
 import me.rerere.mediagen.model.MediaKind
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.dao.MediaCreationDAO
@@ -28,6 +30,13 @@ import me.rerere.rikkahub.data.model.MediaCreationStatus
 import java.io.File
 import java.time.Instant
 import kotlin.uuid.Uuid
+
+// 只有未完成的下载需要额外信息。旧记录和完成后的记录继续用原来的数组格式（包括会话封面查询）。
+@Serializable
+private data class MediaOutputProgress(
+    val saved: List<MediaCreationOutput>,
+    val pending: Map<Int, MediaGenerationOutput>,
+)
 
 /**
  * 媒体创作的会话、生成记录以及它们在磁盘上的文件。
@@ -243,7 +252,16 @@ class MediaCreationRepository(
         updateAt = updateAt.toEpochMilli(),
     )
 
-    private fun MediaCreationRecordEntity.toRecord() = MediaCreationRecord(
+    private fun MediaCreationRecordEntity.toRecord(): MediaCreationRecord {
+        val progress = if (outputs.trimStart().startsWith('{')) {
+            decodeOrDefault(outputs, MediaOutputProgress(emptyList(), emptyMap()))
+        } else {
+            MediaOutputProgress(decodeOrDefault(outputs, emptyList()), emptyMap())
+        }
+        return toRecord(progress)
+    }
+
+    private fun MediaCreationRecordEntity.toRecord(progress: MediaOutputProgress) = MediaCreationRecord(
         id = Uuid.parse(id),
         sessionId = Uuid.parse(sessionId),
         nodeId = Uuid.parse(nodeId),
@@ -257,7 +275,8 @@ class MediaCreationRepository(
         status = MediaCreationStatus.valueOf(status),
         taskId = taskId,
         error = error,
-        outputs = decodeOrDefault(outputs, emptyList()),
+        outputs = progress.saved,
+        pendingOutputs = progress.pending,
         createAt = Instant.ofEpochMilli(createAt),
         updateAt = Instant.ofEpochMilli(updateAt),
     )
@@ -276,7 +295,11 @@ class MediaCreationRepository(
         status = status.name,
         taskId = taskId,
         error = error,
-        outputs = json.encodeToString(outputs),
+        outputs = if (pendingOutputs.isEmpty()) {
+            json.encodeToString(outputs)
+        } else {
+            json.encodeToString(MediaOutputProgress(outputs, pendingOutputs))
+        },
         createAt = createAt.toEpochMilli(),
         updateAt = updateAt.toEpochMilli(),
     )

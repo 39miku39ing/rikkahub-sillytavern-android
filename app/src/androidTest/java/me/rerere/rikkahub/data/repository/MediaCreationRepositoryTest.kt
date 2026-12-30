@@ -8,6 +8,7 @@ import io.requery.android.database.sqlite.RequerySQLiteOpenHelperFactory
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import me.rerere.mediagen.model.MediaGenerationOutput
 import me.rerere.mediagen.model.MediaKind
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.dao.MediaCreationDAO
@@ -135,6 +136,35 @@ class MediaCreationRepositoryTest {
         assertFalse(repository.hasNode(first.nodeId))
         assertNull(repository.getRecord(first.id))
         assertNull(repository.getRecord(second.id))
+    }
+
+    @Test
+    fun partialBatchRetainsDownloadSourcesAcrossReloadAndDropsThemOnCompletion() = runBlocking {
+        val record = insert("batch")
+        val saved = MediaCreationOutput("a.png", "image/png", sourceIndex = 0)
+        val pending = MediaGenerationOutput(url = "https://cdn.example/b.png?signature=test", mimeType = "image/png")
+        repository.updateRecord(record.id) {
+            it.copy(
+                status = MediaCreationStatus.FAILED,
+                outputs = listOf(saved),
+                pendingOutputs = mapOf(1 to pending.copy(data = byteArrayOf(1, 2))),
+            )
+        }
+        val restored = checkNotNull(repository.getRecord(record.id))
+        assertEquals(listOf(saved), restored.outputs)
+        assertEquals(mapOf(1 to pending), restored.pendingOutputs)
+        assertTrue(restored.canResume)
+        repository.updateRecord(record.id) {
+            it.copy(
+                status = MediaCreationStatus.SUCCEEDED,
+                outputs = it.outputs + MediaCreationOutput("b.png", "image/png", sourceIndex = 1),
+                pendingOutputs = emptyMap(),
+            )
+        }
+        val stored = checkNotNull(dao.getRecord(record.id.toString())).outputs
+        assertTrue(stored.startsWith("["))
+        assertFalse(stored.contains("signature"))
+        assertEquals("a.png", cover())
     }
 
     @Test

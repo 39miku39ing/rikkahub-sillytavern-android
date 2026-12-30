@@ -102,7 +102,7 @@ fun PersonaPage() {
             // Persona 列表
             if (settings.personas.isEmpty()) {
                 item {
-                    Card(
+                    SettingCard(
                         colors = CardDefaults.cardColors(
                             containerColor = CustomColors.listItemColors.containerColor
                         ),
@@ -372,7 +372,7 @@ private fun PersonaEditPage(
 
             // 基本信息
             item {
-                Card(
+                SettingCard(
                     shape = RoundedCornerShape(20.dp),
                     colors = CardDefaults.cardColors(containerColor = CustomColors.listItemColors.containerColor),
                 ) {
@@ -479,7 +479,7 @@ private fun PersonaEditPage(
 
             // 角色绑定
             item {
-                Card(
+                SettingCard(
                     shape = RoundedCornerShape(20.dp),
                     colors = CardDefaults.cardColors(containerColor = CustomColors.listItemColors.containerColor),
                 ) {

@@ -163,6 +163,7 @@ class StArchiveImporter(
                                             )
                                         }
                                         newAssistants += assistant.copy(
+                                            cardImportedAtMillis = System.currentTimeMillis(),
                                             lorebookIds = assistant.lorebookIds + books.map { it.id }
                                         )
                                         newLorebooks += books

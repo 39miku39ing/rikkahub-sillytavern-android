@@ -12,36 +12,41 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.rememberHazeState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.uuid.Uuid
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.finishWarning
 import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Pause
-import me.rerere.hugeicons.stroke.Play
 import me.rerere.hugeicons.stroke.Settings03
-import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.model.*
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
-import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.service.withClientReference
 import me.rerere.rikkahub.ui.components.ai.ChatInput
 import me.rerere.rikkahub.ui.components.ai.ModelSelector
 import me.rerere.rikkahub.ui.components.message.ChatMessage
@@ -50,6 +55,10 @@ import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet
+import me.rerere.rikkahub.ui.theme.LocalBackdropOnlyHazeState
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import org.koin.compose.koinInject
 
 private fun messageText(node: MessageNode): String =
@@ -63,9 +72,9 @@ private fun buildHistoryWithNames(
 ): List<UIMessage> {
     return messageNodes.map { node ->
         val speakerId = speakerMap[node.id]
-        val speaker = members.find { it.id == speakerId }
-        val namePrefix = if (speaker != null && node.role != MessageRole.USER) {
-            "${speaker.name}:\n"
+        val name = members.find { it.id == speakerId }?.name ?: node.messages.getOrNull(node.selectIndex)?.name
+        val namePrefix = if (!name.isNullOrBlank() && node.role != MessageRole.USER) {
+            "$name:\n"
         } else ""
         val text = messageText(node)
         UIMessage(
@@ -73,19 +82,6 @@ private fun buildHistoryWithNames(
             parts = listOf(UIMessagePart.Text("$namePrefix$text")),
         )
     }
-}
-
-/** 获取自上次用户消息后的发言者顺序 */
-private fun getSpeakerHistory(
-    nodes: List<MessageNode>,
-    speakerMap: Map<Uuid, Uuid>,
-): List<Uuid> {
-    val result = mutableListOf<Uuid>()
-    for (node in nodes.reversed()) {
-        if (node.role == MessageRole.USER) break
-        speakerMap[node.id]?.let { result.add(it) }
-    }
-    return result
 }
 
 /**
@@ -120,97 +116,36 @@ private fun buildGenerationSpeaker(
     )
 }
 
-/**
- * 群聊内重新生成某条消息：按该消息的发言人重新生成（避免串成第一个成员）
- */
-private suspend fun regenerateGroupMessage(
-    convId: Uuid,
-    targetNodeId: Uuid,
-    speaker: Assistant,
-    gc: GroupChat,
-    members: List<Assistant>,
-    chatService: ChatService,
-    settings: me.rerere.rikkahub.data.datastore.Settings,
-    onSpeakerStart: (String) -> Unit,
-) {
-    // 1. 截断：删除目标节点及其后的消息（含 speakerMap）
-    chatService.updateConversationState(convId) { conv ->
-        val idx = conv.messageNodes.indexOfFirst { it.id == targetNodeId }
-        if (idx < 0) return@updateConversationState conv
-        val removedIds = conv.messageNodes.drop(idx).map { it.id }.toSet()
-        conv.copy(
-            messageNodes = conv.messageNodes.take(idx),
-            speakerMap = conv.speakerMap.filterKeys { it !in removedIds },
-        )
-    }
-
-    // 2. 用该发言人重新生成（历史 = 截断后的消息，prompt = 最后一条）
-    val effectiveSpeaker = buildGenerationSpeaker(gc, members, speaker)
-    val conv = chatService.getConversationFlow(convId).value
-    val history = buildHistoryWithNames(conv.messageNodes, conv.speakerMap, members)
-    if (history.isEmpty()) return
-    val prompt = history.last().toText()
-    val historyWithoutLast = history.dropLast(1)
-
-    val placeholderNode = UIMessage.assistant("").toMessageNode()
-    chatService.updateConversationState(convId) { c ->
-        c.copy(
-            messageNodes = c.messageNodes + placeholderNode,
-            speakerMap = c.speakerMap + (placeholderNode.id to speaker.id),
-        )
-    }
-    onSpeakerStart(speaker.name)
-
-    try {
-        val response = chatService.generateForAssistant(
-            assistant = effectiveSpeaker,
-            settings = settings,
-            prompt = prompt,
-            history = historyWithoutLast,
-            conversationId = convId,
-            onChunk = { partialText, parts ->
-                chatService.updateConversationState(convId) { c ->
-                    val nodes = c.messageNodes.toMutableList()
-                    val i2 = nodes.indexOfLast { it.id == placeholderNode.id }
-                    if (i2 >= 0) {
-                        val updatedMsg = if (parts != null) {
-                            UIMessage(
-                                role = me.rerere.ai.core.MessageRole.ASSISTANT,
-                                parts = parts,
-                            )
-                        } else {
-                            UIMessage.assistant(partialText)
-                        }
-                        nodes[i2] = MessageNode(id = placeholderNode.id, messages = listOf(updatedMsg))
-                    }
-                    c.copy(messageNodes = nodes)
-                }
-            },
-        )
-        if (response.isBlank()) {
-            chatService.updateConversationState(convId) { c ->
-                c.copy(
-                    messageNodes = c.messageNodes.filter { it.id != placeholderNode.id },
-                    speakerMap = c.speakerMap - placeholderNode.id,
-                )
-            }
-        }
-    } catch (e: kotlinx.coroutines.CancellationException) {
-        chatService.updateConversationState(convId) { c ->
-            c.copy(
-                messageNodes = c.messageNodes.filter { it.id != placeholderNode.id },
-                speakerMap = c.speakerMap - placeholderNode.id,
-            )
-        }
-        throw e
-    } catch (e: Exception) {
-        chatService.updateConversationState(convId) { c ->
-            c.copy(
-                messageNodes = c.messageNodes.filter { it.id != placeholderNode.id },
-                speakerMap = c.speakerMap - placeholderNode.id,
-            )
-        }
-    }
+private suspend fun ChatService.generateGroupReply(
+    turn: GroupTurn,
+    conversation: Conversation,
+    input: String?,
+    regenerate: Boolean = false,
+    preview: (UIMessage) -> Unit = {},
+): UIMessage {
+    val history = buildHistoryWithNames(conversation.messageNodes, conversation.speakerMap, turn.members)
+    val prompt = input ?: history.last().toText()
+    val promptIndex = if (input == null) history.lastIndex else history.indexOfLast { it.role == MessageRole.USER }
+    val speaker = buildGenerationSpeaker(turn.group, turn.members, turn.speaker)
+    var reply = UIMessage.assistant("").copy(name = speaker.name)
+    var finishReason: String? = null
+    val response = generateForAssistant(
+        assistant = speaker,
+        settings = turn.settings,
+        prompt = prompt,
+        history = history.filterIndexed { index, _ -> index != promptIndex },
+        conversationId = conversation.id,
+        generationType = if (regenerate) GenerationType.REGENERATE else GenerationType.NORMAL,
+        onFinishReason = { finishReason = it },
+        onChunk = { text, parts ->
+            reply = reply.copy(parts = parts ?: listOf(UIMessagePart.Text(text)))
+            preview(reply)
+        },
+    )
+    check(response.isNotBlank()) { "回复为空" }
+    if (regenerate) check(finishReason.finishWarning() == null) { "回复未完成：$finishReason" }
+    if (reply.toText() != response) reply = reply.copy(parts = listOf(UIMessagePart.Text(response)))
+    return reply.copy(finishReason = finishReason)
 }
 
 /** 群聊状态提示条：生成中/等待/失败统一样式 */
@@ -267,29 +202,33 @@ private fun GroupChatStatusBar(
 fun GroupChatPage(groupId: String) {
     val settingsStore: SettingsStore = koinInject()
     val chatService: ChatService = koinInject()
-    val conversationRepository: ConversationRepository = koinInject()
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val scope = rememberCoroutineScope()
     val navController = me.rerere.rikkahub.ui.context.LocalNavController.current
     val context = LocalContext.current
+    val resources = LocalResources.current
 
     val gcId = Uuid.parse(groupId)
     val gc = settings.groupChats.find { it.id == gcId } ?: return
     val members = gc.memberIds.mapNotNull { id -> settings.assistants.find { it.id == id } }
     val enabledMembers = members.filter { it.id !in gc.disabledMemberIds }
 
-    // 初始化/加载 Conversation（简化：一次性处理，不用 flowConvId 切换）
-    var convId by remember { mutableStateOf<Uuid?>(null) }
+    val draftId = remember(gcId) { Uuid.random() }
+    val existingId = gc.conversationId ?: draftId
+    DisposableEffect(chatService, existingId) {
+        chatService.addConversationReference(existingId)
+        onDispose { chatService.removeConversationReference(existingId) }
+    }
+    var convId by remember(chatService, existingId) { mutableStateOf<Uuid?>(null) }
     val currentConvId = convId
     val conversation by (currentConvId?.let { chatService.getConversationFlow(it) }?.collectAsStateWithLifecycle()
         ?: remember { mutableStateOf(null) })
 
-    LaunchedEffect(Unit) {
-        val existingId = gc.conversationId ?: Uuid.random()
+    LaunchedEffect(chatService, existingId) {
         if (gc.conversationId == null) {
             // 对齐酒馆：新群聊先加入每个成员的开场白（first_mes 或随机备选开场白）
-            val greetingPairs = members.mapNotNull { m ->
+            val greetingPairs = enabledMembers.mapNotNull { m ->
                 val tav = m.tavernData ?: return@mapNotNull null
                 val texts = listOfNotNull(tav.firstMessage.takeIf { it.isNotBlank() }) +
                     tav.alternateGreetings.filter { it.isNotBlank() }
@@ -300,8 +239,10 @@ fun GroupChatPage(groupId: String) {
                     settings = settings,
                     assistant = m,
                     text = chosen,
+                    conversationId = existingId,
+                    greetingId = "group",
                 )
-                val node = UIMessage.assistant(processed).toMessageNode()
+                val node = UIMessage.assistant(processed).copy(name = m.name).toMessageNode()
                 node to m.id
             }
             val conv = Conversation(
@@ -310,12 +251,12 @@ fun GroupChatPage(groupId: String) {
                 messageNodes = greetingPairs.map { it.first },
                 speakerMap = greetingPairs.associate { it.first.id to it.second },
             )
-            chatService.initializeConversation(existingId)
-            chatService.updateConversationState(existingId) { conv }
-            chatService.saveConversation(existingId, conv)
-            settingsStore.update(settings.copy(
-                groupChats = settings.groupChats.map { if (it.id == gcId) it.copy(conversationId = existingId) else it }
-            ))
+            chatService.initializeGroupConversation(conv)
+            settingsStore.update { latest ->
+                latest.copy(groupChats = latest.groupChats.map {
+                    if (it.id == gcId && it.conversationId == null) it.copy(conversationId = existingId) else it
+                })
+            }
         } else {
             chatService.initializeConversation(existingId)
         }
@@ -329,23 +270,122 @@ fun GroupChatPage(groupId: String) {
     var showDeleteDialog by remember { mutableStateOf(false) }
     var isGenerating by remember { mutableStateOf(false) }
     var queueStatus by remember { mutableStateOf("") }
-    var queueMembers by remember { mutableStateOf<List<String>>(emptyList()) }
+    var preview by remember(currentConvId) { mutableStateOf<Pair<MessageNode, Uuid>?>(null) }
     val listState = rememberLazyListState()
     val inputState = remember { ChatInputState() }
-    val hazeState = rememberHazeState()
+    val glass = LocalMaterialMode.current.isGlass
+    val fallbackHaze = rememberHazeState()
+    val hazeState = if (glass) LocalBackdropOnlyHazeState.current ?: fallbackHaze else fallbackHaze
     var generationJob by remember { mutableStateOf<Job?>(null) }
     var generationEpoch by remember { mutableStateOf(0) }
 
     // 退出页面时取消生成
-    DisposableEffect(Unit) {
+    DisposableEffect(currentConvId) {
         onDispose {
             generationJob?.cancel()
         }
     }
 
-    val messageNodes = conversation?.messageNodes ?: emptyList()
-    val speakerMap = conversation?.speakerMap ?: emptyMap()
-    val lastAssistantSpeakerId = messageNodes.lastOrNull()?.let { speakerMap[it.id] }
+    val history = conversation?.messageNodes.orEmpty()
+    val messageNodes = preview?.let { history + it.first } ?: history
+    val speakerMap = conversation?.speakerMap.orEmpty()
+
+    fun live() = chatService.getConversationFlow(currentConvId).value
+    val turns = GroupChatTurns(settingsStore.settingsFlow, gcId, currentConvId, ::live)
+
+    fun launchGeneration(block: suspend () -> Unit) {
+        val previous = generationJob
+        val epoch = ++generationEpoch
+        previous?.cancel()
+        isGenerating = true
+        queueStatus = ""
+        preview = null
+        generationJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            chatService.withClientReference(currentConvId) {
+                var failure: String? = null
+                try {
+                    // 旧任务可能还在保存已完成的回复；重发前先等其收尾。
+                    withContext(NonCancellable) { previous?.join() }
+                    currentCoroutineContext().ensureActive()
+                    check(!live().messageLoadIncomplete) { resources.getString(R.string.chat_history_incomplete) }
+                    block()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failure = resources.getString(
+                        R.string.group_generation_failed, gc.name, e.message ?: resources.getString(R.string.group_unknown_error),
+                    )
+                } finally {
+                    if (generationEpoch == epoch) {
+                        isGenerating = false
+                        queueStatus = failure.orEmpty()
+                        preview = null
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun replyToUser(text: String, newMessage: UIMessage? = null) {
+        var dirty = false
+        try {
+            if (newMessage != null) {
+                chatService.updateConversationState(currentConvId) { latest ->
+                    latest.copy(messageNodes = latest.messageNodes + newMessage.toMessageNode())
+                }
+                dirty = true
+            }
+            turns.replies(
+                input = text,
+                manualSpeakerId = selectedSpeakerId,
+                onWaiting = { seconds -> queueStatus = resources.getString(R.string.group_waiting_auto, seconds) },
+                onNoSpeaker = { muted ->
+                    queueStatus = resources.getString(if (muted) R.string.group_all_muted else R.string.group_sent_no_speaker)
+                    delay(1200)
+                },
+                generate = { turn, source ->
+                    val name = turn.speaker.name
+                    queueStatus = when {
+                        turn.round == 0 -> resources.getString(R.string.group_typing_progress, name, turn.position, turn.count)
+                        turn.group.autoChatRounds <= 0 -> resources.getString(R.string.group_auto_typing_round, name, turn.round)
+                        else -> resources.getString(R.string.group_auto_typing_progress, name, turn.round, turn.group.autoChatRounds)
+                    }
+                    // 流式占位只用于展示，取消、失败或禁言都无需回滚会话。
+                    val nodeId = Uuid.random()
+                    val job = currentCoroutineContext()
+                    try {
+                        chatService.generateGroupReply(turn, source, text.takeIf { turn.round == 0 }) { partial ->
+                            job.ensureActive()
+                            preview = MessageNode(id = nodeId, messages = listOf(partial)) to turn.speaker.id
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        job.ensureActive()
+                        queueStatus = resources.getString(
+                            R.string.group_generation_failed, name, e.message ?: resources.getString(R.string.group_unknown_error),
+                        )
+                        delay(2000)
+                        null
+                    } finally {
+                        preview = null
+                    }
+                },
+                append = { speakerId, reply ->
+                    val node = reply.toMessageNode()
+                    chatService.updateConversationState(currentConvId) { latest ->
+                        latest.copy(
+                            messageNodes = latest.messageNodes + node,
+                            speakerMap = latest.speakerMap + (node.id to speakerId),
+                        )
+                    }
+                    dirty = true
+                },
+            )
+        } finally {
+            if (dirty) withContext(NonCancellable) { chatService.saveConversation(currentConvId, live()) }
+        }
+    }
 
     // 自动滚动
     LaunchedEffect(messageNodes.size) {
@@ -371,9 +411,11 @@ fun GroupChatPage(groupId: String) {
         },
         bottomBar = {
             Surface(
-                tonalElevation = 2.dp,
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 4.dp,
+                // ChatInput 自己处理玻璃和输入特效，外层不重复采样。
+                tonalElevation = if (glass) 0.dp else 2.dp,
+                color = if (glass) Color.Transparent else MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                shadowElevation = if (glass) 0.dp else 4.dp,
             ) {
                 Column {
                     // 排队状态
@@ -392,7 +434,7 @@ fun GroupChatPage(groupId: String) {
                         if (gc.activationStrategy == GroupActivationStrategy.MANUAL) {
                             var expanded by remember { mutableStateOf(false) }
                             Box(modifier = Modifier.padding(start = 4.dp)) {
-                                val speaker = members.find { it.id == selectedSpeakerId }
+                                val speaker = enabledMembers.find { it.id == selectedSpeakerId }
                                 Surface(
                                     onClick = { expanded = true },
                                     shape = RoundedCornerShape(8.dp),
@@ -419,7 +461,7 @@ fun GroupChatPage(groupId: String) {
                                     }
                                 }
                                 DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                                    members.forEach { m ->
+                                    enabledMembers.forEach { m ->
                                         DropdownMenuItem(
                                             text = { Text(m.name) },
                                             onClick = {
@@ -435,13 +477,13 @@ fun GroupChatPage(groupId: String) {
                             }
                         }
 
-                        val inputAssistant = members.firstOrNull { it.id == selectedSpeakerId } ?: settings.getCurrentAssistant()
+                        val inputAssistant = enabledMembers.firstOrNull { it.id == selectedSpeakerId } ?: settings.getCurrentAssistant()
                         ChatInput(
                             state = inputState,
                             loading = isGenerating,
                             settings = settings,
                             assistant = inputAssistant,
-                            chatModel = settings.assistants.find { it.id == inputAssistant.id }?.chatModelId?.let { id -> settings.findModelById(id) } ?: settings.findModelById(settings.chatModelId),
+                            chatModel = settings.findModelById(gc.chatModelId ?: inputAssistant.chatModelId ?: settings.chatModelId),
                             hazeState = hazeState,
                             onUpdateSearchMode = {},
                             onUpdateChatModel = { model ->
@@ -455,231 +497,24 @@ fun GroupChatPage(groupId: String) {
                             onUpdateSearchService = {},
                             onUpdateConversation = {},
                             onCompressContext = { _, _, _ -> scope.launch { } },
-                            onCancelClick = { generationJob?.cancel(); isGenerating = false; queueStatus = ""; queueMembers = emptyList() },
+                            onCancelClick = { generationJob?.cancel() },
                             onSendClick = {
                                 val inputContents = inputState.getContents()
                                 val text = inputContents.joinToString("") { if (it is UIMessagePart.Text) it.text else "" }.trim()
-                                if ((text.isBlank() && inputContents.all { it is UIMessagePart.Text }) || isGenerating) return@ChatInput
-
-                                generationJob?.cancel()
-                                val myEpoch = generationEpoch + 1
-                                generationEpoch = myEpoch
-                                isGenerating = true
-
-                                // 编辑模式：直接更新消息，不走选人+生成
+                                if (text.isBlank() && inputContents.all { it is UIMessagePart.Text }) return@ChatInput
                                 if (inputState.isEditing()) {
-                                    val editMsgId = inputState.editingMessage!!
+                                    launchGeneration {
+                                        inputState.saveEdit { id, parts -> chatService.editMessage(currentConvId, id, parts) }
+                                    }
+                                } else {
                                     inputState.clearInput()
-                                    generationJob = scope.launch {
-                                        chatService.updateConversationState(currentConvId) { conv ->
-                                            val updatedNodes = conv.messageNodes.map { node ->
-                                                val idx = node.messages.indexOfFirst { it.id == editMsgId }
-                                                if (idx >= 0) {
-                                                    node.copy(
-                                                        messages = node.messages.mapIndexed { i, m ->
-                                                            if (i == idx) m.copy(parts = inputContents) else m
-                                                        }
-                                                    )
-                                                } else node
-                                            }
-                                            conv.copy(messageNodes = updatedNodes)
-                                        }
-                                        isGenerating = false
-                                    }
-                                    return@ChatInput
-                                }
-
-                                // 选人
-                                val allPicked = GroupSpeakerSelector.pick(
-                                    strategy = gc.activationStrategy,
-                                    members = members,
-                                    enabledMembers = enabledMembers,
-                                    userInput = text,
-                                    lastSpeakerId = lastAssistantSpeakerId,
-                                    speakerHistory = getSpeakerHistory(messageNodes, speakerMap),
-                                    allowSelfResponses = gc.allowSelfResponses,
-                                    manualSpeakerId = selectedSpeakerId,
-                                    isUserInput = true,
-                                )
-
-                                queueMembers = allPicked.mapNotNull { id -> members.find { it.id == id }?.name }
-                                queueStatus = when {
-                                    enabledMembers.isEmpty() -> context.getString(R.string.group_all_muted)
-                                    allPicked.isEmpty() -> context.getString(R.string.group_sent_no_speaker)
-                                    else -> context.getString(R.string.group_waiting_reply, queueMembers.joinToString(", "))
-                                }
-
-                                inputState.clearInput()
-
-                                generationJob = scope.launch {
-                                    try {
-                                        // ====== 1. 添加用户消息（无论是否生成，消息都要上屏） ======
-                                        chatService.updateConversationState(currentConvId) { conv ->
-                                            val userNode = UIMessage(
-                                                role = MessageRole.USER,
-                                                parts = inputContents,
-                                            ).toMessageNode()
-                                            conv.copy(messageNodes = conv.messageNodes + userNode)
-                                        }
-                                        if (allPicked.isEmpty()) {
-                                            isGenerating = false
-                                            return@launch
-                                        }
-
-                                        // ====== 2. 逐个生成 ======
-                                        for ((idx, sid) in allPicked.withIndex()) {
-                                            if (!isActive) break
-                                            val speaker = members.find { it.id == sid } ?: continue
-                                            queueStatus = context.getString(R.string.group_typing_progress, speaker.name, idx + 1, allPicked.size)
-
-                                            // 创建占位消息（流式更新用）
-                                            val placeholderNode = UIMessage.assistant("").toMessageNode()
-                                            chatService.updateConversationState(currentConvId) { conv ->
-                                                conv.copy(
-                                                    messageNodes = conv.messageNodes + placeholderNode,
-                                                    speakerMap = conv.speakerMap + (placeholderNode.id to sid),
-                                                )
-                                            }
-
-                                            val effectiveSpeaker = buildGenerationSpeaker(gc, members, speaker)
-
-                                            // 构建历史（不含最新的user消息+占位消息，但包含之前的群聊消息）
-                                            val currentConv = chatService.getConversationFlow(currentConvId).value
-                                            val historyNodes = currentConv.messageNodes.dropLast(1) // 去掉占位
-
-                                            // 构建带角色名前缀的历史
-                                            val history = buildHistoryWithNames(historyNodes, currentConv.speakerMap, members)
-                                            // 去掉最后一条用户消息（prompt里已经有了），保留其他上下文
-                                            val lastUserIdx = history.indexOfLast { it.role == MessageRole.USER }
-                                            val historyWithoutLastUser = if (lastUserIdx >= 0) {
-                                                history.filterIndexed { idx, _ -> idx != lastUserIdx }
-                                            } else history
-
-                                            try {
-                                                val response = chatService.generateForAssistant(
-                                                    assistant = effectiveSpeaker,
-                                                    settings = settings,
-                                                    prompt = text,
-                                                    history = historyWithoutLastUser,
-                                                    conversationId = currentConvId,
-                                                    onChunk = { partialText, parts ->
-                                                        // 实时更新占位消息的内容
-                                                        chatService.updateConversationState(currentConvId) { conv ->
-                                                            val nodes = conv.messageNodes.toMutableList()
-                                                            val idx2 = nodes.indexOfLast { it.id == placeholderNode.id }
-                                                            if (idx2 >= 0) {
-                                                                val updatedMsg = if (parts != null) {
-                                                                    UIMessage(
-                                                                        role = me.rerere.ai.core.MessageRole.ASSISTANT,
-                                                                        parts = parts,
-                                                                    )
-                                                                } else {
-                                                                    UIMessage.assistant(partialText)
-                                                                }
-                                                                nodes[idx2] = MessageNode(
-                                                                    id = placeholderNode.id,
-                                                                    messages = listOf(updatedMsg),
-                                                                )
-                                                            }
-                                                            conv.copy(messageNodes = nodes)
-                                                        }
-                                                    },
-                                                )
-
-                                                if (response.isBlank()) {
-                                                    // 空回复，删除占位
-                                                    chatService.updateConversationState(currentConvId) { conv ->
-                                                        conv.copy(
-                                                            messageNodes = conv.messageNodes.filter { it.id != placeholderNode.id },
-                                                            speakerMap = conv.speakerMap - placeholderNode.id,
-                                                        )
-                                                    }
-                                                    queueStatus = context.getString(R.string.group_empty_reply, speaker.name)
-                                                    delay(1200)
-                                                }
-                                            } catch (e: kotlinx.coroutines.CancellationException) {
-                                                // 用户打断：清理占位消息后向上抛出
-                                                chatService.updateConversationState(currentConvId) { conv ->
-                                                    conv.copy(
-                                                        messageNodes = conv.messageNodes.filter { it.id != placeholderNode.id },
-                                                        speakerMap = conv.speakerMap - placeholderNode.id,
-                                                    )
-                                                }
-                                                throw e
-                                            } catch (e: Exception) {
-                                                queueStatus = context.getString(R.string.group_generation_failed, speaker.name, e.message?.take(40) ?: context.getString(R.string.group_unknown_error))
-                                                // 删除占位消息
-                                                chatService.updateConversationState(currentConvId) { conv ->
-                                                    conv.copy(
-                                                        messageNodes = conv.messageNodes.filter { it.id != placeholderNode.id },
-                                                        speakerMap = conv.speakerMap - placeholderNode.id,
-                                                    )
-                                                }
-                                                delay(2000)
-                                            }
-                                        }
-
-                                        // ====== 3. 自动接话 ======
-                                        if (gc.autoModeDelay > 0 && isActive) {
-                                            queueStatus = context.getString(R.string.group_waiting_auto, gc.autoModeDelay)
-                                            delay(gc.autoModeDelay * 1000L)
-                                            if (isActive) {
-                                                // 解锁输入：用户发消息即打断自动接话（对齐酒馆打字即停）
-                                                isGenerating = false
-                                                // 用最后一条 AI 回复作为输入触发下一轮
-                                                val freshConv = chatService.getConversationFlow(currentConvId).value
-                                                val lastAsstMsg = freshConv.messageNodes.lastOrNull { it.role == MessageRole.ASSISTANT }
-                                                val autoText = lastAsstMsg?.let { messageText(it) } ?: ""
-                                                if (autoText.isNotBlank()) {
-                                                    // 自动触发下一轮
-                                                    runAutoChat(
-                                                        convId = currentConvId,
-                                                        gc = gc,
-                                                        members = members,
-                                                        enabledMembers = enabledMembers,
-                                                        chatService = chatService,
-                                                        settingsStore = settingsStore,
-                                                        settings = settings,
-                                                        isCurrent = { myEpoch == generationEpoch },
-                                                        onSpeakerStart = { name, round, total ->
-                                                            queueStatus = if (total <= 0) {
-                                                                context.getString(R.string.group_auto_typing_round, name, round)
-                                                            } else {
-                                                                context.getString(R.string.group_auto_typing_progress, name, round, total)
-                                                            }
-                                                            queueMembers = listOf(name)
-                                                        },
-                                                        onWaiting = {
-                                                            queueStatus = context.getString(R.string.group_waiting_auto, gc.autoModeDelay)
-                                                            queueMembers = emptyList()
-                                                        },
-                                                        onEmptyReply = { name ->
-                                                            queueStatus = context.getString(R.string.group_empty_reply, name)
-                                                        },
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    } catch (e: kotlinx.coroutines.CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        e.printStackTrace()
-                                    } finally {
-                                        // 只有当前代次才负责收尾，旧任务被新消息打断时不碰状态
-                                        if (myEpoch == generationEpoch) {
-                                            // 持久化群聊会话
-                                            val finalConv = chatService.getConversationFlow(currentConvId).value
-                                            chatService.saveConversation(currentConvId, finalConv)
-                                            isGenerating = false
-                                            queueStatus = ""
-                                            queueMembers = emptyList()
-                                        }
-                                    }
+                                    launchGeneration { replyToUser(text, UIMessage(role = MessageRole.USER, parts = inputContents)) }
                                 }
                             },
                             onLongSendClick = {
-                                chatService.sendMessage(currentConvId, inputState.getContents(), answer = false)
+                                val contents = inputState.getContents()
                                 inputState.clearInput()
+                                launchGeneration { chatService.sendMessage(currentConvId, contents, answer = false) }
                             },
                             onMoreClick = {},
                             modifier = Modifier.weight(1f),
@@ -697,7 +532,7 @@ fun GroupChatPage(groupId: String) {
             contentPadding = PaddingValues(bottom = 8.dp),
         ) {
             itemsIndexed(messageNodes, key = { _, n -> n.id }) { index, node ->
-                val speakerId = speakerMap[node.id]
+                val speakerId = speakerMap[node.id] ?: preview?.takeIf { it.first.id == node.id }?.second
                 val speaker = members.find { it.id == speakerId }
                 if (speaker != null && node.role != MessageRole.USER) {
                     Row(
@@ -717,60 +552,36 @@ fun GroupChatPage(groupId: String) {
                     node = node,
                     assistant = speaker ?: members.firstOrNull(),
                     model = null,
-                    loading = (isGenerating || queueStatus.contains("正在") || queueStatus.contains("typing", ignoreCase = true)) && index >= messageNodes.lastIndex - 2,
+                    loading = isGenerating && index >= messageNodes.lastIndex - 2,
                     lastMessage = index == messageNodes.lastIndex,
                     onRegenerate = {
-                        val target = node.messages[node.selectIndex]
-                        val sid = speakerMap[node.id]
-                        val sp = sid?.let { id -> members.find { it.id == id } }
-                        if (sp == null) {
-                            chatService.regenerateAtMessage(currentConvId, target)
-                        } else {
-                            generationJob?.cancel()
-                            val myEpoch = generationEpoch + 1
-                            generationEpoch = myEpoch
-                            isGenerating = true
-                            generationJob = scope.launch {
-                                try {
-                                    regenerateGroupMessage(
-                                        convId = currentConvId,
-                                        targetNodeId = node.id,
-                                        speaker = sp,
-                                        gc = gc,
-                                        members = members,
-                                        chatService = chatService,
-                                        settings = settings,
-                                        onSpeakerStart = { name ->
-                                            queueStatus = context.getString(R.string.group_regenerating, name)
-                                            queueMembers = listOf(name)
-                                        },
-                                    )
-                                } finally {
-                                    if (myEpoch == generationEpoch) {
-                                        chatService.saveConversation(
-                                            currentConvId,
-                                            chatService.getConversationFlow(currentConvId).value,
-                                        )
-                                        isGenerating = false
-                                        queueStatus = ""
-                                        queueMembers = emptyList()
-                                    }
-                                }
+                        launchGeneration {
+                            if (node.role == MessageRole.USER && live().messageNodes.lastOrNull() == node) {
+                                replyToUser(messageText(node))
+                            } else {
+                                turns.regenerate(
+                                    clicked = node,
+                                    generate = { turn, prefix ->
+                                        queueStatus = resources.getString(R.string.group_regenerating, turn.speaker.name)
+                                        chatService.generateGroupReply(turn, prefix, input = null, regenerate = true)
+                                    },
+                                    commit = { originalId, reply ->
+                                        // 服务按选中消息 ID 追加分支，保存失败只回滚该分支。
+                                        checkNotNull(chatService.editMessage(currentConvId, originalId, reply.parts)) { "无法保存回复" }
+                                    },
+                                )
                             }
                         }
                     },
                     onEdit = {
                         val msg = node.messages[node.selectIndex]
-                        inputState.setContents(msg.parts)
-                        inputState.editingMessage = msg.id
+                        inputState.beginEdit(msg)
                     },
-                    onDelete = { scope.launch { chatService.deleteMessage(currentConvId, node.messages.first().id) } },
+                    onDelete = { launchGeneration { chatService.deleteMessage(currentConvId, node.currentMessage) } },
                     onShare = {},
                     onUpdate = { newNode ->
-                        chatService.updateConversationState(currentConvId) { conv ->
-                            conv.copy(
-                                messageNodes = conv.messageNodes.map { if (it.id == newNode.id) newNode else it }
-                            )
+                        launchGeneration {
+                            chatService.selectMessageNode(currentConvId, newNode.id, newNode.selectIndex, newNode.currentMessage.id)
                         }
                     },
                     onFork = {
@@ -779,7 +590,9 @@ fun GroupChatPage(groupId: String) {
                             me.rerere.rikkahub.utils.navigateToChatPage(navController, chatId = fork.id)
                         }
                     },
-                    onImpersonate = { inputState.setMessageText(messageText(node)) },
+                    onImpersonate = if (inputState.isEditing()) null else { ->
+                        inputState.draftWriter()?.invoke(messageText(node))
+                    },
                     onTranslate = { msg, locale -> chatService.translateMessage(currentConvId, msg, locale) },
                     onClearTranslation = { chatService.clearTranslationField(currentConvId, it.id) },
                 )
@@ -789,7 +602,7 @@ fun GroupChatPage(groupId: String) {
 
     // —— 群聊设置对话框 ——
     if (showSettings) {
-        ModalBottomSheet(
+        LiquidGlassModalBottomSheet(
             onDismissRequest = { showSettings = false },
         ) {
             ScrollableColumn(
@@ -834,10 +647,10 @@ fun GroupChatPage(groupId: String) {
                     // 激活策略
                     CardGroup(title = { Text(stringResource(R.string.group_activation_strategy)) }) {
                         listOf(
-                            GroupActivationStrategy.NATURAL to context.getString(R.string.group_mode_natural),
-                            GroupActivationStrategy.LIST to context.getString(R.string.group_mode_list),
-                            GroupActivationStrategy.MANUAL to context.getString(R.string.group_mode_manual),
-                            GroupActivationStrategy.POOLED to context.getString(R.string.group_mode_pooled),
+                            GroupActivationStrategy.NATURAL to resources.getString(R.string.group_mode_natural),
+                            GroupActivationStrategy.LIST to resources.getString(R.string.group_mode_list),
+                            GroupActivationStrategy.MANUAL to resources.getString(R.string.group_mode_manual),
+                            GroupActivationStrategy.POOLED to resources.getString(R.string.group_mode_pooled),
                         ).forEach { (strategy, label) ->
                             item(
                                 onClick = {
@@ -871,9 +684,9 @@ fun GroupChatPage(groupId: String) {
                     // 生成模式
                     CardGroup(title = { Text(stringResource(R.string.group_generation_mode)) }) {
                         listOf(
-                            GroupGenerationMode.SWAP to context.getString(R.string.group_gen_swap),
-                            GroupGenerationMode.APPEND to context.getString(R.string.group_gen_append),
-                            GroupGenerationMode.APPEND_DISABLED to context.getString(R.string.group_gen_append_disabled),
+                            GroupGenerationMode.SWAP to resources.getString(R.string.group_gen_swap),
+                            GroupGenerationMode.APPEND to resources.getString(R.string.group_gen_append),
+                            GroupGenerationMode.APPEND_DISABLED to resources.getString(R.string.group_gen_append_disabled),
                         ).forEach { (mode, label) ->
                             item(
                                 onClick = {
@@ -1005,10 +818,13 @@ fun GroupChatPage(groupId: String) {
                                         checked = isEnabled,
                                         onCheckedChange = { v ->
                                             scope.launch {
-                                            settingsStore.update { s ->
-                                                val newDisabled = if (v) gc.disabledMemberIds - m.id else gc.disabledMemberIds + m.id
-                                                s.copy(groupChats = s.groupChats.map { if (it.id == gcId) it.copy(disabledMemberIds = newDisabled) else it })
-                                            }
+                                                settingsStore.update { s ->
+                                                    s.copy(groupChats = s.groupChats.map { group ->
+                                                        if (group.id != gcId) return@map group
+                                                        val muted = group.disabledMemberIds.filterNot { it == m.id }
+                                                        group.copy(disabledMemberIds = if (v) muted else muted + m.id)
+                                                    })
+                                                }
                                             }
                                         }
                                     )
@@ -1072,11 +888,7 @@ fun GroupChatPage(groupId: String) {
                             // 先等 cancelled 的生成任务在 finally 里保存完，再删会话
                             generationJob?.cancel()
                             generationJob?.join()
-                            gc.conversationId?.let { conversationId ->
-                                conversationRepository.getConversationById(conversationId)?.let {
-                                    conversationRepository.deleteConversation(it)
-                                }
-                            }
+                            if (!chatService.deleteConversation(live())) return@launch
                             settingsStore.update { current ->
                                 current.copy(groupChats = current.groupChats.filterNot { it.id == gcId })
                             }
@@ -1106,135 +918,4 @@ private fun ScrollableColumn(
         verticalArrangement = verticalArrangement,
         content = content,
     )
-}
-
-private suspend fun runAutoChat(
-    convId: Uuid,
-    gc: GroupChat,
-    members: List<Assistant>,
-    enabledMembers: List<Assistant>,
-    chatService: ChatService,
-    settingsStore: SettingsStore,
-    settings: me.rerere.rikkahub.data.datastore.Settings,
-    isCurrent: () -> Boolean,
-    onSpeakerStart: (name: String, round: Int, total: Int) -> Unit,
-    onWaiting: () -> Unit,
-    onEmptyReply: (name: String) -> Unit,
-) {
-    val autoDelay = gc.autoModeDelay
-    if (autoDelay <= 0) return
-
-    // 对齐酒馆：每轮一批；用户发消息（代次变化）即打断，另有固定轮数上限防止无限接话
-    val maxAutoRounds = if (gc.autoChatRounds <= 0) Int.MAX_VALUE else gc.autoChatRounds.coerceAtLeast(1)
-    var round = 0
-    while (isCurrent() && round < maxAutoRounds) {
-        round++
-        val conv = chatService.getConversationFlow(convId).value
-        val lastSpeakerId = conv.messageNodes.lastOrNull()?.let { conv.speakerMap[it.id] }
-
-        // 以最后一条AI回复作为triggerText供选人匹配
-        val lastText = conv.messageNodes.lastOrNull()?.let { messageText(it) } ?: ""
-        if (lastText.isBlank()) break
-
-        // 选人
-        val picked = GroupSpeakerSelector.pick(
-            strategy = gc.activationStrategy,
-            members = members,
-            enabledMembers = enabledMembers,
-            userInput = lastText,
-            lastSpeakerId = lastSpeakerId,
-            speakerHistory = getSpeakerHistory(conv.messageNodes, conv.speakerMap),
-            allowSelfResponses = gc.allowSelfResponses,
-            isUserInput = false,
-        )
-        if (picked.isEmpty()) break
-
-        var generatedCount = 0
-        for ((idx, sid) in picked.withIndex()) {
-            if (!isCurrent()) return
-            val speaker = members.find { it.id == sid } ?: continue
-            onSpeakerStart(speaker.name, round, maxAutoRounds)
-
-            val placeholderNode = UIMessage.assistant("").toMessageNode()
-            chatService.updateConversationState(convId) { c ->
-                c.copy(
-                    messageNodes = c.messageNodes + placeholderNode,
-                    speakerMap = c.speakerMap + (placeholderNode.id to sid),
-                )
-            }
-
-            val effectiveSpeaker = buildGenerationSpeaker(gc, members, speaker)
-
-            val currentConv = chatService.getConversationFlow(convId).value
-            val historyNodes = currentConv.messageNodes.dropLast(1)
-            val history = buildHistoryWithNames(historyNodes, currentConv.speakerMap, members)
-            // 自动接话模式下以最后一条AI回复作为prompt
-            val prompt = history.lastOrNull()?.let { it.toText() } ?: lastText
-            val historyWithoutLast = history.dropLast(1)
-
-            try {
-                val response = chatService.generateForAssistant(
-                    assistant = effectiveSpeaker,
-                    settings = settings,
-                    prompt = prompt,
-                    history = historyWithoutLast,
-                    conversationId = convId,
-                    onChunk = { partialText, parts ->
-                        chatService.updateConversationState(convId) { c ->
-                            val nodes = c.messageNodes.toMutableList()
-                            val i2 = nodes.indexOfLast { it.id == placeholderNode.id }
-                            if (i2 >= 0) {
-                                val updatedMsg = if (parts != null) {
-                                    UIMessage(
-                                        role = me.rerere.ai.core.MessageRole.ASSISTANT,
-                                        parts = parts,
-                                    )
-                                } else {
-                                    UIMessage.assistant(partialText)
-                                }
-                                nodes[i2] = MessageNode(id = placeholderNode.id, messages = listOf(updatedMsg))
-                            }
-                            c.copy(messageNodes = nodes)
-                        }
-                    },
-                )
-                if (response.isBlank()) {
-                    // 空回复：删除占位并提示，不计入已生成
-                    chatService.updateConversationState(convId) { c ->
-                        c.copy(
-                            messageNodes = c.messageNodes.filter { it.id != placeholderNode.id },
-                            speakerMap = c.speakerMap - placeholderNode.id,
-                        )
-                    }
-                    onEmptyReply(speaker.name)
-                    kotlinx.coroutines.delay(1200)
-                } else {
-                    generatedCount++
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                // 用户打断：清理占位消息后向上抛出
-                chatService.updateConversationState(convId) { c ->
-                    c.copy(
-                        messageNodes = c.messageNodes.filter { it.id != placeholderNode.id },
-                        speakerMap = c.speakerMap - placeholderNode.id,
-                    )
-                }
-                throw e
-            } catch (e: Exception) {
-                chatService.updateConversationState(convId) { c ->
-                    c.copy(
-                        messageNodes = c.messageNodes.filter { it.id != placeholderNode.id },
-                        speakerMap = c.speakerMap - placeholderNode.id,
-                    )
-                }
-            }
-        }
-
-        if (generatedCount == 0) break
-
-        if (round < maxAutoRounds) {
-            onWaiting()
-            kotlinx.coroutines.delay(autoDelay * 1000L)
-        }
-    }
 }

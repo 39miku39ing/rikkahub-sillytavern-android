@@ -26,6 +26,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.data.skills.SkillMetadata
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.selectPrompts
 import me.rerere.rikkahub.ui.components.ai.ExtensionEmptyState
 import me.rerere.rikkahub.ui.components.ai.LorebooksContent
 import me.rerere.rikkahub.ui.components.ai.ModeInjectionsContent
@@ -68,6 +69,9 @@ fun ExtensionSelector(
         onToggleConversationModeInjection != null && onToggleConversationLorebook != null
     val boundModeInjectionIds = if (byConversation) conversationModeInjectionIds else assistant.modeInjectionIds
     val boundLorebookIds = if (byConversation) conversationLorebookIds else assistant.lorebookIds
+    val embeddedBook = settings.selectPrompts(
+        assistant, conversationModeInjectionIds.takeIf { byConversation }, conversationLorebookIds.takeIf { byConversation },
+    ).embeddedBook
     val skillManager: SkillManager = koinInject()
     var skills by remember { mutableStateOf<List<SkillMetadata>>(emptyList()) }
 
@@ -151,8 +155,9 @@ fun ExtensionSelector(
                 }
 
                 ExtensionTab.LOREBOOKS -> {
-                    if (settings.lorebooks.isNotEmpty()) {
+                    if (settings.lorebooks.isNotEmpty() || embeddedBook != null) {
                         LorebooksContent(
+                            embeddedBook = embeddedBook,
                             lorebooks = settings.lorebooks,
                             selectedIds = boundLorebookIds,
                             onToggle = { id, checked ->

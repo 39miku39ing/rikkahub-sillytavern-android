@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.theme
 import android.os.Build
 import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
@@ -16,6 +17,8 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
@@ -30,6 +33,8 @@ import me.rerere.rikkahub.utils.getActivity
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Shapes
 import androidx.compose.ui.unit.dp
+import dev.chrisbanes.haze.HazePerformanceMode
+import dev.chrisbanes.haze.LocalHazePerformanceMode
 
 private val ExtendLightColors = lightExtendColors()
 private val ExtendDarkColors = darkExtendColors()
@@ -37,12 +42,43 @@ val LocalExtendColors = compositionLocalOf { ExtendLightColors }
 
 val LocalDarkMode = compositionLocalOf { false }
 
+private const val MIN_TEXT_CONTRAST = 4.5f
+private val DarkInk = Color(0xFF1C1C1E)
+
+internal val LocalChatBackground = compositionLocalOf<Color?> { null }
+
+// WCAG relative luminance; compare the visible foreground after alpha blending.
+internal fun Color.contrastOn(background: Color): Float {
+    val fg = compositeOver(background).luminance()
+    val bg = background.luminance()
+    return (maxOf(fg, bg) + 0.05f) / (minOf(fg, bg) + 0.05f)
+}
+
+private fun Color.contrastingForeground(): Color =
+    if (Color.White.contrastOn(this) > Color.Black.contrastOn(this)) Color.White else Color.Black
+
+internal fun Color.readableText(background: Color): Color = when {
+    contrastOn(background) >= MIN_TEXT_CONTRAST -> this
+    DarkInk.contrastOn(background) >= MIN_TEXT_CONTRAST -> DarkInk
+    else -> background.contrastingForeground()
+}
+
+internal fun Color.readableText(dark: Boolean): Color {
+    val luma = red * .299f + green * .587f + blue * .114f
+    return when {
+        dark && luma < .5f -> Color.White
+        !dark && luma > .72f -> DarkInk
+        else -> this
+    }
+}
+
 val LocalMaterialMode = compositionLocalOf { DisplayMaterialMode.FOLLOW_THEME }
 
 // 设置页背景图生效时置位，页面可据此让自身底色透明以露出背景图
 val LocalSettingsBackdropActive = compositionLocalOf { false }
 
 const val LIQUID_GLASS_THEME_ID = "liquid_glass"
+internal val LocalClassicGlass = compositionLocalOf { false }
 
 private val AMOLED_DARK_BACKGROUND = Color(0xFF000000)
 
@@ -59,41 +95,71 @@ enum class ColorMode {
     DARK
 }
 
+internal fun resolveDarkTheme(
+    colorMode: ColorMode,
+    systemDark: Boolean,
+    isChatRoute: Boolean,
+    chatBg: Color?,
+): Boolean = when (colorMode) {
+    ColorMode.LIGHT -> false
+    ColorMode.DARK -> true
+    ColorMode.SYSTEM -> if (isChatRoute && chatBg != null && chatBg.alpha > 0f) {
+        0.299f * chatBg.red + 0.587f * chatBg.green + 0.114f * chatBg.blue < 0.5f
+    } else {
+        systemDark
+    }
+}
+
+// Chat text also uses onSurface (e.g. transparent assistant bubbles). Keep the
+// manual palette intact and reject only a conflicting backdrop for this frame.
+internal fun resolveChatBackground(
+    colorMode: ColorMode,
+    chatBg: Color?,
+    background: Color,
+    onBackground: Color,
+    onSurface: Color,
+): Color {
+    val base = background.copy(alpha = 1f)
+    val visible = chatBg?.compositeOver(base) ?: return base
+    if (colorMode == ColorMode.SYSTEM) return visible
+    return if (onBackground.contrastOn(visible) >= MIN_TEXT_CONTRAST &&
+        onSurface.contrastOn(visible) >= MIN_TEXT_CONTRAST
+    ) visible else base
+}
+
 @Composable
 fun RikkahubTheme(
     colorMode: ColorMode = rememberCurrentColorMode(),
+    isChatRoute: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val settings by rememberUserSettingsState()
 
-    val systemDark = when (colorMode) {
-        ColorMode.SYSTEM -> isSystemInDarkTheme()
-        ColorMode.LIGHT -> false
-        ColorMode.DARK -> true
-    }
-    // 聊天外观自定义了聊天背景色时，全局深浅色跟随主题背景亮度，
-    // 避免系统暗黑模式下顶栏/抽屉/菜单是深色而聊天区是浅色主题的错乱
     val chatBg = settings.displaySetting.chatBackgroundColor?.toComposeColor()
-    val darkTheme = if (chatBg != null) {
-        val luminance = 0.299f * chatBg.red + 0.587f * chatBg.green + 0.114f * chatBg.blue
-        luminance < 0.5f
-    } else {
-        systemDark
-    }
+    val darkTheme = resolveDarkTheme(
+        colorMode = colorMode,
+        systemDark = isSystemInDarkTheme(),
+        isChatRoute = isChatRoute,
+        chatBg = chatBg,
+    )
     val amoledDarkMode by rememberAmoledDarkMode()
 
-    val materialMode = when (settings.displaySetting.materialMode) {
-        DisplayMaterialMode.FOLLOW_THEME ->
-            if (settings.themeId == LIQUID_GLASS_THEME_ID) DisplayMaterialMode.GLASS
-            else DisplayMaterialMode.FLAT
+    val materialMode = settings.resolvedMaterialMode()
+    val classicGlass = materialMode.isGlass && settings.displaySetting.glassStyle == me.rerere.rikkahub.data.datastore.GlassStylePreference.CLASSIC
 
-        else -> settings.displaySetting.materialMode
-    }
+    // 液态玻璃模式将壁纸动态取色开关独立为 liquidGlassFollowWallpaper（默认关闭以防动态取色冲淡通透质感），
+    // 关闭动态取色后仍完整尊重用户所选 themeId（默认对应 iOS 晴空蓝 LiquidGlassThemePreset）。
+    val useDynamicColor = settings.dynamicPalette
 
     val colorScheme = when {
-        settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+        useDynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             val context = LocalContext.current
             if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        }
+        materialMode.isGlass -> {
+            val theme = findThemeById(settings.themeId, settings.customThemes)
+                ?: findPresetTheme(LIQUID_GLASS_THEME_ID)
+            theme.getColorScheme(dark = darkTheme)
         }
         else -> {
             val theme = findThemeById(settings.themeId, settings.customThemes)
@@ -124,6 +190,10 @@ fun RikkahubTheme(
     // 聊天外观自定义覆盖层：在 dynamicColor/themeId 色板之上最后 copy() 覆盖
     val finalColorScheme = remember(
         colorSchemeConverted,
+        darkTheme,
+        isChatRoute,
+        colorMode,
+        chatBg,
         settings.displaySetting.primaryColor,
         settings.displaySetting.globalTextColor,
     ) {
@@ -138,15 +208,21 @@ fun RikkahubTheme(
             )
         }
         settings.displaySetting.globalTextColor?.let { gtc ->
-            val textColor = gtc.toComposeColor()
+            val textColor = gtc.toComposeColor().readableText(darkTheme)
+            val guardChat = isChatRoute && colorMode != ColorMode.SYSTEM && chatBg != null && chatBg.alpha > 0f
             scheme = scheme.copy(
-                onBackground = textColor,
-                onSurface = textColor,
-                onSurfaceVariant = textColor,
+                onBackground = if (guardChat) textColor.readableText(scheme.background) else textColor,
+                onSurface = if (guardChat) textColor.readableText(scheme.surface) else textColor,
+                onSurfaceVariant = if (guardChat) textColor.readableText(scheme.surfaceVariant) else textColor,
             )
         }
         scheme
     }
+
+    // The chat can already be composing before the navigation stack publishes its top route.
+    val chatBackground = resolveChatBackground(
+        colorMode, chatBg, finalColorScheme.background, finalColorScheme.onBackground, finalColorScheme.onSurface,
+    )
 
     // 更新状态栏图标颜色
     val view = LocalView.current
@@ -170,34 +246,69 @@ fun RikkahubTheme(
         }
     }
 
-    CompositionLocalProvider(
-        LocalDarkMode provides darkTheme,
-        LocalExtendColors provides extendColors,
-        LocalMaterialMode provides materialMode,
-        LocalDisplaySettings provides settings.displaySetting,
-        LocalOverscrollFactory provides null,
+    val glassOptics = remember(
+        classicGlass,
+        settings.displaySetting.glassFrost,
+        settings.displaySetting.glassBend,
+        settings.displaySetting.glassShine,
+        settings.displaySetting.glassPrism,
     ) {
-        MaterialExpressiveTheme(
-            colorScheme = finalColorScheme,
-            typography = Typography,
-            // 必须显式给一套 Shapes。
-            //
-            // MaterialExpressiveTheme 的默认形状是给「表达性」场景设计的：
-            // 按钮是全圆角胶囊、卡片 28dp。放在这个以信息密度为主的聊天
-            // 界面里，观感是「每个按钮都鼓成了药丸」，暗色下尤其明显——
-            // 深色背景把圆角的边缘衬得更突出，视觉上像是画错了。
-            //
-            // 这里换成一组克制的值：按钮保留 8dp 的中等圆角（既有可点按
-            // 的暗示，又不至于糊成一团），卡片 12dp，大容器 16dp。
-            // 层级关系（小 < 中 < 大）保持不变，Material 的语义才成立。
-            shapes = Shapes(
+        LiquidGlassOptics(
+            frost = settings.displaySetting.glassFrost * if (classicGlass) 0.35f else 1f,
+            bend = settings.displaySetting.glassBend * if (classicGlass) 1.35f else 1f,
+            shine = settings.displaySetting.glassShine * if (classicGlass) 1.3f else 1f,
+            prism = settings.displaySetting.glassPrism,
+        )
+    }
+
+    val themeShapes = remember(materialMode) {
+        if (materialMode.isGlass) {
+            Shapes(
+                extraSmall = RoundedCornerShape(10.dp),
+                small = RoundedCornerShape(14.dp),
+                medium = RoundedCornerShape(18.dp),
+                large = RoundedCornerShape(24.dp),
+                extraLarge = RoundedCornerShape(28.dp),
+            )
+        } else {
+            Shapes(
                 extraSmall = RoundedCornerShape(4.dp),
                 small = RoundedCornerShape(6.dp),
                 medium = RoundedCornerShape(8.dp),
                 large = RoundedCornerShape(12.dp),
                 extraLarge = RoundedCornerShape(16.dp),
-            ),
-            content = content,
+            )
+        }
+    }
+
+    val appTypography = if (settings.displaySetting.applyChatFontToGlobalUi) {
+        val resolvedFont = rememberChatFontFamily(settings.displaySetting)
+        remember(resolvedFont) { buildAppTypography(resolvedFont) }
+    } else {
+        Typography
+    }
+
+    CompositionLocalProvider(
+        LocalDarkMode provides darkTheme,
+        LocalChatBackground provides chatBackground,
+        LocalExtendColors provides extendColors,
+        LocalMaterialMode provides materialMode,
+        LocalLiquidGlassOptics provides glassOptics,
+        LocalDisplaySettings provides settings.displaySetting,
+        LocalClassicGlass provides classicGlass,
+        LocalHazePerformanceMode provides if (classicGlass) HazePerformanceMode.Quality else HazePerformanceMode.Balanced,
+        LocalOverscrollFactory provides null,
+    ) {
+        MaterialExpressiveTheme(
+            colorScheme = finalColorScheme,
+            typography = appTypography,
+            shapes = themeShapes,
+            content = {
+                CompositionLocalProvider(
+                    LocalContentColor provides finalColorScheme.onBackground,
+                    content = content,
+                )
+            },
             motionScheme = MotionScheme.expressive()
         )
     }

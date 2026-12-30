@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.ui.components.message
 
-import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -14,7 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Card
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
@@ -22,7 +21,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -30,9 +28,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
+import me.rerere.rikkahub.utils.launchFileAction
+import me.rerere.rikkahub.utils.shareFile
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import me.rerere.rikkahub.utils.OpenFileResult
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.JsonObject
@@ -47,7 +46,6 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.workspace.WorkspaceStorageArea
 import org.koin.compose.koinInject
-import java.io.File
 
 private const val DEFAULT_VISIBLE_COUNT = 3
 private val WORKSPACE_FILE_TOOL_NAMES = setOf("workspace_write_file", "workspace_edit_file")
@@ -70,7 +68,6 @@ internal fun EditedFilesList(
     if (editedFiles.isEmpty()) return
 
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val workspaceRepository: WorkspaceRepository = koinInject()
 
     var selectedPath by remember { mutableStateOf<String?>(null) }
@@ -83,16 +80,15 @@ internal fun EditedFilesList(
     ) { uri ->
         val path = selectedPath.also { selectedPath = null } ?: return@rememberLauncherForActivityResult
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            runCatching {
-                // 个别 ROM 的 SAF 会在打开时才创建文件，失败要进 runCatching 而不是闪退
-                val outputStream = withContext(Dispatchers.IO) { context.contentResolver.openOutputStream(uri) }
-                    ?: return@runCatching
+        context.launchFileAction {
+            withContext(Dispatchers.IO) {
                 val (area, relativePath) = resolveWorkspacePath(path)
-                outputStream.use { output ->
+                val stream = context.contentResolver.openOutputStream(uri) ?: error("无法打开目标文件")
+                stream.use { output ->
                     workspaceRepository.exportFile(workspaceId, area, relativePath, output)
                 }
             }
+            OpenFileResult.Launched
         }
     }
 
@@ -126,7 +122,7 @@ internal fun EditedFilesList(
     if (selectedPath != null) {
         val path = selectedPath!!
         val fileName = remember(path) { path.substringAfterLast('/') }
-        ModalBottomSheet(
+        LiquidGlassModalBottomSheet(
             onDismissRequest = { selectedPath = null },
             sheetState = rememberBottomSheetState(
                 initialValue = SheetValue.Hidden,
@@ -174,26 +170,9 @@ internal fun EditedFilesList(
                     onClick = {
                         val p = selectedPath ?: return@Card
                         selectedPath = null
-                        scope.launch {
-                            runCatching {
-                                val (area, relativePath) = resolveWorkspacePath(p)
-                                val dir = File(context.cacheDir, "workspace_share").apply { mkdirs() }
-                                val file = File(dir, p.substringAfterLast('/'))
-                                file.outputStream().use { output ->
-                                    workspaceRepository.exportFile(workspaceId, area, relativePath, output)
-                                }
-                                val uri = FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    file,
-                                )
-                                val intent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "application/octet-stream"
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(Intent.createChooser(intent, null))
-                            }
+                        context.launchFileAction {
+                            val (area, relativePath) = resolveWorkspacePath(p)
+                            context.shareFile(workspaceRepository.resolveFile(workspaceId, area, relativePath))
                         }
                     },
                     shape = MaterialTheme.shapes.medium,

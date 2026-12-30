@@ -17,7 +17,17 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import android.util.Base64
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.util.zip.Inflater
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.rikkahub.utils.l10n
 
 /**
@@ -294,84 +304,322 @@ object ImageUtils {
         }.getOrNull()
     }
 
+    private const val MAX_PNG_SCAN_BYTES = 64L * 1024 * 1024
+    private const val MAX_PNG_TEXT_CHUNK_BYTES = 16 * 1024 * 1024
+    private const val MAX_PNG_INFLATE_BYTES = 16 * 1024 * 1024
+    private val lenientPngCardJson = Json {
+        isLenient = true
+        ignoreUnknownKeys = true
+    }
+    private val PNG_SIGNATURE = byteArrayOf(
+        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+    )
+
     /**
-     * 从 PNG 字节流中手动查找 "chara" / "Chara" tEXt chunk 并提取 base64 数据
-     *
-     * PNG chunk 结构: [length:4BE][type:4][data:length][CRC:4]
-     * tEXt chunk data: [keyword:Latin1\0][text:Latin1]
-     * SillyTavern 使用 keyword="chara", text=base64(JSON)
-     *
-     * 参考 SillyTavern: public/scripts/characters.js → getPngCharacterCard()
+     * 流式从 PNG [Uri] 中提取酒馆角色卡 JSON 文本（不将整张大图像素读入内存）：
+     * - 支持 `tEXt`、`zTXt`（有界 zlib 解压）与 `iTXt`（压缩/非压缩）；
+     * - 优先级对齐 SillyTavern 上游：`ccv3` 优先于 `chara`（且仅在候选确为合法 JSON 对象时生效）；
+     * - 兼容 V1（无 `spec` 字段）、V2、V3 角色卡，以及标准/URL-safe/缺 padding Base64 与 UTF-8 BOM；
+     * - 严格有界：总扫描 ≤64MiB、单文本块 ≤16MiB、累计解压字节 ≤16MiB（失败不回退），杜绝畸形 chunk 负长度越界/死循环与 OOM。
      */
-    fun getTavernCharacterMeta(context: Context, uri: Uri): Result<String> = runCatching {
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: error(l10n("无法读取图片文件", "Unable to read image file"))
-        getTavernCharacterMetaFromBytes(bytes).getOrThrow()
+    fun extractTavernCharacterJson(context: Context, uri: Uri): Result<String> = runCatching {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            extractTavernCharacterJsonFromStream(stream).getOrThrow()
+        } ?: error(l10n("无法读取图片文件", "Unable to read image file"))
     }
 
-    /**
-     * 与 [getTavernCharacterMeta] 相同的解析逻辑，但直接作用于 PNG 字节数组
-     * 用于从网络下载的 PNG 数据（无 Uri 可读）
-     */
-    fun getTavernCharacterMetaFromBytes(bytes: ByteArray): Result<String> = runCatching {
-        // PNG 签名(8 bytes)后开始 chunk
-        var offset = 8
-        var charaResult: String? = null
-        while (offset + 8 <= bytes.size) {
-            val length = readInt32BE(bytes, offset)
-            val type = String(bytes, offset + 4, 4, StandardCharsets.US_ASCII)
-            val dataStart = offset + 8
-            val dataEnd = dataStart + length
-            if (dataEnd > bytes.size) break
+    /** 直接从 PNG 字节数组提取解码后的角色卡 JSON 文本（URL 下载等已有 ByteArray 场景）。 */
+    fun extractTavernCharacterJsonFromBytes(bytes: ByteArray): Result<String> =
+        extractTavernCharacterJsonFromStream(ByteArrayInputStream(bytes))
 
-            if (type == "tEXt" || type == "zTXt") {
-                // tEXt chunk data: keyword\0text
-                // 找 null 分隔符
-                val nullPos = bytes.copyOfRange(dataStart, dataEnd).indexOf(0.toByte())
-                if (nullPos >= 0) {
-                    val absNull = dataStart + nullPos
-                    val keyword = String(bytes, dataStart, nullPos, StandardCharsets.ISO_8859_1)
-                    if (keyword.equals("chara", ignoreCase = true) || keyword.equals("ccv3", ignoreCase = true)) {
-                        val rawText = String(bytes, absNull + 1, dataEnd - absNull - 1, StandardCharsets.ISO_8859_1)
-
-                        // 去掉 base64 前面的任何垃圾字节（SilveryTavern 也这样做）
-                        val cleanB64 = rawText.trim()
-                        val jsonBytes = Base64.decode(cleanB64, Base64.DEFAULT)
-                        val jsonStr = String(jsonBytes, StandardCharsets.UTF_8)
-
-                        // 找到第一个 { 跳过前导垃圾（兼容性保护）
-                        val braceStart = jsonStr.indexOf('{')
-                        if (braceStart >= 0 && jsonStr.contains("\"spec\"")) {
-                            // ccv3 优先，但如果已经找到 chara 且现在又找到 ccv3，覆盖
-                            // ccv3 在 chunk 顺序中通常在 chara 之后
-                            if (keyword.equals("ccv3", ignoreCase = true)) {
-                                return Result.success(cleanB64)
-                            }
-                            // chara 暂存，继续找 ccv3
-                            charaResult = cleanB64
-                        }
-                    }
-                }
-            }
-
-            // zTXt chunk data 是压缩的，跳过（后续可加 inflate 支持）
-            offset += 12 + length
+    /** 流式逐块读取 PNG 并直接返回解码后的 JSON 文本（纯 JVM 实现，便于单元测试）。 */
+    fun extractTavernCharacterJsonFromStream(rawInput: InputStream): Result<String> = runCatching {
+        val input = if (rawInput is BufferedInputStream) rawInput else BufferedInputStream(rawInput, 16 * 1024)
+        val header = ByteArray(8)
+        if (!readExact(input, header, 8) || !header.contentEquals(PNG_SIGNATURE)) {
+            error(l10n("不是有效的 PNG 图片文件", "Not a valid PNG image file"))
         }
 
-        // 没找到 ccv3，用 chara
-        if (charaResult != null) {
-            return Result.success(charaResult)
+        var scannedBytes = 8L
+        val remainingInflateBudget = intArrayOf(MAX_PNG_INFLATE_BYTES)
+        var charaFallbackJson: String? = null
+        val chunkHeader = ByteArray(8)
+
+        while (scannedBytes + 8L <= MAX_PNG_SCAN_BYTES) {
+            if (!readExact(input, chunkHeader, 8)) break
+            scannedBytes += 8L
+
+            val length = readUInt32BE(chunkHeader, 0)
+            val type = String(chunkHeader, 4, 4, StandardCharsets.US_ASCII)
+
+            // 拒绝非法/超大 chunk 长度，防止整数溢出变负或内存爆炸
+            if (length < 0L || length > Int.MAX_VALUE.toLong() || scannedBytes + length + 4L > MAX_PNG_SCAN_BYTES) {
+                break
+            }
+
+            if (type == "IEND") {
+                break
+            }
+
+            val isTextChunk = (type == "tEXt" || type == "zTXt" || type == "iTXt")
+            if (isTextChunk && length in 1L..MAX_PNG_TEXT_CHUNK_BYTES.toLong()) {
+                val chunkData = ByteArray(length.toInt())
+                if (!readExact(input, chunkData, chunkData.size)) break
+                scannedBytes += length
+                // 跳过 4 字节 CRC
+                if (!skipExact(input, 4L)) break
+                scannedBytes += 4L
+
+                // 解压前先过滤非 chara/ccv3 keyword，避免无关大文本块浪费解压预算
+                val keywordEnd = chunkData.indexOf(0.toByte())
+                if (keywordEnd <= 0) continue
+                val keyword = String(chunkData, 0, keywordEnd, StandardCharsets.ISO_8859_1)
+                val isCcv3 = keyword.equals("ccv3", ignoreCase = true)
+                val isChara = keyword.equals("chara", ignoreCase = true)
+                if (!isCcv3 && !isChara) continue
+
+                val rawPayload = runCatching {
+                    when (type) {
+                        "tEXt" -> parseTextChunkPayload(chunkData, keywordEnd)
+                        "zTXt" -> parseZtxtChunkPayload(chunkData, keywordEnd, remainingInflateBudget)
+                        "iTXt" -> parseItxtChunkPayload(chunkData, keywordEnd, remainingInflateBudget)
+                        else -> null
+                    }
+                }.getOrNull() ?: continue
+
+                val decodedJson = decodeCardPayloadToJson(rawPayload)
+                if (decodedJson != null) {
+                    if (isCcv3) {
+                        return Result.success(decodedJson)
+                    }
+                    if (charaFallbackJson == null) {
+                        charaFallbackJson = decodedJson
+                    }
+                }
+            } else {
+                // 非文本块（如 IDAT 图像数据）直接流式跳过，不分配任何像素内存
+                val skipTotal = length + 4L
+                if (!skipExact(input, skipTotal)) break
+                scannedBytes += skipTotal
+            }
+        }
+
+        if (charaFallbackJson != null) {
+            return Result.success(charaFallbackJson)
         }
 
         error(l10n("未找到有效的角色卡数据，请确认图片是酒馆角色卡PNG", "No valid character card data found. Make sure the image is a SillyTavern character card PNG."))
     }
 
-    /** 读取4字节大端整数（PNG chunk length） */
-    private fun readInt32BE(bytes: ByteArray, offset: Int): Int {
-        return ((bytes[offset].toInt() and 0xFF) shl 24) or
-               ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
-               ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
-               (bytes[offset + 3].toInt() and 0xFF)
+    /**
+     * 兼容旧调用方：从 PNG [Uri] 提取角色卡元数据并编码为标准 Base64 返回。
+     * 新代码请直接调用 [extractTavernCharacterJson] 避免无意义的二次 Base64 编解码。
+     */
+    fun getTavernCharacterMeta(context: Context, uri: Uri): Result<String> =
+        extractTavernCharacterJson(context, uri).map { json ->
+            java.util.Base64.getEncoder().encodeToString(json.toByteArray(StandardCharsets.UTF_8))
+        }
+
+    /** 兼容旧调用方：从 PNG 字节数组提取角色卡元数据并编码为标准 Base64 返回。 */
+    fun getTavernCharacterMetaFromBytes(bytes: ByteArray): Result<String> =
+        extractTavernCharacterJsonFromBytes(bytes).map { json ->
+            java.util.Base64.getEncoder().encodeToString(json.toByteArray(StandardCharsets.UTF_8))
+        }
+
+    private fun parseTextChunkPayload(data: ByteArray, nullIdx: Int): String? {
+        if (nullIdx >= data.size - 1) return null
+        return String(data, nullIdx + 1, data.size - nullIdx - 1, StandardCharsets.ISO_8859_1)
+    }
+
+    private fun parseZtxtChunkPayload(data: ByteArray, nullIdx: Int, remainingBudget: IntArray): String? {
+        if (nullIdx + 2 >= data.size) return null
+        val compressionMethod = data[nullIdx + 1].toInt() and 0xFF
+        if (compressionMethod != 0) return null // PNG 规范仅支持 deflate (0)
+        val inflated = inflateBounded(data, nullIdx + 2, data.size - (nullIdx + 2), remainingBudget) ?: return null
+        return String(inflated, StandardCharsets.ISO_8859_1)
+    }
+
+    /**
+     * 解析 PNG iTXt chunk:
+     * keyword \0 compressionFlag(1) compressionMethod(1) languageTag \0 translatedKeyword \0 text
+     */
+    private fun parseItxtChunkPayload(data: ByteArray, keyEnd: Int, remainingBudget: IntArray): String? {
+        if (keyEnd + 3 >= data.size) return null
+        val compressionFlag = data[keyEnd + 1].toInt() and 0xFF
+        val compressionMethod = data[keyEnd + 2].toInt() and 0xFF
+        var pos = keyEnd + 3
+        // 跳过 languageTag \0
+        while (pos < data.size && data[pos] != 0.toByte()) pos++
+        if (pos >= data.size) return null
+        pos++
+        // 跳过 translatedKeyword \0
+        while (pos < data.size && data[pos] != 0.toByte()) pos++
+        if (pos >= data.size) return null
+        pos++
+        if (pos >= data.size) return null
+
+        return if (compressionFlag == 1) {
+            if (compressionMethod != 0) return null
+            val inflated = inflateBounded(data, pos, data.size - pos, remainingBudget) ?: return null
+            String(inflated, StandardCharsets.UTF_8)
+        } else {
+            String(data, pos, data.size - pos, StandardCharsets.UTF_8)
+        }
+    }
+
+    /**
+     * 有界 zlib 解压：按实际产出字节立即扣减共享预算（失败不回退），仅在 `inflater.finished()` 后返回，
+     * 截断流/需字典/零产出未完成直接返回 null。
+     */
+    private fun inflateBounded(src: ByteArray, offset: Int, length: Int, remainingBudget: IntArray): ByteArray? {
+        if (length <= 0 || remainingBudget[0] <= 0) return null
+        val inflater = Inflater()
+        return try {
+            inflater.setInput(src, offset, length)
+            val out = ByteArrayOutputStream(minOf(length * 2, 64 * 1024))
+            val buf = ByteArray(8192)
+            while (!inflater.finished()) {
+                val n = inflater.inflate(buf)
+                if (n > 0) {
+                    if (n > remainingBudget[0]) {
+                        remainingBudget[0] = 0
+                        return null
+                    }
+                    remainingBudget[0] -= n
+                    out.write(buf, 0, n)
+                } else {
+                    if (!inflater.finished()) return null
+                }
+            }
+            if (inflater.finished()) out.toByteArray() else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            inflater.end()
+        }
+    }
+
+    /**
+     * 宽容解码酒馆角色卡文本块（支持标准 Base64、URL-safe Base64、缺 padding、换行空白、或直接明文 JSON）：
+     * 仅在解析为合法 JsonObject 且包含角色卡特征键时返回，避免损坏的 ccv3 抢占有效 chara。
+     */
+    internal fun decodeCardPayloadToJson(rawPayload: String): String? {
+        val trimmed = rawPayload.trim().removePrefix("\uFEFF")
+        if (trimmed.isEmpty()) return null
+
+        // 少数工具把明文 JSON 直接写入 iTXt/tEXt
+        if (trimmed.startsWith("{") && isValidCardJsonObject(trimmed)) {
+            return trimmed
+        }
+
+        val cleaned = buildString(trimmed.length) {
+            for (ch in trimmed) {
+                if (!ch.isWhitespace()) {
+                    when (ch) {
+                        '-' -> append('+')
+                        '_' -> append('/')
+                        else -> append(ch)
+                    }
+                }
+            }
+        }
+        if (cleaned.isEmpty()) return null
+
+        val mod = cleaned.length % 4
+        if (mod == 1) return null
+        val padded = when (mod) {
+            2 -> "$cleaned=="
+            3 -> "$cleaned="
+            else -> cleaned
+        }
+
+        val decodedBytes = runCatching {
+            java.util.Base64.getDecoder().decode(padded)
+        }.getOrNull() ?: return null
+
+        val jsonStr = String(decodedBytes, StandardCharsets.UTF_8).removePrefix("\uFEFF")
+        val braceStart = jsonStr.indexOf('{')
+        if (braceStart < 0) return null
+        val candidate = jsonStr.substring(braceStart).trimEnd()
+        return candidate.takeIf(::isValidCardJsonObject)
+    }
+
+    private fun isValidCardJsonObject(text: String): Boolean {
+        if (!text.startsWith("{")) return false
+        val obj = runCatching { lenientPngCardJson.parseToJsonElement(text) as? JsonObject }.getOrNull()
+            ?: return false
+
+        val rawSpec = obj["spec"]
+        val spec = when {
+            rawSpec == null || rawSpec is kotlinx.serialization.json.JsonNull -> null
+            rawSpec is kotlinx.serialization.json.JsonPrimitive && rawSpec.isString ->
+                rawSpec.content.trim().lowercase()
+            else -> return false
+        }
+        return selectCardFields(obj, spec) != null
+    }
+
+    /** 图片候选和最终解析必须选中同一层；文件名只能补全已有角色内容的卡。 */
+    internal fun selectCardFields(obj: JsonObject, spec: String?): JsonObject? {
+        fun hasText(value: JsonElement?): Boolean = value is JsonPrimitive && value.isString && value.content.isNotBlank()
+        fun hasBody(target: JsonObject): Boolean {
+            val keys = listOf("description", "first_mes", "personality", "scenario", "mes_example",
+                "system_prompt", "post_history_instructions")
+            if (keys.any { hasText(target[it]) }) return true
+            if ((target["alternate_greetings"] as? JsonArray)?.any(::hasText) == true) return true
+            val book = target["character_book"] as? JsonObject
+                ?: if (spec != "chara_card_v3") target["character_embdings"] as? JsonObject else null
+            val entries = when (val raw = book?.get("entries")) {
+                is JsonObject -> raw.values
+                is JsonArray -> raw
+                else -> return false
+            }
+            return entries.any { hasText((it as? JsonObject)?.get("content")) }
+        }
+        fun hasName(target: JsonObject) = hasText(target["name"]) || hasText(target["nickname"])
+        val nested = obj["data"] as? JsonObject
+        return when (spec) {
+            "chara_card_v2", "chara_card_v3" -> nested?.takeIf { hasName(it) || hasBody(it) }
+            "chara_card_v1", "chara_card" -> obj.takeIf(::hasBody) ?: nested?.takeIf(::hasBody)
+                ?: obj.takeIf(::hasName) ?: nested?.takeIf(::hasName)
+            null -> nested?.takeIf(::hasBody) ?: obj.takeIf(::hasBody)
+                ?: nested?.takeIf(::hasName) ?: obj.takeIf(::hasName)
+            else -> null
+        }
+    }
+
+    private fun readExact(input: InputStream, buf: ByteArray, count: Int): Boolean {
+        var readTotal = 0
+        while (readTotal < count) {
+            val n = input.read(buf, readTotal, count - readTotal)
+            if (n <= 0) return false
+            readTotal += n
+        }
+        return true
+    }
+
+    private fun skipExact(input: InputStream, count: Long): Boolean {
+        var remaining = count
+        val scratch = ByteArray(4096)
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                val n = input.read(scratch, 0, minOf(remaining, scratch.size.toLong()).toInt())
+                if (n <= 0) return false
+                remaining -= n
+            }
+        }
+        return true
+    }
+
+    /** 读取 4 字节无符号大端整数（PNG chunk length），避免高位为 1 时溢出成负数 */
+    private fun readUInt32BE(bytes: ByteArray, offset: Int): Long {
+        return ((bytes[offset].toLong() and 0xFFL) shl 24) or
+            ((bytes[offset + 1].toLong() and 0xFFL) shl 16) or
+            ((bytes[offset + 2].toLong() and 0xFFL) shl 8) or
+            (bytes[offset + 3].toLong() and 0xFFL)
     }
 
     data class ImageInfo(

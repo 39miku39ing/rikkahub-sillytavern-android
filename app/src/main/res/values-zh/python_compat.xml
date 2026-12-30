@@ -1,0 +1,3 @@
+<resources>
+    <string name="python_native_page_limit">此 Python 扩展不支持 16 KB 内存页，已在本机停用。请改用标准库或纯 Python 实现。</string>
+</resources>

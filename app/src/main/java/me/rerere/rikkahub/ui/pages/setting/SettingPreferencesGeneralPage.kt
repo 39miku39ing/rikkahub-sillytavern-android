@@ -61,7 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import me.rerere.rikkahub.ui.context.LocalSettings
 import kotlin.math.roundToInt
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.di.FORCE_HTTP1_PREFERENCE
@@ -108,7 +108,7 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
 
 @Composable
 internal fun SettingPreferencesGeneralContent(vm: SettingVM, contentPadding: PaddingValues) {
-    val settings by vm.settings.collectAsStateWithLifecycle()
+    val settings = LocalSettings.current
     var forceHttp1 by rememberSharedPreferenceBoolean(FORCE_HTTP1_PREFERENCE, false)
     var displaySetting by remember(settings) { mutableStateOf(settings.displaySetting) }
     var ttsPlaybackSpeed by remember(settings.defaultTTSPlaybackSpeed) {
@@ -328,7 +328,7 @@ internal fun SettingPreferencesGeneralContent(vm: SettingVM, contentPadding: Pad
             contentPadding = contentPadding + PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            item {
+            item(key = "startup", contentType = "startup") {
                 var createNewConversationOnStart by rememberSharedPreferenceBoolean(
                     "create_new_conversation_on_start",
                     true
@@ -349,7 +349,7 @@ internal fun SettingPreferencesGeneralContent(vm: SettingVM, contentPadding: Pad
                 }
             }
 
-            item {
+            item(key = "input", contentType = "input") {
                 CardGroup {
                     switchItem(
                         checked = displaySetting.showMessageJumper,
@@ -374,7 +374,7 @@ internal fun SettingPreferencesGeneralContent(vm: SettingVM, contentPadding: Pad
                 }
             }
 
-            item {
+            item(key = "paste", contentType = "paste") {
                 CardGroup {
                     switchItem(
                         checked = displaySetting.skipCropImage,
@@ -406,7 +406,7 @@ internal fun SettingPreferencesGeneralContent(vm: SettingVM, contentPadding: Pad
                 }
             }
 
-            item {
+            item(key = "volume", contentType = "volume") {
                 CardGroup {
                     switchItem(
                         checked = displaySetting.enableVolumeKeyScroll,
@@ -433,7 +433,7 @@ internal fun SettingPreferencesGeneralContent(vm: SettingVM, contentPadding: Pad
                 }
             }
 
-            item {
+            item(key = "notifications", contentType = "notifications") {
                 CardGroup(
                     title = { Text(stringResource(R.string.setting_page_preferences_notification)) },
                 ) {
@@ -483,7 +483,7 @@ internal fun SettingPreferencesGeneralContent(vm: SettingVM, contentPadding: Pad
                 }
             }
 
-            item {
+            item(key = "network", contentType = "network") {
                 CardGroup(
                     title = { Text(stringResource(R.string.setting_page_preferences_network)) },
                 ) {
@@ -511,6 +511,10 @@ internal fun SettingPreferencesGeneralContent(vm: SettingVM, contentPadding: Pad
                             Text(stringResource(R.string.setting_page_preferences_network_auto_retry))
                         },
                     )
+                }
+            }
+            item(key = "userAgent", contentType = "userAgent") {
+                CardGroup {
                     formItem(
                         headlineContent = { Text(stringResource(R.string.setting_page_preferences_network_user_agent)) },
                     ) {

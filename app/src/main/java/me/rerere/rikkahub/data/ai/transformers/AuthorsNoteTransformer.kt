@@ -4,6 +4,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.authorNoteEntriesOrLegacy
+import me.rerere.rikkahub.data.datastore.resolveEffectivePersona
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AuthorNoteEntry
 import me.rerere.rikkahub.data.model.AuthorNotePosition
@@ -65,9 +66,8 @@ internal fun transformAuthorNotes(
         it.role == MessageRole.USER && !it.isInjectedBlock()
     }
     val entries = settings.authorNoteEntriesOrLegacy()
-    val persona = settings.personas.find { it.id == settings.activePersonaId }
-    val personaActive = persona != null && persona.enabled && persona.description.isNotBlank() &&
-        (persona.lockedCharacterIds.isEmpty() || assistant.id in persona.lockedCharacterIds)
+    val persona = settings.resolveEffectivePersona(assistant.id)
+    val personaActive = !persona?.description.isNullOrBlank()
     val personaAtTop = personaActive && persona?.position == PersonaInjectionPosition.TOP_OF_CHAT
     val personaAtBottom = personaActive && persona?.position == PersonaInjectionPosition.BOTTOM_OF_CHAT
 
@@ -231,5 +231,8 @@ private fun resolveInChatIndex(
 internal fun UIMessage.isInjectedBlock(): Boolean {
     val text = parts.filterIsInstance<me.rerere.ai.ui.UIMessagePart.Text>()
         .joinToString("") { it.text }
-    return text.startsWith("[Author's Note]") || text.startsWith("[User Persona]")
+    return text.startsWith("[Author's Note]") ||
+        text.startsWith("[User Persona]") ||
+        text.startsWith("[Native Tavern HUD Format]") ||
+        text.startsWith("[Native Tavern HUD Format - ")
 }

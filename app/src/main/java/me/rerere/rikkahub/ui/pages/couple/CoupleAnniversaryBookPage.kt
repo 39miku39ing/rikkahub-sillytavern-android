@@ -8,6 +8,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import me.rerere.rikkahub.ui.theme.GlassPageCard as Card
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -16,9 +19,9 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import java.text.DateFormat
-import java.util.Calendar
-import java.util.Date
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 import java.util.concurrent.TimeUnit
 import androidx.compose.ui.res.stringResource
 import me.rerere.hugeicons.HugeIcons
@@ -26,6 +29,7 @@ import me.rerere.hugeicons.stroke.Add01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.db.entity.CoupleAnniversaryEntity
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.pages.toDatePickerMillis
 import me.rerere.rikkahub.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
 
@@ -64,15 +68,15 @@ fun CoupleAnniversaryBookPage(vm: CoupleVM = koinViewModel()) {
     var editingId by remember { mutableStateOf<String?>(null) }
     var viewingId by remember { mutableStateOf<String?>(null) }
 
-    val now = System.currentTimeMillis()
+    val today = LocalDate.now()
     val nextEntry = entries
-        .filter { daysUntil(it, now) >= 0L }
-        .minByOrNull { nextOccurrence(it, now) }
+        .filter { daysUntil(it, today) >= 0L }
+        .minByOrNull { daysUntil(it, today) }
     val visible = when (filter) {
-        AnniversaryFilter.ALL -> entries.sortedBy { nextOccurrence(it, now) }
-        AnniversaryFilter.FAVORITE -> entries.filter { it.favorite }.sortedBy { nextOccurrence(it, now) }
-        AnniversaryFilter.UPCOMING -> entries.filter { daysUntil(it, now) in 0L..30L }.sortedBy { nextOccurrence(it, now) }
-    }
+        AnniversaryFilter.ALL -> entries
+        AnniversaryFilter.FAVORITE -> entries.filter { it.favorite }
+        AnniversaryFilter.UPCOMING -> entries.filter { daysUntil(it, today) in 0L..30L }
+    }.sortedBy { daysUntil(it, today) }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
@@ -104,6 +108,7 @@ fun CoupleAnniversaryBookPage(vm: CoupleVM = koinViewModel()) {
                     startedAt = relationship?.startedAt,
                     entryCount = entries.size,
                     nextEntry = nextEntry,
+                    today = today,
                 )
             }
             item {
@@ -132,7 +137,7 @@ fun CoupleAnniversaryBookPage(vm: CoupleVM = koinViewModel()) {
             items(visible, key = { it.id }) { entry ->
                 AnniversaryCard(
                     entry = entry,
-                    now = now,
+                    today = today,
                     onClick = { viewingId = entry.id },
                     onFavorite = { vm.toggleAnniversaryFavorite(entry) },
                 )
@@ -170,7 +175,7 @@ fun CoupleAnniversaryBookPage(vm: CoupleVM = koinViewModel()) {
             AnniversaryDetailDialog(
                 entry = entry,
                 partnerName = partnerName,
-                now = now,
+                today = today,
                 onDismiss = { viewingId = null },
                 onFavorite = { vm.toggleAnniversaryFavorite(entry) },
                 onEdit = {
@@ -193,6 +198,7 @@ private fun AnniversaryHero(
     startedAt: Long?,
     entryCount: Int,
     nextEntry: CoupleAnniversaryEntity?,
+    today: LocalDate,
 ) {
     val daysTogether = startedAt?.let {
         TimeUnit.MILLISECONDS.toDays((System.currentTimeMillis() - it).coerceAtLeast(0)) + 1
@@ -215,7 +221,7 @@ private fun AnniversaryHero(
                     Text(stringResource(R.string.couple_anniv_hero_saved, entryCount), color = Color.White.copy(alpha = 0.66f), style = MaterialTheme.typography.bodySmall)
                 }
                 nextEntry?.let {
-                    val days = daysUntil(it, System.currentTimeMillis())
+                    val days = daysUntil(it, today)
                     Column(horizontalAlignment = Alignment.End) {
                         Text(if (days == 0L) stringResource(R.string.couple_anniv_hero_today) else stringResource(R.string.couple_anniv_hero_in_days, days), color = Color(0xFFFFD8E2), fontWeight = FontWeight.Bold)
                         Text(it.title, color = Color.White.copy(alpha = 0.74f), style = MaterialTheme.typography.bodySmall)
@@ -229,12 +235,13 @@ private fun AnniversaryHero(
 @Composable
 private fun AnniversaryCard(
     entry: CoupleAnniversaryEntity,
-    now: Long,
+    today: LocalDate,
     onClick: () -> Unit,
     onFavorite: () -> Unit,
 ) {
     val category = categoryFor(entry.category)
-    val days = daysUntil(entry, now)
+    val actionColor = if (LocalMaterialMode.current.isGlass) MaterialTheme.colorScheme.primary else category.accent
+    val days = daysUntil(entry, today)
     Card(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
@@ -254,8 +261,8 @@ private fun AnniversaryCard(
                 }
             }
             Column(horizontalAlignment = Alignment.End) {
-                Text(if (days == 0L) stringResource(R.string.couple_anniv_today) else if (days > 0) stringResource(R.string.couple_anniv_in_days, days) else stringResource(R.string.couple_anniv_passed), color = category.accent, fontWeight = FontWeight.Bold)
-                TextButton(onClick = onFavorite, colors = ButtonDefaults.textButtonColors(contentColor = category.accent)) {
+                Text(if (days == 0L) stringResource(R.string.couple_anniv_today) else if (days > 0) stringResource(R.string.couple_anniv_in_days, days) else stringResource(R.string.couple_anniv_passed), color = actionColor, fontWeight = FontWeight.Bold)
+                TextButton(onClick = onFavorite, colors = ButtonDefaults.textButtonColors(contentColor = actionColor)) {
                     Text(if (entry.favorite) "♥" else "♡")
                 }
             }
@@ -270,7 +277,7 @@ private fun AnniversaryEditorDialog(
     onSave: (String, Long, Boolean, String, String?) -> Unit,
 ) {
     var title by remember(initial?.id) { mutableStateOf(initial?.title.orEmpty()) }
-    var date by remember(initial?.id) { mutableLongStateOf(initial?.eventDate ?: System.currentTimeMillis()) }
+    var date by remember(initial?.id) { mutableLongStateOf(initial?.eventDate ?: LocalDate.now().toDatePickerMillis()) }
     var yearly by remember(initial?.id) { mutableStateOf(initial?.yearly ?: true) }
     var category by remember(initial?.id) { mutableStateOf(initial?.category ?: "love") }
     var note by remember(initial?.id) { mutableStateOf(initial?.note.orEmpty()) }
@@ -310,7 +317,7 @@ private fun AnniversaryEditorDialog(
     )
 
     if (showDatePicker) {
-        val state = rememberDatePickerState(initialSelectedDateMillis = date)
+        val state = rememberDatePickerState(initialSelectedDateMillis = anniversaryDate(date).toDatePickerMillis())
         DatePickerDialog(
             onDismissRequest = { showDatePicker = false },
             confirmButton = {
@@ -328,14 +335,14 @@ private fun AnniversaryEditorDialog(
 private fun AnniversaryDetailDialog(
     entry: CoupleAnniversaryEntity,
     partnerName: String,
-    now: Long,
+    today: LocalDate,
     onDismiss: () -> Unit,
     onFavorite: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val category = categoryFor(entry.category)
-    val days = daysUntil(entry, now)
+    val days = daysUntil(entry, today)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("${category.emoji} ${entry.title}") },
@@ -373,40 +380,8 @@ private fun AnniversaryDetailDialog(
     )
 }
 
-private fun nextOccurrence(entry: CoupleAnniversaryEntity, now: Long): Long {
-    if (!entry.yearly) return entry.eventDate
-    val source = Calendar.getInstance().apply { timeInMillis = entry.eventDate }
-    val candidate = Calendar.getInstance().apply {
-        timeInMillis = now
-        set(Calendar.MONTH, source.get(Calendar.MONTH))
-        set(Calendar.DAY_OF_MONTH, source.get(Calendar.DAY_OF_MONTH))
-        set(Calendar.HOUR_OF_DAY, 0)
-        set(Calendar.MINUTE, 0)
-        set(Calendar.SECOND, 0)
-        set(Calendar.MILLISECOND, 0)
-    }
-    val today = Calendar.getInstance().apply {
-        timeInMillis = now
-        set(Calendar.HOUR_OF_DAY, 0)
-        set(Calendar.MINUTE, 0)
-        set(Calendar.SECOND, 0)
-        set(Calendar.MILLISECOND, 0)
-    }
-    if (candidate.before(today)) candidate.add(Calendar.YEAR, 1)
-    return candidate.timeInMillis
-}
-
-private fun daysUntil(entry: CoupleAnniversaryEntity, now: Long): Long {
-    val target = nextOccurrence(entry, now)
-    val today = Calendar.getInstance().apply {
-        timeInMillis = now
-        set(Calendar.HOUR_OF_DAY, 0)
-        set(Calendar.MINUTE, 0)
-        set(Calendar.SECOND, 0)
-        set(Calendar.MILLISECOND, 0)
-    }.timeInMillis
-    return TimeUnit.MILLISECONDS.toDays(target - today)
-}
+private fun daysUntil(entry: CoupleAnniversaryEntity, today: LocalDate): Long =
+    daysUntilAnniversary(anniversaryDate(entry.eventDate), entry.yearly, today)
 
 private fun formatAnniversaryDate(value: Long): String =
-    DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(value))
+    anniversaryDate(value).format(DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM))

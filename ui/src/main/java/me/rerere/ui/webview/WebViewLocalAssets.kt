@@ -40,11 +40,53 @@ private val OFFLINE_STYLE_HOSTS = setOf(
     "ka-f.fontawesome.com",
 )
 private const val ASSET_PATH_PREFIX = "/assets/"
+private const val LOCAL_FILE_PATH_PREFIX = "/local-files/"
 
 object WebViewLocalAssets {
+    @Volatile
+    private var appFilesDir: java.io.File? = null
+
+    fun registerFilesDir(filesDir: java.io.File) {
+        appFilesDir = filesDir
+    }
+
+    /**
+     * Converts a local file path or file:// URI inside [filesDir] into a restricted
+     * virtual-origin URL served by [intercept] so WebViews can keep allowFileAccess = false.
+     */
+    fun toLocalFileUrl(rawPathOrUri: String, filesDir: java.io.File? = appFilesDir): String? {
+        val baseDir = filesDir ?: return null
+        val raw = rawPathOrUri.trim()
+        val path = when {
+            raw.startsWith("file://", ignoreCase = true) -> runCatching { Uri.parse(raw).path }.getOrNull()
+            raw.startsWith("/") -> raw
+            else -> return null
+        } ?: return null
+        return runCatching {
+            val base = baseDir.canonicalFile
+            val target = java.io.File(path).canonicalFile
+            val basePrefix = base.path.trimEnd('/') + "/"
+            if (!target.path.startsWith(basePrefix) || !target.isFile || !target.canRead()) return null
+            val relative = target.path.removePrefix(basePrefix)
+                .split('/')
+                .joinToString("/") { Uri.encode(it) }
+            "$WEB_VIEW_BASE_URL$LOCAL_FILE_PATH_PREFIX$relative"
+        }.getOrNull()
+    }
+
+    fun toLocalFileUrl(context: Context, rawPathOrUri: String): String? {
+        registerFilesDir(context.filesDir)
+        return toLocalFileUrl(rawPathOrUri, context.filesDir)
+    }
+
     fun intercept(context: Context, uri: Uri): WebResourceResponse? {
+        registerFilesDir(context.filesDir)
         if (!uri.host.equals(ASSET_HOST, ignoreCase = true)) return null
         val path = uri.path ?: return null
+        if (path.startsWith(LOCAL_FILE_PATH_PREFIX)) {
+            val target = resolveLocalFile(context, uri) ?: return null
+            return interceptLocalFile(target)
+        }
         if (!path.startsWith(ASSET_PATH_PREFIX)) return null
 
         val assetPath = path.removePrefix(ASSET_PATH_PREFIX)
@@ -56,6 +98,46 @@ object WebViewLocalAssets {
                 mimeType,
                 if (mimeType.startsWith("text/") || mimeType.endsWith("json") || mimeType.endsWith("xml")) "UTF-8" else null,
                 context.assets.open(assetPath)
+            )
+        }.getOrNull()
+    }
+
+    private val BLOCKED_TOP_LEVEL_DIRS = setOf(
+        "datastore",
+        "databases",
+        "shared_prefs",
+        "crash_logs",
+        "no_backup",
+        "code_cache",
+        "app_webview",
+    )
+
+    fun resolveLocalFile(context: Context, uri: Uri): java.io.File? {
+        if (uri.scheme != "https" || uri.encodedAuthority != ASSET_HOST) return null
+        // Uri.path has decoded the URL once. A literal "%20" in a filename must stay literal.
+        val path = uri.path ?: return null
+        if (!path.startsWith(LOCAL_FILE_PATH_PREFIX)) return null
+        val relative = path.removePrefix(LOCAL_FILE_PATH_PREFIX)
+        if (relative.isEmpty()) return null
+        return runCatching {
+            val base = context.filesDir.canonicalFile
+            val target = java.io.File(base, relative).canonicalFile
+            val basePrefix = base.path.trimEnd('/') + "/"
+            if (!target.path.startsWith(basePrefix) || !target.isFile || !target.canRead()) return null
+            val normalizedRelative = target.path.removePrefix(basePrefix)
+            val topDir = normalizedRelative.substringBefore('/').lowercase()
+            if (topDir in BLOCKED_TOP_LEVEL_DIRS) return null
+            target
+        }.getOrNull()
+    }
+
+    private fun interceptLocalFile(target: java.io.File): WebResourceResponse? {
+        return runCatching {
+            val mimeType = mimeTypeOf(target.name)
+            WebResourceResponse(
+                mimeType,
+                if (mimeType.startsWith("text/") || mimeType.endsWith("json") || mimeType.endsWith("xml")) "UTF-8" else null,
+                target.inputStream(),
             )
         }.getOrNull()
     }

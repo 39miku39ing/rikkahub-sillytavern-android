@@ -13,6 +13,7 @@ import me.rerere.rikkahub.data.skills.SkillFrontmatterParser
 import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.data.skills.SkillMetadata
 import me.rerere.rikkahub.data.skills.SkillPaths
+import me.rerere.rikkahub.data.skills.readContent
 
 data class SkillFile(
     val relativePath: String,
@@ -43,29 +44,41 @@ class SkillDetailVM(
     private val _hasUpdateSource = MutableStateFlow(false)
     val hasUpdateSource = _hasUpdateSource.asStateFlow()
 
-    private val _readOnly = MutableStateFlow(false)
+    private val _readOnly = MutableStateFlow(true)
     val readOnly = _readOnly.asStateFlow()
 
-    private var skillName = ""
-    private var skill: SkillMetadata? = null
+    private val _publicDocument = MutableStateFlow<String?>(null)
+    val publicDocument = _publicDocument.asStateFlow()
 
-    /** 当前 skill 的元数据 */
-    val currentSkill: SkillMetadata? get() {
-        if (skillName.isBlank()) return null
-        return skillManager.listSkills().find { it.name == skillName }
-    }
+    private var skillName = ""
+    private val _currentSkill = MutableStateFlow<SkillMetadata?>(null)
+    val currentSkill = _currentSkill.asStateFlow()
 
     fun init(name: String) {
         if (skillName == name) return
         skillName = name
+        _currentSkill.value = null
+        _readOnly.value = true
+        _publicDocument.value = null
+        _tree.value = emptyList()
+        _hasUpdateSource.value = false
         loadFiles()
     }
 
     fun loadFiles() {
+        val name = skillName
         viewModelScope.launch(Dispatchers.IO) {
-            val skill = skillManager.findSkill(skillName) ?: return@launch
-            this@SkillDetailVM.skill = skill
-            _readOnly.value = skill.builtin
+            val skill = skillManager.findSkill(name)
+            if (name != skillName) return@launch
+            _currentSkill.value = skill
+            if (skill == null) return@launch
+            _readOnly.value = skill.builtin || skill.publicKey != null
+            _publicDocument.value = if (skill.publicKey != null) skill.readContent().orEmpty() else null
+            if (skill.publicKey != null) {
+                _tree.value = emptyList()
+                _hasUpdateSource.value = false
+                return@launch
+            }
             val files = skill.skillDir.walkTopDown()
                 .filter { it.isFile }
                 .map { SkillFile(it.relativeTo(skill.skillDir).invariantSeparatorsPath, it.length()) }
@@ -78,7 +91,7 @@ class SkillDetailVM(
 
     fun refreshSourceStatus() {
         viewModelScope.launch(Dispatchers.IO) {
-            val dir = skillManager.findSkill(skillName)?.skillDir ?: return@launch
+            val dir = skillManager.findSkill(skillName)?.takeIf { it.publicKey == null }?.skillDir ?: return@launch
             _hasUpdateSource.value = dir.resolve(".rikkahub_source.json").exists()
         }
     }
@@ -99,7 +112,7 @@ class SkillDetailVM(
     }
 
     fun readFile(skillFile: SkillFile): String {
-        val skillDir = skill?.skillDir ?: return ""
+        val skillDir = currentSkill.value?.takeIf { it.publicKey == null }?.skillDir ?: return ""
         return SkillPaths.resolveSkillFile(skillDir, skillFile.relativePath)
             ?.takeIf { it.exists() }
             ?.readText()
@@ -112,7 +125,7 @@ class SkillDetailVM(
     fun saveFile(relativePath: String, content: String, onResult: (String?) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
             if (_readOnly.value) {
-                withContext(Dispatchers.Main) { onResult(l10n("内置技能不可修改", "Built-in skills cannot be modified")) }
+                withContext(Dispatchers.Main) { onResult(l10n("此技能只读", "This skill is read-only")) }
                 return@launch
             }
             if (relativePath == "SKILL.md") {
@@ -138,7 +151,7 @@ class SkillDetailVM(
 
     fun deleteDir(node: SkillFileNode.DirNode, onResult: (Boolean) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
-            val success = skillManager.deleteSkillDir(skillName, node.relativePath)
+            val success = !_readOnly.value && skillManager.deleteSkillDir(skillName, node.relativePath)
             if (success) loadFiles()
             withContext(Dispatchers.Main) { onResult(success) }
         }

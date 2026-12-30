@@ -38,7 +38,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.FilledTonalIconToggleButton
@@ -74,7 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -193,7 +192,7 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
     val provider = settings.providers.find { it.id == id } ?: return
     val pager = rememberPagerState { ProviderDetailTab.entries.size }
     val toaster = LocalToaster.current
-    val context = LocalContext.current
+    val resources = LocalResources.current
 
     val onEdit = { newProvider: ProviderSetting ->
         vm.updateSettings { latest ->
@@ -275,7 +274,7 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                             onEdit = {
                                 onEdit(it)
                                 toaster.show(
-                                    context.getString(R.string.setting_provider_page_save_success),
+                                    resources.getString(R.string.setting_provider_page_save_success),
                                     type = ToastType.Success
                                 )
                             },
@@ -470,7 +469,7 @@ private fun NovelAISubscriptionCard(
     savedProvider: ProviderSetting.NovelAI,
     currentProvider: ProviderSetting.NovelAI,
 ) {
-    val context = LocalContext.current
+    val resources = LocalResources.current
     val providerManager = koinInject<ProviderManager>()
     val scope = rememberCoroutineScope()
     var state by remember { mutableStateOf<UiState<String>>(UiState.Idle) }
@@ -484,7 +483,7 @@ private fun NovelAISubscriptionCard(
             state = UiState.Loading
             state = runCatching {
                 val quota = providerManager.getProviderByType(target).getQuota(target)
-                    ?: error(context.getString(R.string.setting_provider_page_test_quota_unavailable))
+                    ?: error(resources.getString(R.string.setting_provider_page_test_quota_unavailable))
                 when (quota) {
                     is ProviderQuota.Balance -> quota.value
                     is ProviderQuota.UsageLimits -> quota.windows.joinToString(" · ") {
@@ -1533,7 +1532,7 @@ private fun ModelCard(
         }
     }
 
-    Card(
+    SettingCard(
         onClick = { dialogState.open(model.copy()) },
         modifier = modifier,
         shape = RoundedCornerShape(20.dp),

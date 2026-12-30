@@ -15,7 +15,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
+import me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
@@ -69,6 +69,12 @@ import me.rerere.hugeicons.stroke.Setting07
 import me.rerere.hugeicons.stroke.Share01
 import me.rerere.hugeicons.stroke.Tools
 import me.rerere.hugeicons.stroke.UserCircle
+import me.rerere.rikkahub.ui.pages.extensions.PromptContentField
+import me.rerere.rikkahub.ui.pages.extensions.PromptField
+import me.rerere.rikkahub.ui.pages.extensions.PromptMatch
+import me.rerere.rikkahub.ui.pages.extensions.extensionCardFill
+import me.rerere.rikkahub.ui.pages.extensions.extensionCardGlass
+import me.rerere.rikkahub.ui.pages.extensions.revealPromptField
 import me.rerere.rikkahub.ui.theme.CustomColors
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -101,9 +107,9 @@ fun TavernCharacterCard(
     )
 
     Card(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().extensionCardGlass(),
         colors = CardDefaults.cardColors(
-            containerColor = CustomColors.listItemColors.containerColor
+            containerColor = CustomColors.listItemColors.containerColor.extensionCardFill()
         ),
         shape = RoundedCornerShape(20.dp),
     ) {
@@ -866,7 +872,7 @@ private fun EmbeddedBookSummary(
                     )
                     Surface(
                         onClick = { groupExpanded = !groupExpanded },
-                        color = CustomColors.listItemColors.containerColor,
+                        color = CustomColors.listItemColors.containerColor.extensionCardFill(0.22f),
                         shape = RoundedCornerShape(4.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -1026,7 +1032,7 @@ private fun EmbeddedGroupSettingsDialog(
     var matchCreatorNotes by remember { mutableStateOf(template.matchCreatorNotes) }
     var ignoreBudget by remember { mutableStateOf(template.ignoreBudget) }
 
-    ModalBottomSheet(
+    LiquidGlassModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(),
     ) {
@@ -1375,7 +1381,7 @@ private fun CollapsibleEntryCard(
             .clickable { expanded = !expanded },
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.elevatedCardColors(
-            containerColor = CustomColors.listItemColors.containerColor
+            containerColor = CustomColors.listItemColors.containerColor.extensionCardFill(0.22f)
         ),
     ) {
         Column(
@@ -1444,7 +1450,7 @@ private fun CollapsibleEntryCard(
 
                 // ======== 展开编辑 ========
                 if (expanded) {
-                    EntryEditor(entry = entry, onUpdate = onUpdate, onCollapse = { expanded = false })
+                    EmbeddedEntryEditor(entry = entry, onUpdate = onUpdate, onCollapse = { expanded = false })
                 }
             }
         }
@@ -1452,14 +1458,16 @@ private fun CollapsibleEntryCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EntryEditor(
+internal fun EmbeddedEntryEditor(
     entry: TavernBookEntry,
     onUpdate: (TavernBookEntry) -> Unit,
     onCollapse: () -> Unit,
+    initialMatch: PromptMatch? = null,
 ) {
     // 所有字段的状态 — key用entry.id避免外部onUpdate触发remember重置
     var enabled by remember(entry.id) { mutableStateOf(!entry.disable) }
     var content by remember(entry.id) { mutableStateOf(entry.content) }
+    var useProbability by remember(entry.id) { mutableStateOf(entry.useProbability) }
     var probability by remember(entry.id) { mutableStateOf(entry.probability.toFloat()) }
     var position by remember(entry.id) { mutableStateOf(entry.position) }
     var priority by remember(entry.id) { mutableStateOf(entry.priority.toString()) }
@@ -1560,18 +1568,18 @@ private fun EntryEditor(
         OutlinedTextField(
             value = keysStr,
             onValueChange = { keysStr = it },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().revealPromptField(initialMatch?.field == PromptField.KEYWORD),
             textStyle = MaterialTheme.typography.bodySmall,
             singleLine = true,
             label = { Text(stringResource(R.string.prompt_page_keywords_label)) },
         )
 
         // 次级触发词
-        if (selective) {
+        if (selective || initialMatch?.field == PromptField.SECONDARY_KEY) {
             OutlinedTextField(
                 value = secondaryKeysStr,
                 onValueChange = { secondaryKeysStr = it },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().revealPromptField(initialMatch?.field == PromptField.SECONDARY_KEY),
                 textStyle = MaterialTheme.typography.bodySmall,
                 singleLine = true,
                 label = { Text(stringResource(R.string.prompt_page_secondary_keys_label)) },
@@ -1582,11 +1590,11 @@ private fun EntryEditor(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.prompt_page_probability_label), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
             Switch(
-                checked = entry.useProbability,
-                onCheckedChange = { onUpdate(entry.copy(useProbability = it)) },
+                checked = useProbability,
+                onCheckedChange = { useProbability = it },
             )
         }
-        if (entry.useProbability) {
+        if (useProbability) {
             Slider(
                 value = probability,
                 onValueChange = { probability = it },
@@ -1620,16 +1628,16 @@ private fun EntryEditor(
         }
 
         // 内容
-        OutlinedTextField(
+        PromptContentField(
             value = content,
             onValueChange = { content = it },
             modifier = Modifier.fillMaxWidth().heightIn(min = 80.dp, max = 200.dp),
             textStyle = MaterialTheme.typography.bodySmall,
-            label = { Text(stringResource(R.string.prompt_page_injection_content)) },
+            initialMatch = initialMatch?.takeIf { it.field == PromptField.CONTENT }?.range,
         )
 
         // 高级设置
-        var showAdvanced by remember { mutableStateOf(false) }
+        var showAdvanced by remember { mutableStateOf(initialMatch?.field == PromptField.GROUP) }
         val advRotation by animateFloatAsState(
             targetValue = if (showAdvanced) 90f else 0f, animationSpec = tween(200),
         )
@@ -1737,7 +1745,8 @@ private fun EntryEditor(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(stringResource(R.string.prompt_page_group), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         OutlinedTextField(value = groupStr, onValueChange = { groupStr = it },
-                            textStyle = MaterialTheme.typography.bodySmall, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            textStyle = MaterialTheme.typography.bodySmall, singleLine = true,
+                            modifier = Modifier.fillMaxWidth().revealPromptField(initialMatch?.field == PromptField.GROUP))
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(stringResource(R.string.prompt_page_group_weight), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1893,6 +1902,7 @@ private fun EntryEditor(
                 onUpdate(entry.copy(
                     disable = !enabled,
                     content = content,
+                    useProbability = useProbability,
                     probability = probability.toInt(),
                     position = position,
                     priority = priority.toIntOrNull() ?: 100,
@@ -1920,7 +1930,7 @@ private fun EntryEditor(
                     automationId = automationIdStr.trim(),
                     displayIndex = displayIndexStr.toIntOrNull() ?: 0,
                     displayPosition = displayPositionStr.toIntOrNull() ?: 0,
-                    triggers = triggersStr.split(",").map { it.trim() }.filter { it.isNotBlank() },
+                    triggers = entry.triggers.fromEditedList(triggersStr),
                     matchPersonaDescription = matchPersonaDescription,
                     matchCharacterDescription = matchCharacterDescription,
                     matchCharacterPersonality = matchCharacterPersonality,
@@ -1928,8 +1938,8 @@ private fun EntryEditor(
                     matchScenario = matchScenario,
                     matchCreatorNotes = matchCreatorNotes,
                     ignoreBudget = ignoreBudget,
-                    keys = keysStr.split(",").map { it.trim() }.filter { it.isNotBlank() },
-                    secondaryKeys = secondaryKeysStr.split(",").map { it.trim() }.filter { it.isNotBlank() },
+                    keys = entry.keys.fromEditedList(keysStr),
+                    secondaryKeys = entry.secondaryKeys.fromEditedList(secondaryKeysStr),
                     comment = commentStr,
                 ))
                 onCollapse()
@@ -1940,6 +1950,10 @@ Text(stringResource(R.string.prompt_page_save_changes))
         }
     }
 }
+
+// A comma can be part of a regular expression. Editing only the body must leave those keys intact.
+internal fun List<String>.fromEditedList(text: String): List<String> =
+    if (text == joinToString(", ")) this else text.split(',').map { it.trim() }.filter { it.isNotBlank() }
 
 @Composable
 private fun KeywordInput(label: String, value: String, onValueChange: (String) -> Unit, modifier: Modifier = Modifier) {

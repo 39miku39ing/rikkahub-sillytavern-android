@@ -2,6 +2,7 @@ package me.rerere.rikkahub.ui.pages.chat
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -12,7 +13,10 @@ import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.analytics.FirebaseAnalytics
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -22,10 +26,10 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -56,21 +60,78 @@ import me.rerere.rikkahub.data.st.runtime.buildLorebookFromJsrEntries
 import me.rerere.rikkahub.data.st.runtime.extractWorldName
 import me.rerere.rikkahub.data.st.runtime.findLorebookIndexByName
 import me.rerere.rikkahub.data.st.runtime.lorebookNameMatches
+import me.rerere.rikkahub.data.st.runtime.insertMessageVariableRows
 import me.rerere.rikkahub.data.st.runtime.parseRuntimeChatInserts
 import me.rerere.rikkahub.data.st.runtime.updateWorldNameInExtensionsRaw
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FavoriteRepository
+import me.rerere.rikkahub.data.repository.RecentChatPreview
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.data.datastore.getAssistantById
+import me.rerere.rikkahub.ui.components.ai.copyPickerAttachments
 import me.rerere.rikkahub.ui.hooks.writeStringPreference
 import me.rerere.rikkahub.ui.hooks.ChatInputState
+import me.rerere.rikkahub.ui.hooks.referencesAttachment
 import me.rerere.rikkahub.utils.UiState
 import me.rerere.rikkahub.utils.UpdateChecker
+import me.rerere.rikkahub.utils.base64Decode
 import java.util.Locale
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatVM"
+
+// 与抽屉同属 Activity。保留输入对象本身（包括光标、编辑目标和思考内容），不写入 Bundle。
+internal class ChatDrafts : ViewModel() {
+    private class Draft(val input: ChatInputState, var owners: Int = 0)
+
+    private val drafts = mutableMapOf<Uuid, Draft>()
+
+    fun acquire(id: Uuid, history: () -> Conversation?): ChatInputState {
+        val draft = drafts.getOrPut(id) {
+            Draft(ChatInputState { url ->
+                // 只在移除附件时检查所有备选分支；会话不可用时保守保留文件。
+                val current = history()
+                current == null || current.messageLoadIncomplete || current.messageNodes.any { node ->
+                    node.messages.any { message -> message.parts.any { it.referencesAttachment(url) } }
+                } || drafts.any { (other, draft) -> other != id && draft.input.retainsAttachment(url) }
+            })
+        }
+        draft.owners++
+        return draft.input
+    }
+
+    fun release(id: Uuid, input: ChatInputState) {
+        val draft = drafts[id]?.takeIf { it.input === input } ?: return
+        // 快速切回时，新页面可能已经拿到了同一份输入。
+        draft.owners--
+        if (draft.owners == 0 && !input.hasDraft()) {
+            drafts.remove(id)
+        }
+    }
+
+    // 分享导入或保存编辑时，即使原页面已退出，也要让结果回到同一份草稿。
+    fun launchForDraft(id: Uuid, input: ChatInputState, block: suspend () -> Unit) {
+        val draft = drafts[id]?.takeIf { it.input === input } ?: return
+        draft.owners++
+        viewModelScope.launch {
+            try {
+                block()
+            } finally {
+                release(id, input)
+            }
+        }
+    }
+
+    fun discard(id: Uuid) {
+        drafts.remove(id)?.input?.clearInput()
+    }
+
+    override fun onCleared() {
+        drafts.values.forEach { it.input.clearInput() }
+        drafts.clear()
+    }
+}
 
 class ChatVM(
     id: String,
@@ -84,11 +145,102 @@ class ChatVM(
     private val favoriteRepository: FavoriteRepository,
 ) : ViewModel() {
     private val _conversationId: Uuid = Uuid.parse(id)
+
+    init {
+        // Pin the same session before capturing any of its flows.
+        chatService.addConversationReference(_conversationId)
+    }
+
     val conversation: StateFlow<Conversation> = chatService.getConversationFlow(_conversationId)
+    private fun sessionReady() = chatService.existingSession(_conversationId)?.let {
+        it.initialized && it.contentTrusted && !it.deleted && it.state === conversation &&
+            !it.state.value.messageLoadIncomplete
+    } == true
+
+    private val opening = MutableStateFlow<ChatOpening>(
+        if (sessionReady()) ChatOpening.Ready else ChatOpening.Loading()
+    )
+    internal val chatOpening: StateFlow<ChatOpening> = opening
+
+    internal fun retryOpening() {
+        if (opening.compareAndSet(ChatOpening.Failed, ChatOpening.Loading())) initializeChat()
+    }
+
+    private fun initializeChat() {
+        // Only anonymous display lines can reach the loading UI. The session receives the full list once.
+        val fullHistory = RecentChatPreview(_conversationId) { lines ->
+            opening.compareAndSet(ChatOpening.Loading(), ChatOpening.Loading(lines))
+        }
+        val dispatcher = if (opening.value == ChatOpening.Ready) Dispatchers.Main.immediate else Dispatchers.IO
+        viewModelScope.launch(dispatcher + fullHistory) {
+            try {
+                // The session owns initialization and deduplicates concurrent readers, including
+                // hot opens which still need to select the assistant.
+                chatService.initializeConversation(_conversationId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                android.util.Log.e(TAG, "Failed to open conversation $_conversationId", error)
+            }
+            opening.value = if (sessionReady()) ChatOpening.Ready else ChatOpening.Failed
+        }
+    }
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
 
-    // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
-    val inputState = ChatInputState()
+    private var drafts: ChatDrafts? = null
+    private lateinit var inputState: ChatInputState
+    private var sharedInputConsumed = false
+
+    internal fun openDraft(store: ChatDrafts): ChatInputState {
+        if (drafts == null) {
+            // 留在抽屉中的草稿不能通过闭包持有旧页面、VM 或完整历史。
+            val service = chatService
+            val id = _conversationId
+            inputState = store.acquire(id) { service.existingSession(id)?.state?.value }
+            drafts = store
+        }
+        return inputState
+    }
+
+    // 路由重建时复用同一份输入和正在进行的导入，避免重放分享参数。
+    internal fun initializeSharedInput(text: String?, files: List<Uri>) {
+        if (sharedInputConsumed || (text.isNullOrEmpty() && files.isEmpty())) return
+        sharedInputConsumed = true
+        if (inputState.hasDraft()) return
+        text?.base64Decode()?.takeIf { it.isNotEmpty() }?.let(inputState::setMessageText)
+        if (files.isEmpty()) return
+
+        val version = inputState.draftVersion
+        drafts?.launchForDraft(_conversationId, inputState) {
+            copyPickerAttachments(
+                sources = files,
+                temporary = null,
+                copy = { source ->
+                    val local = filesManager.createChatFilesByContents(listOf(source)).firstOrNull()
+                        ?: return@copyPickerAttachments null
+                    val type = filesManager.getFileMimeType(source)
+                        ?: filesManager.getFileMimeType(local)
+                        ?: "application/octet-stream"
+                    val url = local.toString()
+                    val part = when {
+                        type.startsWith("image/") -> UIMessagePart.Image(url = url)
+                        type.startsWith("video/") -> UIMessagePart.Video(url = url)
+                        type.startsWith("audio/") -> UIMessagePart.Audio(url = url)
+                        else -> UIMessagePart.Document(
+                            url = url,
+                            fileName = filesManager.getFileNameFromUri(source) ?: local.lastPathSegment ?: "file",
+                            mime = type,
+                        )
+                    }
+                    local to part
+                },
+                discard = { copied -> filesManager.deleteChatFiles(copied.map { it.first }) },
+                canDeliver = { inputState.draftVersion == version },
+            ) { copied, _ ->
+                inputState.messageContent += copied.map { it.second }
+            }
+        }
+    }
 
     val voiceSession = VoiceSessionController(viewModelScope, context::getString) {
         chatService.enqueueVoiceMessage(_conversationId, it)
@@ -109,19 +261,14 @@ class ChatVM(
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
 
     init {
-        // 添加对话引用
-        chatService.addConversationReference(_conversationId)
-
-        // 初始化对话
-        viewModelScope.launch {
-            chatService.initializeConversation(_conversationId)
-        }
+        initializeChat()
 
         // 记住对话ID, 方便下次启动恢复
         context.writeStringPreference("lastConversationId", _conversationId.toString())
     }
 
     override fun onCleared() {
+        drafts?.release(_conversationId, inputState)
         voiceSession.stop()
         super.onCleared()
         // 移除对话引用
@@ -129,8 +276,7 @@ class ChatVM(
     }
 
     // 用户设置
-    val settings: StateFlow<Settings> =
-        settingsStore.settingsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, Settings.dummy())
+    val settings: StateFlow<Settings> = settingsStore.settingsFlow
 
     // 流式输出时会话每个 chunk 都在变，助手和模型只取决于下面这几个字段
     private val configuredConversation = conversation.distinctUntilChanged { old, new ->
@@ -146,7 +292,7 @@ class ChatVM(
     // 当前模型
     val currentChatModel: StateFlow<Model?> = combine(settings, configuredConversation) { settings, conversation ->
         settings.getChatModelOf(conversation)
-    }.stateIn(viewModelScope, SharingStarted.Lazily, settings.value.getChatModelOf(conversation.value))
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, settings.value.getChatModelOf(conversation.value))
 
     // 错误状态
     val errors: StateFlow<List<ChatError>> = chatService.errors
@@ -275,15 +421,35 @@ class ChatVM(
         chatService.sendMessage(_conversationId, content, answer)
     }
 
-    fun handleMessageEdit(parts: List<UIMessagePart>, messageId: Uuid) {
-        if (parts.isEmptyInputMessage()) return
+    fun submitInputEdit(onCleared: () -> Unit) {
+        // 导航可以先于数据库提交结束；回执仍要更新原会话的草稿，不能操作新页面的键盘。
+        val pageScope = viewModelScope
+        drafts?.launchForDraft(_conversationId, inputState) {
+            if (inputState.saveEdit(::saveEdit) && pageScope.isActive) onCleared()
+        }
+    }
+
+    fun handleMessageEdit(parts: List<UIMessagePart>, messageId: Uuid, onSaved: () -> Unit = {}) {
+        viewModelScope.launch {
+            if (saveEdit(messageId, parts) != null) onSaved()
+        }
+    }
+
+    private suspend fun saveEdit(messageId: Uuid, parts: List<UIMessagePart>): Uuid? {
+        if (parts.isEmptyInputMessage()) return null
         analytics?.logEvent("ai_edit_message", null)
         val index = conversation.value.messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
 
-        viewModelScope.launch {
-            chatService.editMessage(_conversationId, messageId, parts)
-            fireMessageEvent(index, null, TavernRuntimeManager.EVENT_MESSAGE_EDITED)
+        val savedId = try {
+            chatService.editMessage(_conversationId, messageId, parts) ?: return null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            chatService.addError(e, _conversationId, title = "消息编辑失败")
+            return null
         }
+        fireMessageEvent(index, null, TavernRuntimeManager.EVENT_MESSAGE_EDITED)
+        return savedId
     }
 
     /**
@@ -292,16 +458,7 @@ class ChatVM(
      */
     fun updateMessageMvu(messageId: String, dataJson: String) {
         val id = runCatching { Uuid.parse(messageId) }.getOrNull() ?: return
-        chatService.updateConversationState(_conversationId) { conv ->
-            conv.copy(
-                messageNodes = conv.messageNodes.map { node ->
-                    if (node.messages.none { it.id == id }) node
-                    else node.copy(messages = node.messages.map { m ->
-                        if (m.id == id) m.copy(mvuData = dataJson) else m
-                    })
-                },
-            )
-        }
+        chatService.updateMessageMvu(_conversationId, id, dataJson)
     }
 
     /**
@@ -319,6 +476,10 @@ class ChatVM(
         chatService.triggerGeneration(_conversationId)
     }
 
+    fun recoverToolGeneration(replyId: Uuid, retry: Boolean) {
+        chatService.recoverToolGeneration(_conversationId, replyId, retry)
+    }
+
     /**
      * 生成系统旁白并插入聊天（/sysgen）
      */
@@ -330,14 +491,15 @@ class ChatVM(
     /**
      * 压缩上下文
      */
-    fun handleCompressContext(additionalPrompt: String, targetTokens: Int, keepRecentMessages: Int): Job {
+    fun handleCompressContext(additionalPrompt: String, targetTokens: Int, keepRecentMessages: Int, createBackup: Boolean): Job {
         return viewModelScope.launch {
             chatService.compressConversation(
                 _conversationId,
                 conversation.value,
                 additionalPrompt,
                 targetTokens,
-                keepRecentMessages
+                keepRecentMessages,
+                createBackup = createBackup,
             ).onFailure {
                 chatService.addError(it, title = context.getString(R.string.error_title_compress_conversation))
             }
@@ -491,19 +653,20 @@ class ChatVM(
 
     fun updateTitle(title: String) {
         viewModelScope.launch {
-            val updatedConversation = conversation.value.copy(title = title)
-            chatService.saveConversation(_conversationId, updatedConversation)
+            chatService.updateConversationTitle(_conversationId, title)
         }
     }
 
-    fun deleteConversation(conversation: Conversation): Job =
+    fun deleteConversation(conversation: Conversation, onDeleted: () -> Unit = {}): Job =
         viewModelScope.launch {
-            conversationRepo.deleteConversation(conversation)
+            if (!chatService.deleteConversation(conversation)) return@launch
+            drafts?.discard(conversation.id)
+            onDeleted()
         }
 
     fun updatePinnedStatus(conversation: Conversation) {
         viewModelScope.launch {
-            conversationRepo.togglePinStatus(conversation.id)
+            chatService.toggleConversationPinned(conversation.id)
         }
     }
 
@@ -523,13 +686,13 @@ class ChatVM(
     fun generateTitle(conversation: Conversation, force: Boolean = false) {
         viewModelScope.launch {
             val conversationFull = conversationRepo.getConversationById(conversation.id) ?: return@launch
-            chatService.generateTitle(_conversationId, conversationFull, force)
+            chatService.generateTitle(conversationFull.id, conversationFull, force)
         }
     }
 
     fun generateSuggestion(conversation: Conversation) {
         viewModelScope.launch {
-            chatService.generateSuggestion(_conversationId, conversation)
+            chatService.generateSuggestion(conversation.id, conversation)
         }
     }
 
@@ -537,9 +700,34 @@ class ChatVM(
         chatService.clearTranslationField(_conversationId, messageId)
     }
 
+    fun selectDraftGreeting(expectedNodes: List<MessageNode>, text: String) {
+        viewModelScope.launch {
+            try {
+                chatService.selectDraftGreeting(_conversationId, expectedNodes, text)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                chatService.addError(e, _conversationId, title = context.getString(R.string.chat_page_select_opening))
+            }
+        }
+    }
+
     fun updateConversation(newConversation: Conversation) {
         chatService.updateConversationState(_conversationId) {
             newConversation
+        }
+    }
+
+    fun updateMessageNode(newNode: MessageNode) {
+        viewModelScope.launch {
+            try {
+                chatService.selectMessageNode(_conversationId, newNode.id, newNode.selectIndex, newNode.currentMessage.id)
+                notifyMessageSwiped(newNode)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                chatService.addError(e, _conversationId, title = "切换分支失败")
+            }
         }
     }
 
@@ -559,17 +747,7 @@ class ChatVM(
                 )
             }
 
-            chatService.updateConversationState(_conversationId) { currentConversation ->
-                currentConversation.copy(
-                    messageNodes = currentConversation.messageNodes.map { existingNode ->
-                        if (existingNode.id == node.id) {
-                            existingNode.copy(isFavorite = !currentlyFavorited)
-                        } else {
-                            existingNode
-                        }
-                    }
-                )
-            }
+            chatService.updateMessageFavorite(_conversationId, node.id, !currentlyFavorited)
         }
     }
 
@@ -618,12 +796,11 @@ class ChatVM(
         }
         // 消息级变量按楼层下标对齐，新楼层补空对象
         runCatching {
-            val key = _conversationId.toString()
-            val existing = TavernVariableStore.getMessageVars(key)
-            val list = (existing as? JsonArray)?.toMutableList() ?: mutableListOf()
-            items.forEach { list += (it.data ?: JsonObject(emptyMap())) }
-            TavernVariableStore.replaceMessageVars(key, JsonArray(list))
-        }
+            TavernVariableStore.ensureInitialized(context)
+            TavernVariableStore.updateMessageVars(_conversationId.toString()) { rows ->
+                rows.insertMessageVariableRows(current.messageNodes.size, items)
+            }
+        }.onFailure { return false }
         val updated = current.copy(messageNodes = current.messageNodes + nodes)
         updateConversation(updated)
         viewModelScope.launch {
@@ -646,16 +823,11 @@ class ChatVM(
         val valid = ids.filter { it in nodes.indices }.toSet()
         if (valid.isEmpty()) return false
         runCatching {
-            val key = _conversationId.toString()
-            val existing = TavernVariableStore.getMessageVars(key)
-            val list = (existing as? JsonArray)?.toMutableList()
-            if (list != null && list.isNotEmpty()) {
-                TavernVariableStore.replaceMessageVars(
-                    key,
-                    JsonArray(list.filterIndexed { idx, _ -> idx !in valid }),
-                )
+            TavernVariableStore.ensureInitialized(context)
+            TavernVariableStore.updateMessageVars(_conversationId.toString()) { rows ->
+                JsonArray(rows.filterIndexed { idx, _ -> idx !in valid })
             }
-        }
+        }.onFailure { return false }
         val deleted = deleteChatMessageIndices(valid).isNotEmpty()
         if (deleted) valid.forEach { fireMessageEvent(it, null, TavernRuntimeManager.EVENT_MESSAGE_DELETED) }
         return deleted
@@ -668,7 +840,7 @@ class ChatVM(
         if (requested.isEmpty()) return false
         val assistant = currentSettings.getAssistantOf(conversation.value)
         val tavernData = assistant.tavernData
-        val embedded = tavernData?.embeddedBook
+        val embedded = currentSettings.chatEmbeddedBook(assistant)
         if (tavernData != null && embedded != null) {
             val worldName = extractWorldName(tavernData.extensionsRaw)
             val embeddedName = embedded.name.ifBlank { worldName ?: "" }
@@ -692,13 +864,14 @@ class ChatVM(
                 return true
             }
         }
-        if (findLorebookIndexByName(currentSettings.lorebooks, requested) < 0) {
+        val target = currentSettings.chatLorebookIndex(assistant, bookName, ignoreCurrentCase = false)
+        if (target < 0) {
             TavernRuntimeManager.appendLog("warn", "[lorebook] upsert miss '$requested'")
             return false
         }
         patchSettings { s ->
-            val index = findLorebookIndexByName(s.lorebooks, requested)
-            if (index < 0) return@patchSettings s
+            val index = s.chatLorebookIndex(assistant, bookName, ignoreCurrentCase = false)
+            if (s.lorebooks.getOrNull(index)?.id != currentSettings.lorebooks[target].id) return@patchSettings s
             val updatedBook = applyLorebookUpsertPatch(s.lorebooks[index], payloadJson)
                 ?: return@patchSettings s
             s.copy(lorebooks = s.lorebooks.toMutableList().also { it[index] = updatedBook })
@@ -714,7 +887,7 @@ class ChatVM(
         if (requested.isEmpty()) return false
         val assistant = currentSettings.getAssistantOf(conversation.value)
         val tavernData = assistant.tavernData
-        val embedded = tavernData?.embeddedBook
+        val embedded = currentSettings.chatEmbeddedBook(assistant)
         if (tavernData != null && embedded != null) {
             val worldName = extractWorldName(tavernData.extensionsRaw)
             val embeddedName = embedded.name.ifBlank { worldName ?: "" }
@@ -737,13 +910,14 @@ class ChatVM(
                 return true
             }
         }
-        if (findLorebookIndexByName(currentSettings.lorebooks, requested) < 0) {
+        val target = currentSettings.chatLorebookIndex(assistant, bookName, ignoreCurrentCase = false)
+        if (target < 0) {
             TavernRuntimeManager.appendLog("warn", "[lorebook] update miss '$requested'")
             return false
         }
         patchSettings { s ->
-            val index = findLorebookIndexByName(s.lorebooks, requested)
-            if (index < 0) return@patchSettings s
+            val index = s.chatLorebookIndex(assistant, bookName, ignoreCurrentCase = false)
+            if (s.lorebooks.getOrNull(index)?.id != currentSettings.lorebooks[target].id) return@patchSettings s
             val updatedBook = applyLorebookDisablePatch(s.lorebooks[index], entriesJson)
                 ?: return@patchSettings s
             s.copy(lorebooks = s.lorebooks.toMutableList().also { it[index] = updatedBook })

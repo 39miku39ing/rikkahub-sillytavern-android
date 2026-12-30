@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.backup
 
 import android.app.Application
+import android.net.Uri
 import android.util.Log
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
@@ -101,23 +102,18 @@ class BackupVM(
         webDavSync.deleteBackupFile(settings.value.webDavConfig, item)
     }
 
-    suspend fun exportToFile(): File {
-        val file = webDavSync.prepareBackupFile(
-            settings.value.webDavConfig.copy(items = localBackupItems.value)
+    suspend fun exportToDocument(target: Uri, upstreamCompatible: Boolean) = withContext(Dispatchers.IO) {
+        val items = localBackupItems.value
+        val archive = backupManager.createBackup(
+            includeDatabase = WebDavConfig.BackupItem.DATABASE in items,
+            includeFiles = WebDavConfig.BackupItem.FILES in items,
+            upstreamCompatible = upstreamCompatible,
         )
-        recordBackupTime()
-        return file
-    }
-
-    /** 导出上游 rikkahub 能直接导入的备份，本地独有数据会被丢弃。 */
-    suspend fun exportUpstreamToFile(): File {
-        val file = backupManager.createBackup(
-            includeDatabase = WebDavConfig.BackupItem.DATABASE in localBackupItems.value,
-            includeFiles = WebDavConfig.BackupItem.FILES in localBackupItems.value,
-            upstreamCompatible = true,
+        writeBackupDocument(
+            archive,
+            openTarget = { context.contentResolver.openOutputStream(target) },
+            onSuccess = ::recordBackupTime,
         )
-        recordBackupTime()
-        return file
     }
 
     suspend fun restoreFromLocalFile(file: File) {

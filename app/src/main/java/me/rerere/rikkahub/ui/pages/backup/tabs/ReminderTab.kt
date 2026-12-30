@@ -34,8 +34,8 @@ fun ReminderTab(vm: BackupVM) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val config = settings.backupReminderConfig
 
-    fun updateConfig(update: BackupReminderConfig) {
-        vm.updateSettings { it.copy(backupReminderConfig = update) }
+    fun updateConfig(update: (BackupReminderConfig) -> BackupReminderConfig) {
+        vm.updateSettings { it.copy(backupReminderConfig = update(it.backupReminderConfig)) }
     }
 
     Column(
@@ -48,7 +48,7 @@ fun ReminderTab(vm: BackupVM) {
         CardGroup {
             switchItem(
                 checked = config.enabled,
-                onCheckedChange = { updateConfig(config.copy(enabled = it)) },
+                onCheckedChange = { enabled -> updateConfig { it.copy(enabled = enabled) } },
                 headlineContent = { Text(stringResource(R.string.backup_page_reminder_enable)) },
             )
 
@@ -65,7 +65,7 @@ fun ReminderTab(vm: BackupVM) {
                     ConnectedChoiceButtons(
                         options = ReminderIntervals,
                         selected = config.intervalDays,
-                        onSelect = { updateConfig(config.copy(intervalDays = it)) },
+                        onSelect = { days -> updateConfig { it.copy(intervalDays = days) } },
                     ) { days, selected ->
                         ConnectedChoiceLabel(text = days.toString(), selected = selected)
                     }

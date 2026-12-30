@@ -219,7 +219,7 @@ fun SettingWebPage() {
                                 singleLine = true,
                                 isError = portText.toIntOrNull()?.let { it !in 1024..65535 } ?: true,
                                 modifier = Modifier.width(100.dp),
-                                enabled = !serverState.isRunning,
+                                enabled = !serverState.isRunning && !serverState.isLoading,
                                 shape = CircleShape,
                                 colors = TextFieldDefaults.colors(
                                     focusedIndicatorColor = Color.Transparent,
@@ -244,7 +244,7 @@ fun SettingWebPage() {
                                     }
                                 },
                                 // 运行中不允许切换 需重启服务生效
-                                enabled = !serverState.isRunning,
+                                enabled = !serverState.isRunning && !serverState.isLoading,
                             )
                         },
                     )
@@ -261,7 +261,8 @@ fun SettingWebPage() {
                                         }
                                     }
                                 },
-                                enabled = settings.webServerJwtEnabled || accessPasswordText.isNotBlank(),
+                                enabled = !serverState.isRunning && !serverState.isLoading &&
+                                    (settings.webServerJwtEnabled || settings.webServerAccessPassword.isNotBlank()),
                             )
                         },
                     )
@@ -270,6 +271,7 @@ fun SettingWebPage() {
                         supportingContent = { Text(stringResource(R.string.setting_page_web_server_password_desc)) },
                         trailingContent = {
                             TextField(
+                                enabled = !serverState.isRunning && !serverState.isLoading,
                                 value = accessPasswordText,
                                 onValueChange = { value ->
                                     accessPasswordText = value

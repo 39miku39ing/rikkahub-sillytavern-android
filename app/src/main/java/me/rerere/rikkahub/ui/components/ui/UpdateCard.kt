@@ -16,7 +16,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet
+import me.rerere.rikkahub.ui.theme.LocalDarkMode
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -79,8 +81,10 @@ private fun parseMainVersion(version: String): List<Int> =
 @OptIn(ExperimentalTime::class)
 @Composable
 fun UpdateCard(vm: ChatVM) {
+    val dark = LocalDarkMode.current
     val state by vm.updateState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val openFailed = stringResource(R.string.update_card_open_failed)
     val toaster = LocalToaster.current
     state.onError {
         Card {
@@ -135,7 +139,7 @@ fun UpdateCard(vm: ChatVM) {
                         Text(
                             text = stringResource(R.string.update_card_new_version_found, info.version),
                             style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = if (dark) Color.White else MaterialTheme.colorScheme.primary,
                             modifier = Modifier.weight(1f)
                         )
                         IconButton(onClick = { dismissed = true }) {
@@ -148,14 +152,14 @@ fun UpdateCard(vm: ChatVM) {
                     }
                     MarkdownBlock(
                         content = info.changelog,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = if (dark) MaterialTheme.typography.bodySmall.copy(color = Color.White) else MaterialTheme.typography.bodySmall,
                         modifier = Modifier.heightIn(max = 200.dp)
                     )
                 }
             }
         }
         if (showDetail) {
-            ModalBottomSheet(
+            LiquidGlassModalBottomSheet(
                 onDismissRequest = { showDetail = false },
             ) {
                 Column(
@@ -199,7 +203,7 @@ fun UpdateCard(vm: ChatVM) {
                                 )
                             }.onFailure {
                                 toaster.show(
-                                    context.getString(R.string.update_card_open_failed),
+                                    openFailed,
                                     type = ToastType.Error,
                                 )
                             }

@@ -9,7 +9,6 @@ import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
@@ -18,7 +17,6 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
-import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 /**
@@ -77,7 +75,27 @@ class ProactiveMessageService : KoinComponent {
             return random.nextInt(min, max + 1)
         }
 
+        @Synchronized
+        fun restoreSchedule(context: Context, setting: ProactiveMessageSetting) {
+            schedule(context, setting, getNextTriggerTime(context))
+        }
+
+        @Synchronized
         fun scheduleNext(context: Context, setting: ProactiveMessageSetting) {
+            schedule(context, setting, saved = null)
+        }
+
+        @Synchronized
+        internal fun scheduleAfterRun(context: Context, setting: ProactiveMessageSetting, previous: Long?) {
+            // 生成期间用户可能已经关闭功能、修改设置或回复并重置了计时器。
+            val current = getNextTriggerTime(context)
+            // 新计时也已到期时，两通道可能都被本轮互斥锁挡住，需要接续排程。
+            if (current == previous || ProactiveMessageDeadline.isDue(current, System.currentTimeMillis())) {
+                scheduleNext(context, setting)
+            }
+        }
+
+        private fun schedule(context: Context, setting: ProactiveMessageSetting, saved: Long?) {
             if (!setting.enabled) {
                 cancel(context)
                 return
@@ -86,16 +104,27 @@ class ProactiveMessageService : KoinComponent {
             // 归一化后再算延迟：设置里可能存着 0 或负数（老版本写入、
             // 手工改配置），直接拿去算会得到过去的时间点，闹钟会连环触发。
             val safe = setting.normalized()
-            val delayMinutes = computeDelayMinutes(safe.minIntervalMinutes, safe.maxIntervalMinutes)
-            val triggerTime = System.currentTimeMillis() + TimeUnit.MINUTES.toMillis(delayMinutes.toLong())
+            val now = System.currentTimeMillis()
+            val triggerTime = ProactiveMessageDeadline.resolve(now, saved, safe.maxIntervalMinutes) {
+                computeDelayMinutes(safe.minIntervalMinutes, safe.maxIntervalMinutes)
+            }
+            if (triggerTime != saved) {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong(KEY_NEXT_TRIGGER_TIME, triggerTime)
+                    .apply()
+            }
 
-            // 保存下次触发时间到 SharedPreferences（供设置页展示）。
-            // 这里必须同时覆盖 Alarm 与 WorkManager 两条通道——之前 worker
-            // 只在值为 0 时才写入，导致它排的时间永远不会显示出来。
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putLong(KEY_NEXT_TRIGGER_TIME, triggerTime)
-                .apply()
+            // 到期时可能正是兜底任务唤起了进程，恢复排程不能取消正在执行的任务。
+            try {
+                ProactiveMessageWorker.scheduleNext(
+                    context,
+                    triggerTime,
+                    keepExisting = triggerTime == saved && triggerTime <= now,
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to schedule fallback work, continuing with alarm", e)
+            }
 
             val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val intent = Intent(context, ProactiveMessageReceiver::class.java).apply {
@@ -132,11 +161,7 @@ class ProactiveMessageService : KoinComponent {
                 )
             }
 
-            Log.d(TAG, "Scheduled proactive message in $delayMinutes minutes")
-
-            // WorkManager 兜底：电池优化激进机型上 AlarmManager 更可靠的后备。
-            // 传归一化后的值，保证两条通道算出的量级一致。
-            ProactiveMessageWorker.scheduleNext(context, safe)
+            Log.d(TAG, "Scheduled proactive message at $triggerTime")
         }
 
         fun getNextTriggerTime(context: Context): Long? {
@@ -145,6 +170,7 @@ class ProactiveMessageService : KoinComponent {
             return if (triggerTime > 0) triggerTime else null
         }
 
+        @Synchronized
         fun cancel(context: Context) {
             // 清除保存的触发时间。
             // last_triggered_time 也要清：它是「上一次实际触发」的痕迹，
@@ -244,7 +270,7 @@ class ProactiveMessageService : KoinComponent {
         /**
          * 立即触发一次。
          *
-         * 这里**不排下一次**。前台服务跑完（或失败/被取消）时 finally 块会
+         * 这里**不排下一次**。Runner 跑完（或失败/被取消）时 finally 块会
          * 用 NonCancellable 排程，那才是唯一权威的排程点。之前这里也排一次，
          * 结果是两次 scheduleNext 各随机一个时间，后写的覆盖先写的——
          * 用户看到的下次时间会莫名跳变。
@@ -256,7 +282,7 @@ class ProactiveMessageService : KoinComponent {
             // 后台场景下系统会抛 ForegroundServiceStartNotAllowedException
             // ——被 catch(Exception) 吞掉后用户看到的就是「毫无反应」。
             // WorkManager 没有这个限制，它本身就有独立的前台服务豁免。
-            ProactiveMessageWorker.runOnce(context)
+            ProactiveMessageWorker.runOnce(context, immediate = true)
         }
     }
 
@@ -355,10 +381,10 @@ class ProactiveMessageReceiver : BroadcastReceiver() {
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
                         val settingsStore = org.koin.core.context.GlobalContext.get().get<SettingsStore>()
-                        val settings = settingsStore.settingsFlow.first()
+                        val settings = settingsStore.awaitLoaded()
                         val proactiveSetting = settings.proactiveMessageSetting
                         if (proactiveSetting.enabled) {
-                            ProactiveMessageService.scheduleNext(context, proactiveSetting)
+                            ProactiveMessageService.restoreSchedule(context, proactiveSetting)
                         }
                     } catch (e: Exception) {
                         Log.e(ProactiveMessageService.TAG, "Failed to reschedule after boot", e)

@@ -3,10 +3,14 @@ package me.rerere.rikkahub.data.db.migrations
 import android.util.Log
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
-import me.rerere.ai.ui.UIMessage
-import me.rerere.rikkahub.data.model.MessageNode
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.put
 import me.rerere.rikkahub.data.db.DatabaseMigrationTracker
 import me.rerere.rikkahub.utils.JsonInstant
+import kotlin.uuid.Uuid
 
 private const val TAG = "Migration_6_7"
 
@@ -34,60 +38,28 @@ val Migration_6_7 = object : Migration(6, 7) {
             """.trimIndent()
             )
 
-            // 获取所有对话记录并转换数据
-            val cursor =
-                db.query("SELECT id, assistant_id, title, messages, usage, create_at, update_at, truncate_index FROM ConversationEntity")
-            val updates = mutableListOf<Array<Any?>>()
-            var skipped = 0
-
-            while (cursor.moveToNext()) {
-                val id = cursor.getString(0)
-                val assistantId = cursor.getString(1)
-                val title = cursor.getString(2)
-                val messagesJson = cursor.getString(3)
-                val usage = cursor.getString(4)
-                val createAt = cursor.getLong(5)
-                val updateAt = cursor.getLong(6)
-                val truncateIndex = cursor.getInt(7)
-
-                try {
-                    // 尝试解析旧格式的消息列表 List<UIMessage>
-                    val oldMessages = JsonInstant.decodeFromString<List<UIMessage>>(messagesJson)
-
-                    // 转换为新格式 List<MessageNode>
-                    val newMessages = oldMessages.map { message ->
-                        MessageNode.of(message)
+            // 只包装原始消息，保留旧类型和未知字段；格式错误时让整个事务回滚。
+            var migratedCount = 0
+            MigrationJsonColumn.LEGACY_MESSAGES.forEachRow(db) { id, json ->
+                val messages = JsonInstant.parseToJsonElement(json).jsonArray
+                val nodes = messages.mapIndexed { index, message ->
+                    require(message is JsonObject) { "Invalid message $index in conversation $id" }
+                    buildJsonObject {
+                        put("id", Uuid.random().toString())
+                        put("messages", JsonArray(listOf(message)))
+                        put("selectIndex", 0)
                     }
-
-                    // 序列化新格式
-                    val newMessagesJson = JsonInstant.encodeToString(newMessages)
-                    updates.add(
-                        arrayOf(
-                            id,
-                            assistantId,
-                            title,
-                            newMessagesJson,
-                            usage,
-                            createAt,
-                            updateAt,
-                            truncateIndex
-                        )
-                    )
-                } catch (e: Exception) {
-                    // 单条会话解析不了（旧格式变了或数据损坏）不该让整次迁移、整次备份恢复失败：
-                    // 跳过这一条并记录，其余数据照常搬过去
-                    Log.w(TAG, "migrate: skip conversation $id, messages can't be parsed", e)
-                    skipped++
                 }
-            }
-            cursor.close()
-
-            // 批量插入数据到新表
-            updates.forEach { values ->
                 db.execSQL(
-                    "INSERT INTO ConversationEntity_new (id, assistant_id, title, nodes, usage, create_at, update_at, truncate_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    values
+                    """
+                    INSERT INTO ConversationEntity_new
+                        (id, assistant_id, title, nodes, usage, create_at, update_at, truncate_index)
+                    SELECT id, assistant_id, title, ?, usage, create_at, update_at, truncate_index
+                    FROM ConversationEntity WHERE id = ?
+                    """.trimIndent(),
+                    arrayOf(JsonInstant.encodeToString(JsonArray(nodes)), id)
                 )
+                migratedCount++
             }
 
             // 删除旧表
@@ -98,7 +70,7 @@ val Migration_6_7 = object : Migration(6, 7) {
 
             db.setTransactionSuccessful()
 
-            Log.i(TAG, "migrate: migrate from 6 to 7 success (${updates.size} conversations updated, $skipped skipped)")
+            Log.i(TAG, "migrate: migrate from 6 to 7 success ($migratedCount conversations updated)")
         } finally {
             db.endTransaction()
             DatabaseMigrationTracker.onMigrationEnd()

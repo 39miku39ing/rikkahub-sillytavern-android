@@ -10,8 +10,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import kotlinx.coroutines.flow.first
-import me.rerere.rikkahub.data.datastore.ProactiveMessageSetting
+import androidx.work.workDataOf
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import org.koin.core.context.GlobalContext
 import java.util.concurrent.TimeUnit
@@ -45,6 +44,7 @@ class ProactiveMessageWorker(
         private const val TAG = "ProactiveMessageWorker"
         private const val UNIQUE_WORK_NAME = "proactive_message_work"
         private const val ONESHOT_WORK_NAME = "proactive_message_oneshot"
+        private const val KEY_IMMEDIATE = "immediate"
 
         /**
          * 排下一次延迟触发（唯一排程入口）。
@@ -53,40 +53,33 @@ class ProactiveMessageWorker(
          * [ProactiveMessageService.scheduleNext] 的职责。两条通道各写各的
          * 会让界面显示的时间与实际触发对不上。
          */
-        fun scheduleNext(context: Context, setting: ProactiveMessageSetting) {
-            if (!setting.enabled) {
-                cancel(context)
-                return
-            }
-
-            val delayMinutes = ProactiveMessageService.computeDelayMinutes(
-                setting.minIntervalMinutes,
-                setting.maxIntervalMinutes,
-            )
-
+        fun scheduleNext(context: Context, triggerTime: Long, keepExisting: Boolean) {
+            val delayMillis = ProactiveMessageDeadline.remainingMillis(triggerTime, System.currentTimeMillis())
             val workRequest = OneTimeWorkRequestBuilder<ProactiveMessageWorker>()
-                .setInitialDelay(delayMinutes.toLong(), TimeUnit.MINUTES)
+                .setInitialDelay(delayMillis, TimeUnit.MILLISECONDS)
                 .build()
 
             WorkManager.getInstance(context)
                 .enqueueUniqueWork(
                     UNIQUE_WORK_NAME,
-                    ExistingWorkPolicy.REPLACE,
+                    if (keepExisting) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE,
                     workRequest
                 )
 
-            Log.d(TAG, "Scheduled proactive message in $delayMinutes minutes")
+            Log.d(TAG, "Scheduled proactive message in $delayMillis ms")
         }
 
         /**
-         * 立刻跑一次（用户在设置页点开开关时用）。
+         * 闹钟到期或用户开启功能时派发。只有用户主动开启才绕过截止时间检查。
          *
          * 用独立的 work name，避免把已排好的下一次延迟任务顶掉。
          */
-        fun runOnce(context: Context) {
-            val request = OneTimeWorkRequestBuilder<ProactiveMessageWorker>().build()
-            WorkManager.getInstance(context)
-                .enqueueUniqueWork(ONESHOT_WORK_NAME, ExistingWorkPolicy.REPLACE, request)
+        fun runOnce(context: Context, immediate: Boolean = false) {
+            val request = OneTimeWorkRequestBuilder<ProactiveMessageWorker>()
+                .setInputData(workDataOf(KEY_IMMEDIATE to immediate))
+                .build()
+            val policy = if (immediate) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+            WorkManager.getInstance(context).enqueueUniqueWork(ONESHOT_WORK_NAME, policy, request)
             Log.d(TAG, "Dispatched immediate proactive work")
         }
 
@@ -114,7 +107,7 @@ class ProactiveMessageWorker(
         Log.d(TAG, "ProactiveMessageWorker triggered")
 
         val settingsStore = GlobalContext.get().get<SettingsStore>()
-        val settings = settingsStore.settingsFlow.first()
+        val settings = settingsStore.awaitLoaded()
         val proactiveSetting = settings.proactiveMessageSetting.normalized()
 
         if (!proactiveSetting.enabled) {
@@ -133,7 +126,7 @@ class ProactiveMessageWorker(
 
         return try {
             // 直接执行生成，不经过前台服务。
-            val runner = ProactiveMessageRunner(applicationContext)
+            val runner = ProactiveMessageRunner(applicationContext, inputData.getBoolean(KEY_IMMEDIATE, false))
             val ran = runner.run()
             Log.d(TAG, "Proactive message run finished, reachedGeneration=$ran")
             Result.success()

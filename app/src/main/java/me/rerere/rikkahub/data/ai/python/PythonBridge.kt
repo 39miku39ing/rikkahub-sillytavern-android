@@ -1,5 +1,8 @@
 package me.rerere.rikkahub.data.ai.python
 
+import me.rerere.rikkahub.ui.theme.withDynamicPalette
+import me.rerere.rikkahub.ui.theme.dynamicPalette
+import me.rerere.rikkahub.ui.theme.selectPreset
 import android.content.Context
 import java.io.File
 import kotlinx.coroutines.flow.first
@@ -180,7 +183,7 @@ class PythonBridge(
             val s = settingsStore.settingsFlow.value
             when (key) {
                 "theme" -> s.themeId
-                "dynamic_color", "dynamicColor" -> s.dynamicColor.toString()
+                "dynamic_color", "dynamicColor" -> s.dynamicPalette.toString()
                 "web_search", "enableWebSearch" -> s.enableWebSearch.toString()
                 "default_chat_model", "chatModelId" -> s.chatModelId.toString()
                 "web_server_enabled", "webServerEnabled" -> s.webServerEnabled.toString()
@@ -197,8 +200,8 @@ class PythonBridge(
             fun int() = value.toIntOrNull() ?: throw IllegalArgumentException("需要整数")
 
             val updated = when (key) {
-                "theme" -> s.copy(themeId = value)
-                "dynamic_color", "dynamicColor" -> s.copy(dynamicColor = bool())
+                "theme" -> s.selectPreset(value)
+                "dynamic_color", "dynamicColor" -> s.withDynamicPalette(bool())
                 "web_search", "enableWebSearch" -> s.copy(enableWebSearch = bool())
                 "default_chat_model", "chatModelId" -> s.copy(chatModelId = Uuid.parse(value))
                 "web_server_enabled", "webServerEnabled" -> s.copy(webServerEnabled = bool())

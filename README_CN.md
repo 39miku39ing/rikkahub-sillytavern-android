@@ -57,7 +57,7 @@
 | ⚡ | [提示词前缀缓存优化](docs/FEATURES_CN.md#cache) | [点击查看 →](docs/FEATURES_CN.md#cache) |
 | 🧠 | [记忆与长对话](docs/FEATURES_CN.md#memory) | [点击查看 →](docs/FEATURES_CN.md#memory) |
 | 🧿 | [Jev 智能决策](docs/FEATURES_CN.md#jev) | [点击查看 →](docs/FEATURES_CN.md#jev) |
-| 🧩 | [插件系统](docs/FEATURES_CN.md#plugins) | [点击查看 →](docs/FEATURES_CN.md#plugins) |
+| 🧩 | [插件系统](docs/FEATURES_CN.md#plugins) | [导入 ZIP、热重载与聊天入口 →](docs-site/extensions/plugins.md) |
 | 🍺 | [酒馆深度兼容](docs/TAVERN_CN.md#tavern) | [点击查看 →](docs/TAVERN_CN.md#tavern) |
 | 🗼 | [中转站兼容与防空回复](docs/FEATURES_CN.md#proxy) | [点击查看 →](docs/FEATURES_CN.md#proxy) |
 | 🔊 | [豆包语音](docs/FEATURES_CN.md#voice) | [点击查看 →](docs/FEATURES_CN.md#voice) |

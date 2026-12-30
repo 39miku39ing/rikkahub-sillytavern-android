@@ -44,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -166,21 +167,16 @@ fun AssistantMemoryPage(id: String) {
 }
 
 @Composable
-private fun MemorySettingsTab(
+internal fun MemorySettingsTab(
     assistant: Assistant,
     onUpdateAssistant: (Assistant) -> Unit,
 ) {
     var showTimeReminderIntervalDialog by remember(assistant.id) { mutableStateOf(false) }
     var timeReminderIntervalInput by remember(assistant.id) { mutableStateOf("") }
-
-    // 滑条拖动时先改本地值，松手才保存；右侧显示必须读这里，否则拖动过程中仍是旧值。
-    // key 同时包含 assistant.id，切换助手时重置；保存后值回到一致，外部修改也能同步进来。
     var localThreshold by remember(assistant.id, assistant.ragSimilarityThreshold) {
         mutableFloatStateOf(assistant.ragSimilarityThreshold)
     }
-    var localLimit by remember(assistant.id, assistant.ragLimit) {
-        mutableIntStateOf(assistant.ragLimit)
-    }
+    var localLimit by remember(assistant.id, assistant.ragLimit) { mutableIntStateOf(assistant.ragLimit) }
 
     if (showTimeReminderIntervalDialog) {
         val interval = timeReminderIntervalInput.toIntOrNull()?.takeIf { it > 0 }
@@ -271,7 +267,8 @@ private fun MemorySettingsTab(
                     supportingContent = { Text(stringResource(R.string.assistant_page_memory_rag_threshold_desc)) },
                     trailingContent = {
                         Text(
-                            text = ragSimilarityThresholdLabel(localThreshold),
+                            text = String.format(java.util.Locale.US, "%.2f", localThreshold),
+                            modifier = Modifier.testTag("memoryThresholdValue"),
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -285,7 +282,7 @@ private fun MemorySettingsTab(
                         },
                         valueRange = 0f..1f,
                         steps = 19,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().testTag("memoryThresholdSlider"),
                     )
                 }
                 formItem(
@@ -293,7 +290,8 @@ private fun MemorySettingsTab(
                     supportingContent = { Text(stringResource(R.string.assistant_page_memory_rag_limit_desc)) },
                     trailingContent = {
                         Text(
-                            text = ragLimitLabel(localLimit),
+                            text = localLimit.toString(),
+                            modifier = Modifier.testTag("memoryLimitValue"),
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -307,7 +305,7 @@ private fun MemorySettingsTab(
                         },
                         valueRange = 1f..20f,
                         steps = 18,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().testTag("memoryLimitSlider"),
                     )
                 }
                 switchItem(
@@ -582,12 +580,6 @@ private fun memoryConsolidationSummary(status: MemoryConsolidationStatus): Strin
         ).joinToString("\n").ifEmpty { stringResource(R.string.assistant_page_memory_dream_hint) }
     }
 }
-
-// 滑条右侧的数值显示，输入是拖动中的本地值而不是已保存的 assistant 字段
-internal fun ragSimilarityThresholdLabel(value: Float): String =
-    String.format(java.util.Locale.US, "%.2f", value)
-
-internal fun ragLimitLabel(value: Int): String = value.toString()
 
 // 按整秒显示成 "42s"、"1m 5s"
 private fun durationTextOf(duration: Duration): String = duration.inWholeSeconds.coerceAtLeast(1).seconds.toString()

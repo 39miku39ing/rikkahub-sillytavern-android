@@ -60,7 +60,14 @@ if (enableFirebase) {
 chaquopy {
     defaultConfig {
         version = "3.12"
+        val configuredBuildPython = providers.gradleProperty("chaquopy.buildPython").orNull
+            ?: rootProject.file(".chaquo-venv/bin/python").takeIf { it.exists() }?.absolutePath
+        if (configuredBuildPython != null) {
+            buildPython(configuredBuildPython)
+        }
         pip {
+            // 从已验证的 Android 构建锁定直接和传递依赖，详见 tools/check_chaquopy_lock.py。
+            options("--constraint", project.file("requirements-chaquopy.txt").absolutePath)
             // ── 基础 IO 与网络 ──────────────────────────────────
             install("requests")
             install("beautifulsoup4")
@@ -188,6 +195,11 @@ chaquopy {
         extractPackages("docx", "pptx", "inflect")
     }
 }
+tasks.matching { it.name.startsWith("install") && it.name.endsWith("PythonRequirements") }.configureEach {
+    inputs.file(layout.projectDirectory.file("requirements-chaquopy.txt"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
 android {
     namespace = "me.rerere.rikkahub"
     compileSdk = 37
@@ -240,7 +252,10 @@ android {
         // 改挂到任务图就绪之后：:app 下有 Release 任务才校验，且赶在任何任务执行之前失败。
         val appTaskPrefix = project.path + ":"
         gradle.taskGraph.whenReady {
-            val buildsRelease = allTasks.any { it.path.startsWith(appTaskPrefix) && it.name.contains("Release") }
+            val buildsRelease = allTasks.any {
+                it.path.startsWith(appTaskPrefix) &&
+                    it.name in setOf("assembleRelease", "packageRelease", "bundleRelease", "signReleaseBundle")
+            }
             check(!buildsRelease || signSecret.isEmpty() || kdfFactor == HD_GUARD_EXPECTED_FACTOR) {
                 "[华灯] 签名口令推导出的因子与 libhdguard.so 内置值不一致。" +
                     "两者必须相同，否则 APK 无法解密 v2 插件。" +
@@ -321,6 +336,15 @@ android {
             buildConfigField("String", "VERSION_NAME", "\"${android.defaultConfig.versionName}\"")
             buildConfigField("String", "VERSION_CODE", "\"${android.defaultConfig.versionCode}\"")
         }
+        create("glassRelease") {
+            initWith(getByName("release"))
+            isDebuggable = false
+            applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+            buildConfigField("String", "VERSION_NAME", "\"${android.defaultConfig.versionName}\"")
+            buildConfigField("String", "VERSION_CODE", "\"${android.defaultConfig.versionCode}\"")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -338,6 +362,15 @@ android {
     }
     sourceSets {
         getByName("androidTest").assets.srcDirs("$projectDir/schemas")
+        getByName("release").baselineProfiles.srcDirs(
+            "src/release/generated/baselineProfiles",
+            "src/glassRelease/baselineProfiles",
+        )
+        getByName("glassRelease").res.srcDirs("src/debug/res")
+        getByName("glassRelease").baselineProfiles.srcDirs(
+            "src/release/generated/baselineProfiles",
+            "src/glassRelease/baselineProfiles",
+        )
     }
     androidResources {
         generateLocaleConfig = false
@@ -547,8 +580,7 @@ dependencies {
 }
 
 // ── JS engine assets check ──
-// CI 通过 .github/workflows/build.yml 的 esbuild 步骤生成这些文件。
-// 本地开发时文件可能不存在，打印明确提示，不阻断构建。
+// 可选专用库单独提供，不影响 QuickJS 基础计算和文本处理。
 val jsEngines = listOf(
     "qimen-engine.js", "ziwei-nihai.js", "iching-shifa-engine.js",
     "taixuan-engine.js", "lunar-engine.js", "astronomy-engine.js",
@@ -561,8 +593,7 @@ tasks.register("checkJsEngines") {
         val missing = jsEngines.filter { !assetsDir.file(it).asFile.exists() }
         if (missing.isNotEmpty()) {
             logger.warn("⚠️  Missing JS engines (${missing.size}/${jsEngines.size}): ${missing.joinToString(", ")}")
-            logger.warn("    CI builds these via esbuild from npm packages. Local eval_javascript tool will fail until APK is built by CI.")
-            logger.warn("    To build locally: install npm + esbuild, then run CI steps manually or download prebuilt files from CI artifacts.")
+            logger.warn("    Only explicit loads of missing libraries are unavailable. Supply verified bundles in app/src/main/assets before building if needed.")
         } else {
             logger.lifecycle("✅ All ${jsEngines.size} JS engines present in assets/")
         }
@@ -605,6 +636,33 @@ val stripChaquopyTests = tasks.register<Exec>("stripChaquopyTests") {
 tasks.matching { it.name == "mergeReleaseAssets" }.configureEach {
     finalizedBy(stripChaquopyTests)
 }
-tasks.matching { it.name == "packageRelease" }.configureEach {
+tasks.matching {
+    it.name in setOf("packageRelease", "compressReleaseAssets", "buildReleasePreBundle", "packageReleaseBundle")
+}.configureEach {
     mustRunAfter(stripChaquopyTests)
+}
+
+val stripChaquopyTestsGlassRelease = tasks.register<Exec>("stripChaquopyTestsGlassRelease") {
+    description = "剔除 glassRelease Chaquopy imy 中的 tests / .pyi / .h 条目以减小 APK 体积"
+    group = "build"
+
+    val assetsDir = layout.buildDirectory.dir("intermediates/assets/glassRelease/mergeGlassReleaseAssets")
+    val script = rootProject.layout.projectDirectory.file("build-tools/strip_chaquopy.py")
+
+    onlyIf { assetsDir.get().asFile.resolve("chaquopy").exists() }
+
+    commandLine(
+        "python3", script.asFile.absolutePath,
+        assetsDir.get().asFile.absolutePath,
+    )
+    outputs.upToDateWhen { false }
+}
+
+tasks.matching { it.name == "mergeGlassReleaseAssets" }.configureEach {
+    finalizedBy(stripChaquopyTestsGlassRelease)
+}
+tasks.matching {
+    it.name in setOf("packageGlassRelease", "compressGlassReleaseAssets", "buildGlassReleasePreBundle", "packageGlassReleaseBundle")
+}.configureEach {
+    mustRunAfter(stripChaquopyTestsGlassRelease)
 }

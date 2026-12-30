@@ -22,6 +22,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import me.rerere.rikkahub.ui.theme.GlassPageCard
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -134,11 +137,11 @@ fun MusicSpacePanel() {
 
             if (tracks.isEmpty()) {
                 item {
-                    Surface(
+                    GlassPageCard(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(24.dp),
-                        color = Color(0xFFFFF8F7),
-                        border = BorderStroke(1.dp, Color(0xFFF0DEDC)),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF8F7), contentColor = LocalContentColor.current),
+                        border = if (LocalMaterialMode.current.isGlass) null else BorderStroke(1.dp, Color(0xFFF0DEDC)),
                     ) {
                         Column(
                             Modifier.fillMaxWidth().padding(30.dp),
@@ -281,10 +284,11 @@ fun MusicSpacePanel() {
 
 @Composable
 private fun MusicPlaylistHero(count: Int, onImport: () -> Unit, onPlayAll: () -> Unit) {
-    Surface(
+    val ink = if (LocalMaterialMode.current.isGlass) MaterialTheme.colorScheme.onSurface else Color.White
+    GlassPageCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(28.dp),
-        color = Color(0xFF2E2527),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFF2E2527), contentColor = LocalContentColor.current),
     ) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -298,10 +302,10 @@ private fun MusicPlaylistHero(count: Int, onImport: () -> Unit, onPlayAll: () ->
                     }
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(stringResource(R.string.life_music_hero_title), color = Color.White, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                    Text("OUR PLAYLIST", color = Color.White.copy(alpha = 0.58f), style = MaterialTheme.typography.labelMedium)
-                    Text(stringResource(R.string.life_music_hero_desc), color = Color.White.copy(alpha = 0.76f), style = MaterialTheme.typography.bodySmall)
-                    Text(stringResource(R.string.life_music_hero_count, count), color = Color.White.copy(alpha = 0.58f), style = MaterialTheme.typography.labelSmall)
+                    Text(stringResource(R.string.life_music_hero_title), color = ink, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    Text("OUR PLAYLIST", color = ink.copy(alpha = 0.58f), style = MaterialTheme.typography.labelMedium)
+                    Text(stringResource(R.string.life_music_hero_desc), color = ink.copy(alpha = 0.76f), style = MaterialTheme.typography.bodySmall)
+                    Text(stringResource(R.string.life_music_hero_count, count), color = ink.copy(alpha = 0.58f), style = MaterialTheme.typography.labelSmall)
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -314,8 +318,8 @@ private fun MusicPlaylistHero(count: Int, onImport: () -> Unit, onPlayAll: () ->
                 OutlinedButton(
                     onClick = onImport,
                     shape = RoundedCornerShape(18.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.30f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = ink),
+                    border = BorderStroke(1.dp, ink.copy(alpha = 0.30f)),
                 ) { Text(stringResource(R.string.life_music_import)) }
             }
         }

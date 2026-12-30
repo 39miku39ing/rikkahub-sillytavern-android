@@ -9,6 +9,17 @@ import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
 
 @Dao
 interface MessageNodeDAO {
+    @Query("SELECT id FROM message_node WHERE conversation_id = :owner ORDER BY node_index LIMIT 1 OFFSET :position")
+    suspend fun nodeIdAt(owner: String, position: Int): String?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM message_node WHERE id = :id)")
+    suspend fun containsId(id: String): Boolean
+
+    // Avoid loading large tool payloads into a CursorWindow. Only legacy encodings need decoding.
+    @Query("""SELECT CASE WHEN messages = :expected THEN -1 ELSE length(CAST(messages AS BLOB)) END
+              FROM message_node WHERE conversation_id = :owner AND id = :id AND select_index = :selected""")
+    suspend fun differingMessageBytes(owner: String, id: String, selected: Int, expected: String): Int?
+
     // 使用与 messages 相同的 JSON 编码，保守保留所有分支中出现的 URL。
     @Query("SELECT EXISTS(SELECT 1 FROM message_node WHERE instr(messages, :encodedFileUrl) > 0)")
     suspend fun hasFileReference(encodedFileUrl: String): Boolean

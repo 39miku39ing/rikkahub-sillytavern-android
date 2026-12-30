@@ -33,7 +33,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.ai.core.ReasoningLevel
-import kotlinx.coroutines.flow.dropWhile
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterNotNull
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV1Migration
 import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV2Migration
@@ -42,6 +43,7 @@ import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV4Migration
 import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV5Migration
 import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV6Migration
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.Lorebook
 import java.io.File
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.uuid.Uuid
@@ -57,23 +59,39 @@ private const val READ_MAX_RETRIES = 3
 private var settingsDataStore: DataStore<Preferences>? = null
 
 // 进程内单例, 同一文件只能存在一个 DataStore 实例
-private val Context.settingsStore: DataStore<Preferences>
+internal val Context.settingsStore: DataStore<Preferences>
     get() = settingsDataStore ?: synchronized(SettingsStore::class) {
         settingsDataStore ?: createSettingsDataStore(applicationContext).also { settingsDataStore = it }
     }
+
+internal fun recoverCorruptSettings(file: File, exception: CorruptionException): Preferences {
+    try {
+        val backup = File.createTempFile("${file.name}.corrupt-", ".bak", requireNotNull(file.parentFile))
+        try {
+            val expected = file.length()
+            val copied = file.inputStream().use { input ->
+                backup.outputStream().use { output ->
+                    input.copyTo(output).also { output.fd.sync() }
+                }
+            }
+            check(copied == expected && backup.length() == expected)
+        } catch (failure: Exception) {
+            backup.delete()
+            throw failure
+        }
+    } catch (_: Exception) {
+        Log.e(TAG, "Settings backup failed; keeping original datastore")
+        throw exception
+    }
+    Log.w(TAG, "Corrupt settings backed up; rebuilding datastore")
+    return emptyPreferences()
+}
 
 private fun createSettingsDataStore(context: Context): DataStore<Preferences> {
     val file = context.preferencesDataStoreFile(SETTINGS_STORE_NAME)
     return PreferenceDataStoreFactory.create(
         corruptionHandler = ReplaceFileCorruptionHandler { exception ->
-            // 文件已损坏无法解析, 先留一份原文件用于排查/抢救, 再重建为空
-            Log.e(TAG, "Settings datastore corrupted, resetting", exception)
-            runCatching {
-                file.copyTo(File(file.parentFile, "${file.name}.corrupt-${System.currentTimeMillis()}"))
-            }.onFailure {
-                Log.e(TAG, "Failed to backup corrupted settings file", it)
-            }
-            emptyPreferences()
+            recoverCorruptSettings(file, exception)
         },
         migrations = listOf(
             PreferenceStoreV1Migration(),
@@ -238,12 +256,16 @@ class SettingsStore internal constructor(
         val GROUP_CHATS = stringPreferencesKey("group_chats")
 
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
-        internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings, launchCount: Int) {
+        internal suspend fun restoreBeforeInitialization(
+            context: Context, settings: Settings, launchCount: Int,
+            pluginScopes: Map<String, me.rerere.rikkahub.plugin.model.PluginScope> = emptyMap(),
+        ) {
             require(!settings.init) { "Cannot restore uninitialized settings" }
             // 启动次数和设置在同一次写入里落盘
             context.settingsStore.edit { preferences ->
                 preferences[LAUNCH_COUNT] = launchCount
-                preferences.putSettings(settings.normalized())
+                preferences.putSettings(settings.normalized(), restoring = true)
+                me.rerere.rikkahub.plugin.repository.PluginScopes.restore(preferences, pluginScopes)
             }
         }
     }
@@ -254,7 +276,7 @@ class SettingsStore internal constructor(
         .retryWhen { cause, attempt ->
             val shouldRetry = cause is IOException && cause !is CorruptionException && attempt < READ_MAX_RETRIES
             if (shouldRetry) {
-                Log.w(TAG, "Failed to read settings, retrying (${attempt + 1}/$READ_MAX_RETRIES)", cause)
+                Log.w(TAG, "Failed to read settings, retrying (${attempt + 1}/$READ_MAX_RETRIES)")
                 delay((100L shl attempt.toInt()).milliseconds)
             }
             shouldRetry
@@ -265,17 +287,27 @@ class SettingsStore internal constructor(
     /** 当前设置。加载完成前是 [Settings.dummy]，需要真实设置时用 [awaitLoaded]。 */
     val settingsFlow: StateFlow<Settings> = state.asStateFlow()
 
-    // 兼容旧调用方（RikkaHubApp/ChatService/RouteActivity）：等真实数据到达的设置流
-    val settingsFlowRaw: Flow<Settings> = settingsFlow.dropWhile { it.init }
+    private val loadError = MutableStateFlow<Throwable?>(null)
 
-    /** 等启动时的读盘完成后返回当前设置，不会返回 [Settings.dummy]。已经加载完时直接返回。 */
-    suspend fun awaitLoaded(): Settings = state.first { !it.init }
+    // 兼容旧调用方（RikkaHubApp/ChatService/RouteActivity）：等真实数据到达的设置流
+    val settingsFlowRaw: Flow<Settings> = combine(state, loadError) { current, error ->
+        if (error != null) throw error
+        current.takeUnless { it.init }
+    }.filterNotNull()
+
+    /** 等启动时的读盘完成后返回当前设置，不会返回 [Settings.dummy]。已经加载完时直接返回；读盘彻底失败时抛错而非永久挂起。 */
+    suspend fun awaitLoaded(): Settings {
+        loadError.value?.let { throw it }
+        if (!state.value.init) return state.value
+        return settingsFlowRaw.first()
+    }
 
     private val stateLock = Any()
 
     // 已经落盘的那一份，只在持有 persistMutex 时读写。
     // 启动后第一次写入前是 null，那一次整份写入：读盘时规整过、补出来的值要固定到盘上，不能只留在内存里
     private var persisted: Settings? = null
+    private var failedOnDisk: Set<String> = emptySet()
     private val persistMutex = Mutex()
 
     init {
@@ -283,18 +315,19 @@ class SettingsStore internal constructor(
         scope.launch(Dispatchers.Default) {
             state.value = try {
                 val raw = preferencesFlow.first().toSettings()
+                failedOnDisk = raw.failedFields
                 // 规整只是把值修正到合法范围，出错时用读出的原值继续，不能因为它让启动失败
                 runCatching { raw.normalized() }.getOrElse {
-                    Log.e(TAG, "Failed to normalize settings, using the raw values", it)
+                    Log.e(TAG, "Failed to normalize settings, using raw values: ${it.javaClass.simpleName}")
                     raw
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                // 读不出设置就不能带着占位值继续运行：界面上是一份默认设置，而任何修改都落不了盘
-                Log.e(TAG, "Failed to load settings", e)
-                Runtime.getRuntime().halt(1)
-                throw e
+                // 读不出设置就不能带着占位值继续运行：记录失败原因唤醒 awaitLoaded 避免永久死锁
+                Log.e(TAG, "Failed to load settings: ${e.javaClass.simpleName}", e)
+                loadError.value = e
+                return@launch
             }
         }
     }
@@ -321,11 +354,14 @@ class SettingsStore internal constructor(
      *
      * 没有「传入整份设置」的版本：界面手里的那份可能已经过时，整份写回会盖掉这期间别处的修改。
      */
-    suspend fun update(fn: (Settings) -> Settings) {
+    suspend fun update(fn: (Settings) -> Settings) = update(resetKey = null, fn = fn)
+
+    private suspend fun update(resetKey: String?, fn: (Settings) -> Settings) {
         // 加载完成前的修改等真实设置出来再应用。已加载时这里不能挂起：输入框、slider 依赖修改同步生效
         if (state.value.init) awaitLoaded()
         synchronized(stateLock) {
-            val updated = fn(state.value)
+            val previous = state.value
+            val updated = fn(previous).afterEdit(previous, resetKey)
             if (updated.init) {
                 Log.w(TAG, "Cannot update dummy settings")
                 return
@@ -337,6 +373,36 @@ class SettingsStore internal constructor(
         persist()
     }
 
+    // 媒体事务在失败时会删除新文件，因而不能提前将指向它们的助手发布给其他写入者。
+    internal suspend fun importAssistant(assistant: Assistant, books: List<Lorebook>) {
+        awaitLoaded()
+        withContext(NonCancellable + Dispatchers.Default) {
+            persistMutex.withLock {
+                val before = state.value
+                // 追加导入必须基于完整列表；否则一次导入会把旧列表替换成单张卡并清掉原绑定。
+                require(ASSISTANTS.name !in before.failedFields) { "助手列表读取失败，请先修复后再导入" }
+                require(books.isEmpty() || LOREBOOKS.name !in before.failedFields) { "世界书列表读取失败，请先修复后再导入" }
+                require(before.assistants.none { it.id == assistant.id }) { "Duplicate assistant ID" }
+                val linked = assistant.copy(
+                    lorebookIds = assistant.lorebookIds + books.map { it.id },
+                    cardImportedAtMillis = assistant.tavernData?.let { System.currentTimeMillis() },
+                )
+                fun Settings.appendCard(card: Assistant) = copy(
+                    assistants = assistants + card,
+                    lorebooks = (lorebooks + books).distinctBy { it.id },
+                )
+                val saved = before.appendCard(linked).normalized()
+                val card = saved.assistants.single { it.id == assistant.id }
+                persistLocked(saved)
+                synchronized(stateLock) {
+                    // Normal updates can publish while disk IO is in flight; their persist() queues behind us.
+                    val current = state.value
+                    state.value = if (current === before) saved else current.appendCard(card)
+                }
+            }
+        }
+    }
+
     // 兼容旧调用方的整份写法：以传入快照为基底走同一条 update 管线
     suspend fun update(settings: Settings) = update { settings }
 
@@ -346,14 +412,18 @@ class SettingsStore internal constructor(
     private suspend fun persist() {
         withContext(NonCancellable + Dispatchers.Default) {
             persistMutex.withLock {
-                val latest = state.value
-                val base = persisted
-                if (latest !== base) {
-                    dataStore.edit { preferences -> preferences.putSettings(latest, base) }
-                    persisted = latest
-                }
+                persistLocked(state.value)
             }
         }
+    }
+
+    private suspend fun persistLocked(latest: Settings) {
+        if (latest === persisted) return
+        dataStore.edit { preferences ->
+            preferences.putSettings(latest, persisted, skipLaunchCount = true, failedOnDisk = failedOnDisk)
+        }
+        persisted = latest
+        failedOnDisk = latest.failedFields
     }
 
     /** 盘上占用不小于 [minChars] 个字符的字段：key 名和字符数，从大到小。只看原始字符串，不解码。 */
@@ -369,7 +439,7 @@ class SettingsStore internal constructor(
     /** 把 [keyName] 对应的字段恢复成默认值，返回时已经落盘。认不出的 key 不做任何事。 */
     suspend fun resetStoredField(keyName: String) {
         val field = SETTINGS_FIELDS.find { it.key.name == keyName } ?: return
-        update { field.reset(it) }
+        update(resetKey = keyName) { field.reset(it) }
     }
 
     // 只原子地修改单个 key，不经过 Settings

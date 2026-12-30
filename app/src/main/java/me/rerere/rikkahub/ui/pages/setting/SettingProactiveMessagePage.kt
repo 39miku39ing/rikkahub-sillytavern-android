@@ -31,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -101,24 +102,39 @@ fun SettingProactiveMessagePage(
         ?: stringResource(R.string.proactive_use_current_assistant)
     var assistantPickerExpanded by remember { mutableStateOf(false) }
     var conversationPickerExpanded by remember { mutableStateOf(false) }
-    var conversations by remember(assistantIdForEffective) {
+    val pinnedId = proactive.conversationId
+    var conversations by remember(assistantIdForEffective, pinnedId) {
         mutableStateOf<List<Triple<String, String, Long>>>(emptyList())
     }
-    var conversationLoadFailed by remember(assistantIdForEffective) { mutableStateOf(false) }
-    LaunchedEffect(assistantIdForEffective) {
+    var conversationLoadFailed by remember(assistantIdForEffective, pinnedId) { mutableStateOf(false) }
+    LaunchedEffect(assistantIdForEffective, pinnedId, untitledConversation) {
         try {
             conversations = conversationRepository
                 .getRecentConversationTitles(assistantIdForEffective, limit = 50)
                 .map { Triple(it.id, it.title.ifBlank { untitledConversation }, it.updateAt) }
+            if (pinnedId.isNotBlank() && conversations.none { it.first == pinnedId }) {
+                val pinned = conversationRepository.getConversationById(Uuid.parse(pinnedId))
+                if (pinned == null || pinned.assistantId != assistantIdForEffective) {
+                    conversationLoadFailed = true
+                    return@LaunchedEffect
+                }
+                conversations = listOf(
+                    Triple(pinnedId, pinned.title.ifBlank { untitledConversation }, pinned.updateAt.toEpochMilli())
+                ) + conversations
+            }
             conversationLoadFailed = false
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e("ProactiveSetting", "Failed to load conversations", e)
-            conversations = emptyList()
             conversationLoadFailed = true
         }
     }
-    val conversationLabel = conversations.firstOrNull { it.first == proactive.conversationId }?.second
-        ?: stringResource(R.string.proactive_conversation_auto)
+    val conversationLabel = if (pinnedId.isBlank()) {
+        stringResource(R.string.proactive_conversation_auto)
+    } else {
+        conversations.firstOrNull { it.first == pinnedId }?.second ?: pinnedId
+    }
 
     // 日志内容随对话框打开时重新取，避免看到打开那一刻的旧快照
     val logText = remember(showLogDialog) {
@@ -218,7 +234,7 @@ fun SettingProactiveMessagePage(
                                 if (triggerTime != null && triggerTime > nowTick) {
                                     val remaining = triggerTime - nowTick
                                     val sdf = java.text.SimpleDateFormat(
-                                        "yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault()
+                                        "yyyy-MM-dd HH:mm:ss", androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
                                     )
                                     Text(
                                         stringResource(
@@ -420,7 +436,7 @@ fun SettingProactiveMessagePage(
                             label = stringResource(R.string.proactive_use_current_assistant),
                             selected = proactive.assistantId.isBlank(),
                             onClick = {
-                                applySetting(proactive.copy(assistantId = ""))
+                                applySetting(proactive.selectAssistant(""))
                                 assistantPickerExpanded = false
                             },
                         )
@@ -432,7 +448,7 @@ fun SettingProactiveMessagePage(
                             selected = proactive.assistantId.isNotBlank() &&
                                 assistant.id.toString() == proactive.assistantId,
                             onClick = {
-                                applySetting(proactive.copy(assistantId = assistant.id.toString()))
+                                applySetting(proactive.selectAssistant(assistant.id.toString()))
                                 assistantPickerExpanded = false
                             },
                         )
@@ -458,12 +474,7 @@ fun SettingProactiveMessagePage(
                             label = stringResource(R.string.proactive_conversation_auto),
                             selected = proactive.conversationId.isBlank(),
                             onClick = {
-                                applySetting(
-                                    proactive.copy(
-                                        conversationId = "",
-                                        assistantId = assistantIdForEffective.toString(),
-                                    )
-                                )
+                                applySetting(proactive.copy(conversationId = ""))
                                 conversationPickerExpanded = false
                             },
                         )
@@ -473,7 +484,7 @@ fun SettingProactiveMessagePage(
                         PickerRow(
                             label = title,
                             secondary = if (updateAt > 0) java.text.SimpleDateFormat(
-                                "yyyy-MM-dd HH:mm", java.util.Locale.getDefault()
+                                "yyyy-MM-dd HH:mm", androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
                             ).format(java.util.Date(updateAt)) else null,
                             selected = id == proactive.conversationId,
                             onClick = {
@@ -558,6 +569,7 @@ private fun ProactiveMessageLogDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.proactive_log_title)) },
@@ -584,7 +596,7 @@ private fun ProactiveMessageLogDialog(
                 context.writeClipboardText(text)
                 Toast.makeText(
                     context,
-                    context.getString(R.string.proactive_log_copied),
+                    resources.getString(R.string.proactive_log_copied),
                     Toast.LENGTH_SHORT,
                 ).show()
             }) {

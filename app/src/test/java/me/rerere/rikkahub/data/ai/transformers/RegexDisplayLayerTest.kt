@@ -11,48 +11,38 @@ import java.io.File
 
 /**
  * 前端卡的 HTML 挂在 markdownOnly 正则的 replaceString 上，只有显示层会用它。
- * 提示词层那条链的产物会被写回会话（ChatService 消费 GenerationChunk.Messages），
- * 带上它就会把整份卡片 HTML 灌进消息正文，所以两层必须是两个 transformer。
+ * ChatService 会保存 GenerationChunk.Messages，生成管线必须保留正则处理前的正文。
  */
 class RegexDisplayLayerTest {
 
-    private val cardFile = File("/tmp/card.json")
-
-    private fun cardRegexes(): List<me.rerere.rikkahub.data.model.AssistantRegex>? {
-        if (!cardFile.exists()) return null
-        val root = kotlinx.serialization.json.Json.parseToJsonElement(cardFile.readText())
-            as kotlinx.serialization.json.JsonObject
-        val data = root["data"] as kotlinx.serialization.json.JsonObject
-        val ext = data["extensions"] as kotlinx.serialization.json.JsonObject
-        return SillyTavernRegexImporter.parse(ext["regex_scripts"].toString())
-    }
-
     @Test
     fun `markdownOnly card regex only fires on the display layer`() {
-        val regexes = cardRegexes() ?: return
-        val display = regexes.filter { it.visualOnly && it.enabled }
-        assertTrue("真卡应含 markdownOnly 正则", display.isNotEmpty())
+        val greeting = "<status>晴天</status>"
+        val regexes = SillyTavernRegexImporter.parse(
+            """[{
+                "scriptName": "天气卡",
+                "findRegex": "/<status>(.*?)<\\/status>/g",
+                "replaceString": "<html><head><style>p{color:blue}</style></head><body><p>$1</p></body></html>",
+                "placement": [2], "markdownOnly": true, "promptOnly": false
+            }]""",
+        )
+        assertTrue(regexes.single().visualOnly && regexes.single().enabled)
         val assistant = Assistant(name = "card", regexes = regexes)
-        val greeting = kotlinx.serialization.json.Json.parseToJsonElement(
-            File("/tmp/card.json").readText()
-        ).let { it as kotlinx.serialization.json.JsonObject }["data"]!!
-            .let { it as kotlinx.serialization.json.JsonObject }["alternate_greetings"]!!
-            .let { it as kotlinx.serialization.json.JsonArray }[0]
-            .let { (it as kotlinx.serialization.json.JsonPrimitive).content }
         val messages = listOf(UIMessage.assistant(greeting))
 
         val forPrompt = messages.replaceRegexesForDisplay(assistant, null, visual = false)
         assertEquals(
-            "提示词层不得展开卡片 HTML（产物会被写回会话）",
+            "提示词层不得展开卡片 HTML",
             greeting,
             forPrompt[0].toText(),
         )
 
         val forDisplay = messages.replaceRegexesForDisplay(assistant, null, visual = true)
-        assertTrue(
-            "显示层必须展开成完整 HTML 文档",
-            forDisplay[0].toText().contains("<html") && forDisplay[0].toText().contains("<style"),
+        assertEquals(
+            "<html><head><style>p{color:blue}</style></head><body><p>晴天</p></body></html>",
+            forDisplay.single().toText(),
         )
+        assertEquals(greeting, messages.single().toText())
     }
 
     @Test
@@ -71,19 +61,18 @@ class RegexDisplayLayerTest {
     }
 
     @Test
-    fun `the webview display chain carries only the display-layer transformer`() {
-        val page = File(
-            "/home/miaowu/Documents/rikka/rikkahub-plus/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatPage.kt"
-        )
-        if (!page.exists()) return
-        val text = page.readText()
-        val chain = text.substring(text.indexOf("conversation.currentMessages.visualTransforms"))
-            .take(600)
-        assertTrue("展示链必须用显示层 transformer", chain.contains("RegexVisualTransformer"))
-        assertTrue(
-            "展示链不得同时带上提示词层 transformer（非幂等规则会被跑两次）",
-            !chain.contains("RegexOutputTransformer"),
-        )
+    fun `only display code applies streaming and completed output regexes`() {
+        val root = listOf(File("src/main/java"), File("app/src/main/java"))
+            .map { it.resolve("me/rerere/rikkahub") }.first { it.isDirectory }
+        val page = root.resolve("ui/pages/chat/ChatPage.kt").readText()
+        assertTrue(page.contains("RegexVisualTransformer"))
+        assertTrue(page.contains("RegexVisualCompletedOnlyTransformer"))
+        for (path in listOf("data/ai/GenerationLoop.kt", "data/ai/ChatRequestFactory.kt", "service/ChatService.kt")) {
+            val source = root.resolve(path).readText()
+            for (symbol in listOf("RegexOutputTransformer", "applyStreamingRegexTail", "RegexVisualTransformer", "RegexVisualCompletedOnlyTransformer")) {
+                assertTrue("$path 不得将 $symbol 写入历史", symbol !in source)
+            }
+        }
     }
 
     @Test

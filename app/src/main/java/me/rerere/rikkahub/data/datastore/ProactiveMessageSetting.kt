@@ -38,6 +38,10 @@ data class ProactiveMessageSetting(
         const val MAX_INTERVAL_MINUTES = 60 * 24 * 365
     }
 
+    /** 固定对话只随原助手保留；切回跟随当前助手时也要解除绑定。 */
+    fun selectAssistant(id: String): ProactiveMessageSetting =
+        if (id == assistantId && id.isNotBlank()) this else copy(assistantId = id, conversationId = "")
+
     /**
      * 归一化：把非法值夹回合理范围，并保证 min <= max。
      *

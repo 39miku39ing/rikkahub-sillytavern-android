@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.createBitmap
@@ -65,6 +66,7 @@ import org.koin.compose.koinInject
 @Composable
 fun SettingWeixinBotPage(vm: SettingVM = koinViewModel()) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val client: WeixinBotClient = koinInject()
     val scope = rememberCoroutineScope()
     val settings by vm.settings.collectAsStateWithLifecycle()
@@ -166,22 +168,22 @@ fun SettingWeixinBotPage(vm: SettingVM = koinViewModel()) {
                                 onClick = {
                                     scope.launch {
                                         isLoggingIn = true
-                                        loginStatus = context.getString(R.string.weixin_bot_fetching_qrcode)
+                                        loginStatus = resources.getString(R.string.weixin_bot_fetching_qrcode)
                                         try {
                                             val qr = client.getQrcode(botSetting.baseUrl)
                                             qrContent = qr.qrcodeImgContent
-                                            loginStatus = context.getString(R.string.weixin_bot_scan_prompt)
+                                            loginStatus = resources.getString(R.string.weixin_bot_scan_prompt)
                                             qrBitmap = withContext(Dispatchers.Default) {
                                                 runCatching { renderQrCode(qr.qrcodeImgContent, 480) }
                                                     .onFailure {
-                                                        loginStatus = context.getString(
+                                                        loginStatus = resources.getString(
                                                             R.string.weixin_bot_qr_render_failed, it.message.orEmpty()
                                                         )
                                                     }
                                                     .getOrNull()
                                             }
                                             // 轮询扫码状态, 最多 5 分钟
-                                            val waitingStatus = context.getString(R.string.weixin_bot_waiting_scan)
+                                            val waitingStatus = resources.getString(R.string.weixin_bot_waiting_scan)
                                             val deadline = System.currentTimeMillis() + 5 * 60_000
                                             var currentQrcode = qr.qrcode
                                             var refreshCount = 0
@@ -197,17 +199,17 @@ fun SettingWeixinBotPage(vm: SettingVM = koinViewModel()) {
                                                                 botId = st.botId ?: "",
                                                             )
                                                         )
-                                                        loginStatus = context.getString(R.string.weixin_bot_login_success)
+                                                        loginStatus = resources.getString(R.string.weixin_bot_login_success)
                                                         confirmed = true
                                                     }
-                                                    "scaned" -> loginStatus = context.getString(R.string.weixin_bot_scanned)
+                                                    "scaned" -> loginStatus = resources.getString(R.string.weixin_bot_scanned)
                                                     "expired" -> {
                                                         refreshCount++
                                                         if (refreshCount > 3) {
-                                                            loginStatus = context.getString(R.string.weixin_bot_qr_expired_many)
+                                                            loginStatus = resources.getString(R.string.weixin_bot_qr_expired_many)
                                                             break
                                                         }
-                                                        loginStatus = context.getString(R.string.weixin_bot_qr_expired_refresh)
+                                                        loginStatus = resources.getString(R.string.weixin_bot_qr_expired_refresh)
                                                         val newQr = client.getQrcode(botSetting.baseUrl)
                                                         currentQrcode = newQr.qrcode
                                                         qrBitmap = withContext(Dispatchers.Default) {
@@ -220,11 +222,11 @@ fun SettingWeixinBotPage(vm: SettingVM = koinViewModel()) {
                                                 delay(1000)
                                             }
                                             if (!confirmed && loginStatus == waitingStatus) {
-                                                loginStatus = context.getString(R.string.weixin_bot_login_timeout)
+                                                loginStatus = resources.getString(R.string.weixin_bot_login_timeout)
                                             }
                                             qrBitmap = null
                                         } catch (e: Exception) {
-                                            loginStatus = context.getString(
+                                            loginStatus = resources.getString(
                                                 R.string.weixin_bot_login_failed,
                                                 e.message ?: e::class.simpleName.orEmpty()
                                             )
@@ -242,7 +244,7 @@ fun SettingWeixinBotPage(vm: SettingVM = koinViewModel()) {
                             }
                         }
                     )
-                    if (loginStatus.isNotBlank() && loginStatus != context.getString(R.string.weixin_bot_not_logged_in)) {
+                    if (loginStatus.isNotBlank() && loginStatus != resources.getString(R.string.weixin_bot_not_logged_in)) {
                         item(
                             headlineContent = { Text(stringResource(R.string.weixin_bot_status)) },
                             supportingContent = { Text(loginStatus) }
@@ -255,7 +257,7 @@ fun SettingWeixinBotPage(vm: SettingVM = koinViewModel()) {
                                 FilledTonalButton(onClick = {
                                     WeixinBotService.stop(context)
                                     update(botSetting.copy(botToken = "", botId = ""))
-                                    loginStatus = context.getString(R.string.weixin_bot_logged_out)
+                                    loginStatus = resources.getString(R.string.weixin_bot_logged_out)
                                 }) { Text(stringResource(R.string.weixin_bot_logout_button)) }
                             }
                         )

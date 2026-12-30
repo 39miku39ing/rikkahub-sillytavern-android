@@ -1,20 +1,25 @@
 package me.rerere.rikkahub
 
+import me.rerere.rikkahub.ui.theme.LocalSceneShown
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -23,17 +28,32 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.res.stringResource
@@ -43,13 +63,22 @@ import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
+import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
+import androidx.navigation3.scene.OverlayScene
+import androidx.navigation3.scene.Scene
+import androidx.navigation3.scene.SceneStrategy
+import androidx.navigation3.scene.SceneStrategyScope
 import androidx.navigation3.ui.NavDisplay
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.zIndex
 import coil3.ImageLoader
 import coil3.compose.AsyncImage
 import coil3.compose.setSingletonImageLoaderFactory
@@ -61,8 +90,12 @@ import coil3.request.crossfade
 import coil3.svg.SvgDecoder
 import me.rerere.ui.toast.Toaster
 import me.rerere.ui.toast.rememberToasterState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
+import kotlin.math.roundToInt
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.DatabaseMigrationTracker
 import me.rerere.rikkahub.data.db.MigrationState
@@ -71,8 +104,8 @@ import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.repository.MediaCreationRepository
 import me.rerere.rikkahub.service.MediaCreationForegroundService
 import me.rerere.rikkahub.ui.activity.SafeModeActivity
-import me.rerere.rikkahub.ui.components.ui.BACKUP_REMINDER_LAUNCH_INTERVAL
 import me.rerere.rikkahub.ui.components.ui.BackupLaunchReminderDialog
+import me.rerere.rikkahub.ui.components.ui.shouldShowLaunchReminder
 import me.rerere.rikkahub.ui.components.ui.TTSController
 import me.rerere.rikkahub.ui.context.LocalASRState
 import me.rerere.rikkahub.ui.context.LocalNavController
@@ -168,7 +201,23 @@ import me.rerere.rikkahub.ui.pages.share.handler.ShareHandlerPage
 import me.rerere.rikkahub.ui.pages.stats.StatsPage
 import me.rerere.rikkahub.ui.pages.translator.TranslatorPage
 import me.rerere.rikkahub.ui.pages.webview.WebViewPage
+import dev.chrisbanes.haze.hazeSource
+import dev.chrisbanes.haze.rememberHazeState
+import me.rerere.rikkahub.ui.hooks.rememberAmoledDarkMode
+import me.rerere.rikkahub.ui.theme.LiquidGlassAmbientBackdrop
+import me.rerere.rikkahub.ui.theme.LiquidGlassSheetHostState
+import me.rerere.rikkahub.ui.theme.LiquidGlassSheetOverlayHost
+import me.rerere.rikkahub.ui.theme.LocalBackdropOnlyHazeState
+import me.rerere.rikkahub.ui.theme.LocalDarkMode
+import me.rerere.rikkahub.ui.theme.LocalHazeState
+import me.rerere.rikkahub.ui.theme.LocalLiquidGlassSheetHost
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.LocalSceneCovered
+import me.rerere.rikkahub.ui.theme.LocalSceneTopActive
 import me.rerere.rikkahub.ui.theme.LocalSettingsBackdropActive
+import me.rerere.rikkahub.ui.theme.PreBlurredBackdropHost
+import me.rerere.rikkahub.ui.theme.warmUpSettingBackdrop
+import me.rerere.rikkahub.ui.theme.isGlass
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import me.rerere.rikkahub.utils.CrashHandler
 import me.rerere.rikkahub.utils.openUsageAccessSettings
@@ -180,27 +229,27 @@ import kotlin.uuid.Uuid
 import me.rerere.rikkahub.ui.pages.onboarding.OnboardingPage
 import me.rerere.rikkahub.ui.pages.onboarding.OnboardingState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import kotlinx.coroutines.flow.first
-import androidx.compose.ui.platform.LocalContext
-import me.rerere.rikkahub.utils.l10n
 
 private const val TAG = "RouteActivity"
 private const val ACTION_TRANSLATE = "me.rerere.rikkahub.action.TRANSLATE"
 private const val ACTION_MEDIA_CREATION = "me.rerere.rikkahub.action.MEDIA_CREATION"
-private const val ACTION_DATA_RESCUE = "me.rerere.rikkahub.action.DATA_RESCUE"
+internal const val ACTION_DATA_RESCUE = "me.rerere.rikkahub.action.DATA_RESCUE"
 internal const val ACTION_MINI_APP = "me.rerere.rikkahub.action.MINI_APP"
 internal const val EXTRA_MINI_APP_PLUGIN_ID = "miniAppPluginId"
 internal const val EXTRA_MINI_APP_ID = "miniAppId"
+
+internal fun shouldEnterSafeMode(hasCrashed: Boolean, action: String?): Boolean =
+    hasCrashed && action != ACTION_DATA_RESCUE
 
 class RouteActivity : ComponentActivity() {
     private val okHttpClient by inject<OkHttpClient>()
     private val settingsStore by inject<SettingsStore>()
     private val mediaCreationRepository by inject<MediaCreationRepository>()
-    private var navStack: MutableList<NavKey>? = null
+    private var navStack by mutableStateOf<TrackedNavBackStack?>(null, referentialEqualityPolicy())
+    private var rescueLaunch by mutableStateOf(false)
     private val pendingIntents = ArrayDeque<Intent>()
 
     // Volume key listener registry — last registered handler wins
@@ -219,26 +268,31 @@ class RouteActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    private fun redirectToSafeModeIfNeeded(): Boolean {
+        if (!shouldEnterSafeMode(CrashHandler.hasCrashed(this), intent.action)) return false
+        startActivity(Intent(this, SafeModeActivity::class.java))
+        finish()
+        return true
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         disableNavigationBarContrast()
         super.onCreate(savedInstanceState)
-        if (CrashHandler.hasCrashed(this)) {
-            startActivity(Intent(this, SafeModeActivity::class.java))
-            finish()
-            return
-        }
+        if (redirectToSafeModeIfNeeded()) return
+        rescueLaunch = intent.action == ACTION_DATA_RESCUE
         // Android 13+ 请求通知权限（后台生成需要）
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        if (!rescueLaunch && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1001)
         }
-        if (savedInstanceState == null) {
+        if (!rescueLaunch && savedInstanceState == null) {
             handleIntent(intent)
         }
         setContent {
-            RikkahubTheme {
+            val isChatOnTop by remember { derivedStateOf { navStack?.lastOrNull() is Screen.Chat } }
+            RikkahubTheme(isChatRoute = isChatOnTop) {
                 setSingletonImageLoaderFactory { context ->
                     ImageLoader.Builder(context)
                         .crossfade(true)
@@ -272,6 +326,14 @@ class RouteActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (redirectToSafeModeIfNeeded()) return
+        if (intent.action == ACTION_DATA_RESCUE) {
+            pendingIntents.clear()
+            navStack = null
+            rescueLaunch = true
+            return
+        }
+        rescueLaunch = false
         handleIntent(intent)
     }
 
@@ -287,7 +349,6 @@ class RouteActivity : ComponentActivity() {
                 openNewMediaCreation(backStack)
                 null
             }
-            ACTION_DATA_RESCUE -> Screen.DataRescue
             ACTION_MINI_APP -> Screen.PluginMiniApp(
                 pluginId = intent.getStringExtra(EXTRA_MINI_APP_PLUGIN_ID).orEmpty(),
                 miniAppId = intent.getStringExtra(EXTRA_MINI_APP_ID).orEmpty(),
@@ -326,6 +387,32 @@ class RouteActivity : ComponentActivity() {
     fun AppRoutes() {
         val toastState = rememberToasterState()
         val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+        // 独立根栈：即使设置读盘挂起或失败，也能修复数据；返回时不创建聊天页。
+        if (rescueLaunch) {
+            val startScreen = Screen.DataRescue
+            val rescueStack = rememberNavBackStack(startScreen)
+            CompositionLocalProvider(
+                LocalNavController provides Navigator(rescueStack, onRootBack = { finish() }),
+                LocalSettings provides settings,
+                LocalToaster provides toastState,
+            ) {
+                val amoled by rememberAmoledDarkMode()
+                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+                    if (LocalMaterialMode.current.isGlass && !(LocalDarkMode.current && amoled)) {
+                        LiquidGlassAmbientBackdrop(modifier = Modifier.matchParentSize(), subtle = true)
+                    }
+                    NavDisplay(
+                        backStack = rescueStack,
+                        onBack = { finish() },
+                        entryProvider = entryProvider {
+                            entry<Screen.DataRescue> { DataRescuePage() }
+                        },
+                    )
+                    Toaster(state = toastState, modifier = Modifier.align(Alignment.TopCenter))
+                }
+            }
+            return
+        }
         val tts = rememberCustomTtsState()
         val asr = rememberCustomAsrState()
         val eventBus = koinInject<AppEventBus>()
@@ -365,15 +452,25 @@ class RouteActivity : ComponentActivity() {
         //
         // 而 startScreen 只算一次（rememberNavBackStack 持有它），
         // 算错就定死了。所以这里先等一次「已加载」信号。
-        var settingsLoaded by remember { mutableStateOf(settings.init) }
+        var settingsLoaded by remember { mutableStateOf(!settings.init) }
+        var settingsFailed by remember { mutableStateOf(false) }
         LaunchedEffect(Unit) {
-            // 用 settingsFlowRaw 等第一次真实数据到达。
-            // settingsFlow 是 StateFlow，它会立刻给出初值，等不到加载完成。
-            settingsStore.settingsFlowRaw.first()
-            settingsLoaded = true
+            try {
+                settingsStore.settingsFlowRaw.first()
+                settingsLoaded = true
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                settingsFailed = true
+            }
         }
-
-        if (!settingsLoaded) {
+        if (settingsFailed) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                androidx.compose.material3.Text(androidx.compose.ui.res.stringResource(R.string.settings_load_failed))
+            }
+            return
+        }
+        if (!settingsLoaded || settings.init) {
             // 加载中：先什么都不决定。这一屏通常只闪一下。
             Box(
                 modifier = Modifier.fillMaxSize(),
@@ -404,7 +501,8 @@ class RouteActivity : ComponentActivity() {
             )
         }
 
-        val backStack = rememberNavBackStack(startScreen)
+        val rawBackStack = rememberNavBackStack(startScreen)
+        val backStack = remember(rawBackStack) { TrackedNavBackStack(rawBackStack) }
         SideEffect {
             navStack = backStack
             while (pendingIntents.isNotEmpty()) {
@@ -423,80 +521,205 @@ class RouteActivity : ComponentActivity() {
             ) {
                 TTSController()
                 val settingBackdropPath = settings.displaySetting.settingBackgroundImagePath
-                val showSettingBackdrop = settingBackdropPath.isNotBlank() &&
-                    (backStack.lastOrNull() as? Screen)?.isSettingScreen() == true
+                val topRoute = backStack.lastOrNull() as? Screen
+                val isSettingRoute = topRoute?.isSettingScreen() == true
+                val isChatRoute = topRoute is Screen.Chat
+                val amoledDarkMode by rememberAmoledDarkMode()
+                val effectiveAmoledDarkMode = LocalDarkMode.current && amoledDarkMode
+                val isGlassMode = LocalMaterialMode.current.isGlass
+                val baseBackgroundColor = MaterialTheme.colorScheme.background
+                val globalHazeState = rememberHazeState()
+                val sheetBackdropHazeState = rememberHazeState()
+                val sheetHostState = remember { LiquidGlassSheetHostState() }
+                val hasActiveSheet = sheetHostState.entries.isNotEmpty()
+
+                // 主界面启动稳定后，在后台静默预热设置页壁纸原图与预模糊缓冲，确保点击进入设置第 1 帧零等待
+                val activityContext = LocalContext.current
+                val windowSize = LocalWindowInfo.current.containerSize
+                val settingOverlayArgb = baseBackgroundColor.copy(alpha = if (isGlassMode) 0.52f else 0.85f).toArgb()
+                val ambientDark = LocalDarkMode.current.takeIf { settingBackdropPath.isBlank() && isGlassMode && !effectiveAmoledDarkMode }
+                LaunchedEffect(settingBackdropPath, windowSize, settingOverlayArgb, ambientDark) {
+                    if ((settingBackdropPath.isNotBlank() || ambientDark != null) && windowSize.width >= 16 && windowSize.height >= 16) {
+                        delay(600L)
+                        warmUpSettingBackdrop(
+                            context = activityContext,
+                            imagePath = settingBackdropPath,
+                            viewportWidth = windowSize.width,
+                            viewportHeight = windowSize.height,
+                            overlayArgb = settingOverlayArgb,
+                            ambientDark = ambientDark,
+                        )
+                    }
+                }
+
+                // Nav3 OverlayScene 遮盖状态：按 key -> OverlayCoverageRecord(depth, controller) 记录已完全盖住底层的 Overlay，
+                // 严格按栈深度与 Controller 实例身份判断与清理，杜绝动画完成顺序竞态与同 key 新旧实例误删
+                val fullyCoveringOverlayDepths = remember { mutableStateMapOf<Any, OverlayCoverageRecord>() }
+                val chatCoveredState = remember {
+                    derivedStateOf { fullyCoveringOverlayDepths.isNotEmpty() }
+                }
+                val latestSettingBackdropPath by rememberUpdatedState(settingBackdropPath)
+                val latestIsGlassMode by rememberUpdatedState(isGlassMode)
+                val latestAmoledDarkMode by rememberUpdatedState(effectiveAmoledDarkMode)
+                val latestBaseBackground by rememberUpdatedState(baseBackgroundColor)
+                val keepChatSceneStrategy = remember(backStack) {
+                    KeepChatOverlaySceneStrategy(
+                        backStack = backStack,
+                        isSettingEntry = { entries ->
+                            (backStack.getOrNull(entries.lastIndex) as? Screen)?.isSettingScreen() == true
+                        },
+                        isOpaqueMediaEntry = { entries ->
+                            backStack.getOrNull(entries.lastIndex) is Screen.VideoCall
+                        },
+                        settingBackdropPathProvider = { latestSettingBackdropPath },
+                        isGlassModeProvider = { latestIsGlassMode },
+                        amoledDarkModeProvider = { latestAmoledDarkMode },
+                        baseBackgroundProvider = { latestBaseBackground },
+                        fullyCoveringOverlayDepths = fullyCoveringOverlayDepths,
+                    )
+                }
+
+                // 仅在栈内没有 ChatPage 走 Overlay 兜底时（如独立路由）由外层承接背景
+                val chatInBackStack = backStack.any { it is Screen.Chat }
+                val showOuterSettingBackdrop = !chatInBackStack && settingBackdropPath.isNotBlank() && isSettingRoute
+                val showOuterGlassAmbient = !chatInBackStack && isGlassMode && !effectiveAmoledDarkMode && !showOuterSettingBackdrop && !isChatRoute && topRoute !is Screen.VideoCall
+
+                CompositionLocalProvider(LocalLiquidGlassSheetHost provides sheetHostState) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .semantics { testTagsAsResourceId = true }
-                        .background(MaterialTheme.colorScheme.background)
+                        .background(baseBackgroundColor)
                 ) {
-                    if (showSettingBackdrop) {
-                        AsyncImage(
-                            model = settingBackdropPath,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.matchParentSize(),
-                        )
+                    // 仅当同 Window 二级弹窗打开且当前无 WebView 时才挂载整屏 Haze 2.0 采样源，平时零额外全屏离屏录制且纵深保护 WebView；
+                    // 同步向全局安全协议申报挂载状态，确保 WebView 子树绝不会在 sheetBackdropHazeState 未摘除前首帧挂载。
+                    val webViewActive = me.rerere.rikkahub.ui.components.richtext.WebViewPresence.active
+                    val sheetSourceAttached = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                        hasActiveSheet && !webViewActive
+                    me.rerere.rikkahub.ui.components.richtext.TrackUnsafeHazeHost(
+                        attached = sheetSourceAttached,
+                        global = true,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(if (sheetSourceAttached) Modifier.hazeSource(sheetBackdropHazeState) else Modifier)
+                    ) {
+                    if (showOuterSettingBackdrop) {
                         Box(
                             modifier = Modifier
                                 .matchParentSize()
-                                .background(MaterialTheme.colorScheme.background.copy(alpha = 0.85f)),
+                                .hazeSource(globalHazeState),
+                        ) {
+                            AsyncImage(
+                                model = settingBackdropPath,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.matchParentSize(),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .background(baseBackgroundColor.copy(alpha = if (isGlassMode) 0.52f else 0.85f)),
+                            )
+                        }
+                    } else if (showOuterGlassAmbient) {
+                        LiquidGlassAmbientBackdrop(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .hazeSource(globalHazeState),
+                            subtle = !isSettingRoute,
                         )
                     }
-                    CompositionLocalProvider(LocalSettingsBackdropActive provides showSettingBackdrop) {
-                        MaterialTheme(
-                            colorScheme = if (showSettingBackdrop) {
-                                MaterialTheme.colorScheme.copy(background = Color.Transparent)
-                            } else {
-                                MaterialTheme.colorScheme
-                            },
-                        ) {
+                    // 仅在独立无 Chat 路由挂载了外层背景时提供外层 Backdrop/Haze 源；
+                    // 绝不在顶层把 MaterialTheme.colorScheme.background 改为 Color.Transparent，
+                    // 既保证聊天页/WebView 保持真实背景色，也保证路由切换不触发顶层 MaterialTheme 重组。
+                    val hasOuterBackdrop = showOuterSettingBackdrop || showOuterGlassAmbient
+                    CompositionLocalProvider(
+                        LocalSettingsBackdropActive provides hasOuterBackdrop,
+                        LocalHazeState provides if (hasOuterBackdrop) globalHazeState else null,
+                        LocalBackdropOnlyHazeState provides if (hasOuterBackdrop) globalHazeState else null,
+                    ) {
                     NavDisplay(
                         backStack = backStack,
                         entryDecorators = listOf(
                             rememberSaveableStateHolderNavEntryDecorator(),
                             rememberViewModelStoreNavEntryDecorator(),
                         ),
+                        sceneStrategies = listOf(keepChatSceneStrategy),
                         modifier = Modifier.fillMaxSize(),
                         // 同一帧内连续两次返回时 NavDisplay 的返回状态还没更新，会多回调一次，不加判断会把栈弹空
                         onBack = { if (backStack.size > 1) backStack.removeLastOrNull() },
                         transitionSpec = {
-                            if (targetState.key is Screen.Chat || initialState.key is Screen.Chat) {
-                                fadeIn(tween(300)) togetherWith fadeOut(tween(300))
-                            } else if (backStack.size == 1) fadeIn() togetherWith fadeOut()
-                            else {
-                                slideInHorizontally { it } togetherWith
-                                    slideOutHorizontally { -it / 2 } + scaleOut(targetScale = 0.7f) + fadeOut()
+                            if (targetState.key is Screen.Chat && initialState.key is Screen.Chat) {
+                                fadeIn(tween(220)) togetherWith fadeOut(tween(220))
+                            } else if (backStack.size == 1) {
+                                fadeIn(tween(220)) togetherWith fadeOut(tween(220))
+                            } else {
+                                // 纯 GPU 位移 + 淡入淡出（不做整页 scale 缩放，避免含 Haze/LazyColumn 页面每帧重光栅化）
+                                (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 4 } + fadeIn(tween(210))) togetherWith
+                                    (slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 12 } + fadeOut(tween(180)))
                             }
                         },
                         popTransitionSpec = {
-                            if (targetState.key is Screen.Chat || initialState.key is Screen.Chat) {
-                                fadeIn(tween(300)) togetherWith fadeOut(tween(300))
+                            if (targetState.key is Screen.Chat && initialState.key is Screen.Chat) {
+                                fadeIn(tween(220)) togetherWith fadeOut(tween(220))
                             } else {
-                                slideInHorizontally { -it / 2 } + scaleIn(initialScale = 0.7f) + fadeIn() togetherWith
-                                    slideOutHorizontally { it }
+                                ((slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 12 } + fadeIn(tween(200))) togetherWith
+                                    (slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 3 } + fadeOut(tween(200))))
+                                    .apply { targetContentZIndex = -1f }
                             }
                         },
                         predictivePopTransitionSpec = {
-                            if (targetState.key is Screen.Chat || initialState.key is Screen.Chat) {
-                                fadeIn(tween(300)) togetherWith fadeOut(tween(300))
+                            if (targetState.key is Screen.Chat && initialState.key is Screen.Chat) {
+                                fadeIn(tween(220)) togetherWith fadeOut(tween(220))
                             } else {
-                                slideInHorizontally { -it / 2 } + scaleIn(initialScale = 0.7f) + fadeIn() togetherWith
-                                    slideOutHorizontally { it }
+                                ((slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 12 } + fadeIn(tween(200))) togetherWith
+                                    (slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 3 } + fadeOut(tween(200))))
+                                    .apply { targetContentZIndex = -1f }
                             }
                         },
                         entryProvider = entryProvider {
                             entry<Screen.Chat>(
-                                metadata = NavDisplay.transitionSpec { fadeIn() togetherWith fadeOut() }
-                                        + NavDisplay.popTransitionSpec { fadeIn() togetherWith fadeOut() }
+                                metadata = mapOf(METADATA_KEEP_CHAT_ALIVE to true),
                             ) { key ->
-                                ChatPage(
-                                    id = Uuid.parse(key.id),
-                                    text = key.text,
-                                    files = key.files.map { it.toUri() },
-                                    nodeId = key.nodeId?.let { Uuid.parse(it) }
-                                )
+                                // Chat 常驻在 OverlayScene 之下不被 dispose；被完全遮盖时移出视口外、清空无障碍语义并置 alpha=0，
+                                // 彻底阻断点击穿透、侧滑抽屉误触与 TalkBack 泄漏
+                                val chatCovered = chatCoveredState.value
+                                CompositionLocalProvider(
+                                    LocalSceneCovered provides chatCoveredState,
+                                    LocalSceneTopActive provides isChatRoute,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .layout { measurable, constraints ->
+                                                val placeable = measurable.measure(constraints)
+                                                val offscreenX = if (constraints.hasBoundedWidth) {
+                                                    constraints.maxWidth * 2
+                                                } else {
+                                                    placeable.width * 2
+                                                }
+                                                layout(placeable.width, placeable.height) {
+                                                    if (chatCoveredState.value) {
+                                                        placeable.place(offscreenX, 0)
+                                                    } else {
+                                                        placeable.place(0, 0)
+                                                    }
+                                                }
+                                            }
+                                            .then(if (chatCovered) Modifier.clearAndSetSemantics {} else Modifier)
+                                            .graphicsLayer { alpha = if (chatCoveredState.value) 0f else 1f },
+                                    ) {
+                                        ChatPage(
+                                            id = Uuid.parse(key.id),
+                                            text = key.text,
+                                            files = key.files.map { it.toUri() },
+                                            nodeId = key.nodeId?.let { Uuid.parse(it) },
+                                            messageId = key.messageId?.let { Uuid.parse(it) },
+                                        )
+                                    }
+                                }
                             }
 
                             entry<Screen.ShareHandler> { key ->
@@ -784,7 +1007,7 @@ class RouteActivity : ComponentActivity() {
                             entry<Screen.PluginFolder> { key ->
                                 PluginFolderPage(
                                     folderId = key.folderId,
-                                    onNavigateBack = { backStack.removeLastOrNull() },
+                                    onNavigateBack = { if (backStack.size > 1) backStack.removeLastOrNull() },
                                     onNavigateToDetail = { pluginId ->
                                         backStack.add(Screen.PluginDetail(pluginId))
                                     },
@@ -795,14 +1018,15 @@ class RouteActivity : ComponentActivity() {
                                 me.rerere.rikkahub.plugin.ui.PluginMiniAppPage(
                                     pluginId = key.pluginId,
                                     miniAppId = key.miniAppId,
-                                    onNavigateBack = { backStack.removeLastOrNull() },
+                                    assistantId = key.assistantId,
+                                    onNavigateBack = { if (backStack.size > 1) backStack.removeLastOrNull() },
                                 )
                             }
 
                             entry<Screen.PluginDetail> { key ->
                                 PluginDetailPage(
                                     pluginId = key.pluginId,
-                                    onNavigateBack = { backStack.removeLastOrNull() },
+                                    onNavigateBack = { if (backStack.size > 1) backStack.removeLastOrNull() },
                                 )
                             }
 
@@ -871,27 +1095,28 @@ class RouteActivity : ComponentActivity() {
                             }
 
                             entry<Screen.VoiceCall> { key ->
-                                VoiceCallPage(conversationId = Uuid.parse(key.conversationId), onBack = { backStack.removeLastOrNull() })
+                                VoiceCallPage(
+                                    conversationId = Uuid.parse(key.conversationId),
+                                    onBack = { if (backStack.size > 1) backStack.removeLastOrNull() },
+                                )
                             }
 
                             entry<Screen.VideoCall> { key ->
-                                VideoCallPage(conversationId = Uuid.parse(key.conversationId), onBack = { backStack.removeLastOrNull() })
+                                VideoCallPage(
+                                    conversationId = Uuid.parse(key.conversationId),
+                                    onBack = { if (backStack.size > 1) backStack.removeLastOrNull() },
+                                )
                             }
 
                         }
                     )
-                        }
                     }
-                    if (BuildConfig.DEBUG) {
-                        Text(
-                            text = l10n("[开发模式]", "[Developer mode]"),
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .padding(top = 4.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
-                        )
                     }
+                    // 同 Window 二级液态玻璃浮层（直连 sheetBackdropHazeState 实现 24dp 背景虚化 + 40dp 面板折射）
+                    LiquidGlassSheetOverlayHost(
+                        hostState = sheetHostState,
+                        backdropHazeState = sheetBackdropHazeState,
+                    )
                     AnimatedVisibility(
                         visible = migrationState is MigrationState.Migrating,
                         enter = fadeIn(),
@@ -933,6 +1158,7 @@ class RouteActivity : ComponentActivity() {
                         onNavigateToBackup = { backStack.add(Screen.Backup) },
                     )
                 }
+                }
             }
         }
     }
@@ -941,7 +1167,7 @@ class RouteActivity : ComponentActivity() {
 /**
  * 启动次数触发的备份提醒宿主。
  *
- * 只在「第 N 次启动」这种整数倍节点上弹一次：第 1 次启动不弹，
+ * 备份提醒已开启且到期时，只在「第 N 次启动」这种整数倍节点上弹一次：第 1 次启动不弹，
  * 第 15、30、45… 次才弹；勾过「不再提醒」后永久关闭。
  * 同一次进程里弹过就不再弹，避免读盘后 launchCount 变化导致重复弹出。
  */
@@ -951,13 +1177,11 @@ private fun BackupLaunchReminderHost(onNavigateToBackup: () -> Unit) {
     val scope = rememberCoroutineScope()
     val launchCount by settingsStore.launchCountFlow.collectAsStateWithLifecycle(initialValue = 0)
     val disabled by settingsStore.backupLaunchReminderDisabledFlow
-        .collectAsStateWithLifecycle(initialValue = false)
+        .collectAsStateWithLifecycle(initialValue = true)
     var shown by rememberSaveable { mutableStateOf(false) }
 
-    val due = !disabled && !shown &&
-        launchCount >= BACKUP_REMINDER_LAUNCH_INTERVAL &&
-        launchCount % BACKUP_REMINDER_LAUNCH_INTERVAL == 0
-    if (!due) return
+    val settings = LocalSettings.current
+    if (shown || settings.init || !settings.backupReminderConfig.shouldShowLaunchReminder(launchCount, disabled)) return
 
     val rememberChoice: (Boolean) -> Unit = { dontRemindAgain ->
         shown = true
@@ -1009,7 +1233,9 @@ sealed interface Screen : NavKey {
         val id: String,
         val text: String? = null,
         val files: List<String> = emptyList(),
-        val nodeId: String? = null
+        val nodeId: String? = null,
+        val messageId: String? = null,
+        val searchRequestId: String? = null,
     ) : Screen
 
     @Serializable
@@ -1216,7 +1442,7 @@ sealed interface Screen : NavKey {
     data class PluginDetail(val pluginId: String) : Screen
 
     @Serializable
-    data class PluginMiniApp(val pluginId: String, val miniAppId: String) : Screen
+    data class PluginMiniApp(val pluginId: String, val miniAppId: String, val assistantId: Uuid? = null) : Screen
 
     @Serializable
     data class WorkspaceFileEditor(val id: String, val area: String, val path: String) : Screen
@@ -1268,4 +1494,586 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data class VideoCall(val conversationId: String) : Screen
+}
+
+private const val METADATA_KEEP_CHAT_ALIVE = "keep_chat_alive"
+
+private enum class OverlayStage {
+    Entering,
+    Shown,
+    PredictiveDragging,
+    Restoring,
+    Committing,
+    Removing,
+    Removed,
+}
+
+/**
+ * 为 [NavBackStack] 的每个栈槽位同步维护单调递增且 Compose 可观察的唯一 `entryId`：
+ * - 即使同帧将完全相同的 `data object` 或等值 `data class` 路由 pop 后再 push 到相同深度，
+ *   也会获得全新 `entryId`，彻底消除旧 Scene 误判自己仍为栈顶或复用到错误 Controller 的可能。
+ */
+private class TrackedNavBackStack(
+    private val delegate: MutableList<NavKey>,
+) : AbstractMutableList<NavKey>() {
+    private var nextEntryId: Long = 1L
+    private val entryIds = mutableStateListOf<Long>().apply {
+        repeat(delegate.size) { add(nextEntryId++) }
+    }
+
+    override val size: Int
+        get() = delegate.size
+
+    override fun get(index: Int): NavKey = delegate[index]
+
+    override fun add(index: Int, element: NavKey) {
+        delegate.add(index, element)
+        entryIds.add(index.coerceIn(0, entryIds.size), nextEntryId++)
+    }
+
+    override fun removeAt(index: Int): NavKey {
+        val removed = delegate.removeAt(index)
+        if (index in entryIds.indices) {
+            entryIds.removeAt(index)
+        }
+        return removed
+    }
+
+    override fun set(index: Int, element: NavKey): NavKey {
+        val prev = delegate.set(index, element)
+        if (index in entryIds.indices) {
+            entryIds[index] = nextEntryId++
+        }
+        return prev
+    }
+
+    override fun clear() {
+        delegate.clear()
+        entryIds.clear()
+    }
+
+    fun entryIdAt(index: Int): Long? = entryIds.getOrNull(index)
+}
+
+private data class OverlayCoverageRecord(
+    val depth: Int,
+    val controller: OverlaySceneController,
+)
+
+/**
+ * 与唯一入栈条目 [entryId] 绑定的 OverlayScene 动画与返回状态控制器：
+ * - 单一归一化进度 [progress]（`1f` 完整显示，`0f` 完全退出），PredictiveBackHandler 与 Nav3 `onRemove()` 共享；
+ * - 明确 7 态状态机 [stage] + 手势代次 [gestureGeneration] + 退出代次 [removalGeneration] + 防重入标记 [backCommitted]；
+ * - [disposed] 为非 Snapshot 字段，供 `calculateScene()` 零订阅判定复用与否，避免订阅高频阶段变化。
+ */
+private class OverlaySceneController(
+    val entryId: Long,
+    initialProgress: Float,
+) {
+    val progress: Animatable<Float, AnimationVector1D> = Animatable(initialProgress)
+    var stage by mutableStateOf(
+        if (initialProgress >= 0.999f) OverlayStage.Shown else OverlayStage.Entering,
+    )
+    var enterVersion by mutableIntStateOf(0)
+    var gestureGeneration: Int = 0
+    var removalGeneration: Int = 0
+    var disposed: Boolean = false
+    var backCommitted by mutableStateOf(false)
+}
+
+/**
+ * Navigation 3 自定义 OverlayScene 策略：
+ * 当返回栈底层存在 [Screen.Chat] 且栈顶为设置/历史等二级页面时，将其作为全屏 [OverlayScene] 叠加在上方，
+ * 让底层 [Screen.Chat] 始终留在组合树中不被 dispose——退回主界面时 0 冷重建、0 Markdown 重解析、0 列表重排版，
+ * 根治退回主界面时的首帧尖峰卡顿。
+ */
+private class KeepChatOverlaySceneStrategy(
+    private val backStack: TrackedNavBackStack,
+    private val isSettingEntry: (List<NavEntry<NavKey>>) -> Boolean,
+    private val isOpaqueMediaEntry: (List<NavEntry<NavKey>>) -> Boolean,
+    private val settingBackdropPathProvider: () -> String,
+    private val isGlassModeProvider: () -> Boolean,
+    private val amoledDarkModeProvider: () -> Boolean,
+    private val baseBackgroundProvider: () -> Color,
+    private val fullyCoveringOverlayDepths: SnapshotStateMap<Any, OverlayCoverageRecord>,
+) : SceneStrategy<NavKey> {
+    private val controllers = mutableMapOf<Long, OverlaySceneController>()
+
+    override fun SceneStrategyScope<NavKey>.calculateScene(
+        entries: List<NavEntry<NavKey>>,
+    ): Scene<NavKey>? {
+        if (entries.size < 2) return null
+        val top = entries.last()
+        if (top.metadata[METADATA_KEEP_CHAT_ALIVE] == true) return null
+        val hasChatBelow = entries.dropLast(1).any { it.metadata[METADATA_KEEP_CHAT_ALIVE] == true }
+        if (!hasChatBelow) return null
+
+        val key = top.contentKey
+        val stackDepth = entries.size
+        val entryId = backStack.entryIdAt(stackDepth - 1) ?: return null
+        val initialProgress = if (stackDepth < backStack.size) 1f else 0f
+        val existing = controllers[entryId]
+        val controller = if (existing != null && !existing.disposed && existing.entryId == entryId) {
+            existing
+        } else {
+            OverlaySceneController(entryId = entryId, initialProgress = initialProgress).also {
+                controllers[entryId] = it
+            }
+        }
+        val isSetting = isSettingEntry(entries)
+        val isOpaqueMedia = isOpaqueMediaEntry(entries)
+        return FullScreenOverlayScene(
+            key = key,
+            entryId = entryId,
+            stackDepth = stackDepth,
+            isCurrentTopProvider = {
+                backStack.size == stackDepth && backStack.entryIdAt(stackDepth - 1) == entryId
+            },
+            containsCurrentEntryProvider = {
+                backStack.entryIdAt(stackDepth - 1) == entryId
+            },
+            entry = top,
+            previousEntries = entries.dropLast(1),
+            overlaidEntries = entries.dropLast(1),
+            onBack = onBack,
+            isSetting = isSetting,
+            isOpaqueMedia = isOpaqueMedia,
+            controller = controller,
+            settingBackdropPathProvider = settingBackdropPathProvider,
+            isGlassModeProvider = isGlassModeProvider,
+            amoledDarkModeProvider = amoledDarkModeProvider,
+            baseBackgroundProvider = baseBackgroundProvider,
+            fullyCoveringOverlayDepths = fullyCoveringOverlayDepths,
+            onAnimationCleaned = {
+                controller.disposed = true
+                if (controllers[entryId] === controller) {
+                    controllers.remove(entryId)
+                }
+            },
+        )
+    }
+}
+
+private class FullScreenOverlayScene(
+    override val key: Any,
+    private val entryId: Long,
+    private val stackDepth: Int,
+    private val isCurrentTopProvider: () -> Boolean,
+    private val containsCurrentEntryProvider: () -> Boolean,
+    val entry: NavEntry<NavKey>,
+    override val previousEntries: List<NavEntry<NavKey>>,
+    override val overlaidEntries: List<NavEntry<NavKey>>,
+    private val onBack: () -> Unit,
+    private val isSetting: Boolean,
+    private val isOpaqueMedia: Boolean,
+    private val controller: OverlaySceneController,
+    private val settingBackdropPathProvider: () -> String,
+    private val isGlassModeProvider: () -> Boolean,
+    private val amoledDarkModeProvider: () -> Boolean,
+    private val baseBackgroundProvider: () -> Color,
+    private val fullyCoveringOverlayDepths: SnapshotStateMap<Any, OverlayCoverageRecord>,
+    private val onAnimationCleaned: () -> Unit,
+) : OverlayScene<NavKey> {
+    override val entries: List<NavEntry<NavKey>> = listOf(entry)
+
+    private fun clearOwnedCoverage() {
+        val current = fullyCoveringOverlayDepths[key]
+        if (current != null && current.depth == stackDepth && current.controller === controller) {
+            fullyCoveringOverlayDepths.remove(key)
+        }
+    }
+
+    private fun registerOwnedCoverage() {
+        fullyCoveringOverlayDepths[key] = OverlayCoverageRecord(
+            depth = stackDepth,
+            controller = controller,
+        )
+    }
+
+    override suspend fun onRemove() {
+        // 单一退出所有者：立刻递增退出代次并使所有现存手势失效，切回预渲染轻量态并解除本层遮盖标记
+        val removalGen = ++controller.removalGeneration
+        controller.gestureGeneration++
+        controller.stage = OverlayStage.Removing
+        controller.backCommitted = true
+        clearOwnedCoverage()
+        try {
+            val remaining = controller.progress.value.coerceIn(0f, 1f)
+            if (remaining > 0.01f) {
+                val durationMs = (220f * remaining).roundToInt().coerceIn(70, 220)
+                controller.progress.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing),
+                )
+            } else {
+                controller.progress.snapTo(0f)
+            }
+            if (controller.removalGeneration == removalGen) {
+                controller.stage = OverlayStage.Removed
+                onAnimationCleaned()
+            }
+        } catch (e: CancellationException) {
+            // 退场途中用户再次打开同一路由时 Nav3 会取消 onRemove 协程：
+            // 校验退出代次与阶段后再重置提交标记并递增 enterVersion，触发入场动画重新回到 1f
+            if (controller.removalGeneration == removalGen && controller.stage == OverlayStage.Removing) {
+                controller.backCommitted = false
+                controller.stage = OverlayStage.Entering
+                controller.enterVersion++
+            }
+            throw e
+        }
+    }
+
+    override val content: @Composable () -> Unit = {
+        val settingBackdropPath = settingBackdropPathProvider()
+        val isGlassMode = isGlassModeProvider()
+        val amoledDarkMode = amoledDarkModeProvider()
+        val baseBackground = baseBackgroundProvider()
+        val overlayHazeState = rememberHazeState()
+        val showBackdropImage = isSetting && settingBackdropPath.isNotBlank()
+        val showAmbient = isGlassMode && !amoledDarkMode && !showBackdropImage && !isOpaqueMedia
+        val hasOverlayBackdrop = showBackdropImage || showAmbient
+
+        val coveredByUpper = remember(key, stackDepth) {
+            derivedStateOf {
+                fullyCoveringOverlayDepths.values.any { it.depth > stackDepth }
+            }
+        }
+
+        // 使用 movableContentOf 保持页面状态，切换/清除设置壁纸时绝不重建页面（保留滚动位置/Tab/公告态）
+        val latestEntry by rememberUpdatedState(entry)
+        val latestOnBack by rememberUpdatedState(onBack)
+        val latestIsCurrentTopProvider by rememberUpdatedState(isCurrentTopProvider)
+        val latestContainsCurrentEntryProvider by rememberUpdatedState(containsCurrentEntryProvider)
+        val movableContent = remember(key) {
+            movableContentOf {
+                latestEntry.Content()
+            }
+        }
+
+        val sceneScope = rememberCoroutineScope()
+        val isActiveInTree = remember(controller) { mutableStateOf(true) }
+        val restoreJobHolder = remember(controller) { arrayOfNulls<Job>(1) }
+
+        fun scheduleRestoreForDrag(activeGen: Int) {
+            if (!isActiveInTree.value ||
+                controller.backCommitted ||
+                controller.gestureGeneration != activeGen ||
+                controller.stage != OverlayStage.PredictiveDragging ||
+                !latestContainsCurrentEntryProvider()
+            ) {
+                return
+            }
+            val currentlyTop = latestIsCurrentTopProvider()
+            controller.stage = OverlayStage.Restoring
+            restoreJobHolder[0]?.cancel()
+            restoreJobHolder[0] = sceneScope.launch {
+                try {
+                    if (currentlyTop) {
+                        controller.progress.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = 550f,
+                                visibilityThreshold = 0.001f,
+                            ),
+                        )
+                    } else {
+                        controller.progress.snapTo(1f)
+                    }
+                    if (isActiveInTree.value &&
+                        controller.gestureGeneration == activeGen &&
+                        controller.stage == OverlayStage.Restoring &&
+                        !controller.backCommitted &&
+                        latestContainsCurrentEntryProvider()
+                    ) {
+                        if (controller.progress.value != 1f) {
+                            controller.progress.snapTo(1f)
+                        }
+                        controller.stage = OverlayStage.Shown
+                        registerOwnedCoverage()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                }
+            }
+        }
+
+        val stage = controller.stage
+        val isCurrentTop = isCurrentTopProvider()
+        val isCurrentEntryPresent = containsCurrentEntryProvider()
+        val isTerminalOrCommitting =
+            stage == OverlayStage.Committing ||
+                stage == OverlayStage.Removing ||
+                stage == OverlayStage.Removed
+        // 深度 + 唯一栈条目 entryId 联合判定栈顶，防止同深度替换（含同 data object）时旧 Scene 误弹新栈顶
+        val isTopOfStack = !isTerminalOrCommitting && !controller.backCommitted && isCurrentTop
+
+        // Android 17 真·跟手预测性返回：
+        // - 入口只记录 startGen 不夺权，推迟接管至首个有效进度或无进度正常提交，避免新手势无进度取消打断上一轮回弹，
+        //   同时阻止未接管的过期旧 Flow 重新夺权；
+        // - 拖动写入、取消恢复与提交全程受 gestureGeneration + entryId 双重隔离；
+        // - 已接管手势取消或无法提交（含瞬时 push+pop 失顶）时主动归位，绝不遗留半拖动态；
+        // - 确认提交进入 Committing 并在 finally 中兜底恢复 onBack() 未弹栈/异常，消除永久锁死。
+        PredictiveBackHandler(enabled = isTopOfStack) { events ->
+            val startGen = controller.gestureGeneration
+            var myGen: Int? = null
+            var dragStartProgress = 1f
+
+            fun takeOwnership(): Int {
+                myGen?.let { return it }
+                val generation = ++controller.gestureGeneration
+                myGen = generation
+                restoreJobHolder[0]?.cancel()
+                restoreJobHolder[0] = null
+                return generation
+            }
+
+            try {
+                events.collect { backEvent ->
+                    val raw = backEvent.progress
+                    if (!raw.isFinite()) return@collect
+
+                    if (myGen == null) {
+                        if (controller.gestureGeneration != startGen ||
+                            !isActiveInTree.value ||
+                            controller.backCommitted ||
+                            controller.stage == OverlayStage.Committing ||
+                            controller.stage == OverlayStage.Removing ||
+                            controller.stage == OverlayStage.Removed ||
+                            !latestIsCurrentTopProvider()
+                        ) {
+                            return@collect
+                        }
+                        takeOwnership()
+                        dragStartProgress = controller.progress.value.coerceIn(0f, 1f)
+                        controller.stage = OverlayStage.PredictiveDragging
+                        clearOwnedCoverage()
+                    }
+
+                    val activeGen = myGen ?: return@collect
+                    if (!isActiveInTree.value ||
+                        controller.gestureGeneration != activeGen ||
+                        controller.backCommitted ||
+                        controller.stage != OverlayStage.PredictiveDragging ||
+                        !latestIsCurrentTopProvider()
+                    ) {
+                        return@collect
+                    }
+
+                    val target = (dragStartProgress * (1f - raw.coerceIn(0f, 1f))).coerceIn(0f, 1f)
+                    controller.progress.snapTo(target)
+                }
+            } catch (ce: CancellationException) {
+                val activeGen = myGen
+                if (activeGen != null) {
+                    // 无论此刻是仍为栈顶（正常取消回弹）还是刚遭遇瞬时失顶（push+pop），只要条目仍在栈中均主动归位
+                    scheduleRestoreForDrag(activeGen)
+                }
+                throw ce
+            }
+
+            // 手势松手确认或三键/实体返回（空 Flow 直接完成）：
+            // 若未接管的旧 Flow 过期直接退出；若已接管但当前已非栈顶（外部 push 后 Flow 正常结束），主动归位防卡在半路
+            if (myGen == null && controller.gestureGeneration != startGen) {
+                return@PredictiveBackHandler
+            }
+            if (!isActiveInTree.value ||
+                controller.backCommitted ||
+                controller.stage == OverlayStage.Committing ||
+                controller.stage == OverlayStage.Removing ||
+                controller.stage == OverlayStage.Removed ||
+                !latestIsCurrentTopProvider()
+            ) {
+                myGen?.let { scheduleRestoreForDrag(it) }
+                return@PredictiveBackHandler
+            }
+
+            val commitGen = myGen ?: takeOwnership()
+            if (controller.gestureGeneration != commitGen ||
+                controller.backCommitted ||
+                !latestIsCurrentTopProvider()
+            ) {
+                myGen?.let { scheduleRestoreForDrag(it) }
+                return@PredictiveBackHandler
+            }
+
+            controller.backCommitted = true
+            controller.stage = OverlayStage.Committing
+            clearOwnedCoverage()
+            try {
+                latestOnBack()
+            } finally {
+                // 若同步 onBack() 未能实际移除当前路由或抛出异常，立即恢复状态防永久锁死（绝不吞异常）
+                if (isActiveInTree.value &&
+                    controller.gestureGeneration == commitGen &&
+                    controller.stage == OverlayStage.Committing &&
+                    latestContainsCurrentEntryProvider()
+                ) {
+                    controller.backCommitted = false
+                    controller.stage = OverlayStage.Entering
+                    controller.enterVersion++
+                }
+            }
+        }
+
+        // 持续失顶补充兜底：拖动中或弹簧回弹中途被新页面持续覆盖时，立即取消回弹并 snapTo(1f) 恢复 Shown 与遮盖登记
+        LaunchedEffect(controller, isCurrentTop, isCurrentEntryPresent) {
+            if (!isCurrentTop &&
+                isCurrentEntryPresent &&
+                !controller.backCommitted &&
+                (controller.stage == OverlayStage.PredictiveDragging || controller.stage == OverlayStage.Restoring)
+            ) {
+                val gen = ++controller.gestureGeneration
+                restoreJobHolder[0]?.cancel()
+                restoreJobHolder[0] = null
+                controller.progress.snapTo(1f)
+                if (isActiveInTree.value &&
+                    controller.gestureGeneration == gen &&
+                    !controller.backCommitted &&
+                    latestContainsCurrentEntryProvider() &&
+                    (controller.stage == OverlayStage.PredictiveDragging || controller.stage == OverlayStage.Restoring)
+                ) {
+                    controller.stage = OverlayStage.Shown
+                    registerOwnedCoverage()
+                }
+            }
+        }
+
+        LaunchedEffect(controller, controller.enterVersion, stackDepth) {
+            val currentStage = controller.stage
+            if (currentStage == OverlayStage.Committing ||
+                currentStage == OverlayStage.Removing ||
+                currentStage == OverlayStage.Removed ||
+                currentStage == OverlayStage.PredictiveDragging ||
+                currentStage == OverlayStage.Restoring ||
+                controller.backCommitted
+            ) {
+                return@LaunchedEffect
+            }
+            if (controller.progress.value < 0.999f) {
+                controller.stage = OverlayStage.Entering
+                clearOwnedCoverage()
+                controller.progress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                )
+            } else if (controller.progress.value != 1f) {
+                controller.progress.snapTo(1f)
+            }
+            if (isActiveInTree.value &&
+                !controller.backCommitted &&
+                latestContainsCurrentEntryProvider() &&
+                (controller.stage == OverlayStage.Entering || controller.stage == OverlayStage.Shown) &&
+                controller.progress.value == 1f
+            ) {
+                controller.stage = OverlayStage.Shown
+                registerOwnedCoverage()
+            }
+        }
+
+        DisposableEffect(controller, stackDepth) {
+            onDispose {
+                clearOwnedCoverage()
+            }
+        }
+
+        DisposableEffect(controller) {
+            isActiveInTree.value = true
+            onDispose {
+                isActiveInTree.value = false
+                restoreJobHolder[0]?.cancel()
+                restoreJobHolder[0] = null
+                if (controller.stage != OverlayStage.Removing) {
+                    onAnimationCleaned()
+                }
+            }
+        }
+
+        val covered = coveredByUpper.value
+        // Keep the source mounted for the whole transition. Only the permission/dialog host waits for Shown.
+        val overlaySource = overlayHazeState.takeIf { hasOverlayBackdrop }
+        CompositionLocalProvider(
+            LocalSceneCovered provides coveredByUpper,
+            LocalSceneTopActive provides isTopOfStack,
+            LocalSceneShown provides (stage == OverlayStage.Shown && !covered && !controller.backCommitted),
+            // AMOLED + 玻璃无壁纸时 hasOverlayBackdrop == false，提供 null 避免采样未绑定 hazeSource 的空源变蓝灰；
+            // 同时以 overlayHazeState（纯壁纸/极光背景源，不含 WebView）提供 LocalBackdropOnlyHazeState，
+            // 防止底层常驻 ChatPage 含 HTML 前端卡/Mermaid 时全局 WebViewPresence.active 误伤设置页实时玻璃折射！
+            LocalHazeState provides overlaySource,
+            LocalBackdropOnlyHazeState provides overlaySource,
+            LocalSettingsBackdropActive provides hasOverlayBackdrop,
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    // 严格按返回栈深度排布 Z-Order，防止 Nav3 倒序遍历 overlayScenes 时下层盖住上层子页
+                    .zIndex(stackDepth.toFloat())
+                    // 被上层页面完全覆盖时移出视口外并清空语义，100% 杜绝隐形层拦截触摸或干扰无障碍树
+                    .layout { measurable, constraints ->
+                        val placeable = measurable.measure(constraints)
+                        val offscreenX = if (constraints.hasBoundedWidth) {
+                            constraints.maxWidth * 2
+                        } else {
+                            placeable.width * 2
+                        }
+                        layout(placeable.width, placeable.height) {
+                            if (covered) {
+                                placeable.place(offscreenX, 0)
+                            } else {
+                                placeable.place(0, 0)
+                            }
+                        }
+                    }
+                    .then(if (covered) Modifier.clearAndSetSemantics {} else Modifier)
+                    .graphicsLayer {
+                        val p = controller.progress.value.coerceIn(0f, 1f)
+                        translationX = size.width * 0.28f * (1f - p)
+                        alpha = if (covered) 0f else (p * 1.45f).coerceIn(0f, 1f)
+                    }
+                    .background(baseBackground)
+                    // 根层挂载不抢子控件的指针拦截器，确保空白区域点击/滑动绝不穿透到底层场景
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent()
+                            }
+                        }
+                    },
+            ) {
+                if (showBackdropImage || (isSetting && showAmbient)) {
+                    PreBlurredBackdropHost(
+                        imagePath = settingBackdropPath,
+                        overlayColor = baseBackground.copy(alpha = if (isGlassMode) 0.52f else 0.85f),
+                        liveHazeState = overlaySource,
+                        modifier = Modifier.fillMaxSize(),
+                    ) { _ ->
+                        movableContent()
+                    }
+                } else {
+                    if (showAmbient) {
+                        LiquidGlassAmbientBackdrop(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .then(if (overlaySource != null) Modifier.hazeSource(overlaySource) else Modifier),
+                            subtle = !isSetting,
+                        )
+                    }
+                    movableContent()
+                }
+            }
+        }
+    }
+
+    override fun equals(other: Any?): Boolean =
+        other is FullScreenOverlayScene &&
+            key == other.key &&
+            entryId == other.entryId &&
+            stackDepth == other.stackDepth &&
+            entries == other.entries &&
+            overlaidEntries == other.overlaidEntries &&
+            controller === other.controller
+
+    override fun hashCode(): Int =
+        31 * (31 * (31 * key.hashCode() + entryId.hashCode()) + stackDepth) + entries.hashCode()
 }

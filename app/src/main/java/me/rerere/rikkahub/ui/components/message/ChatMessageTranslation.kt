@@ -29,7 +29,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
@@ -52,6 +52,7 @@ import me.rerere.hugeicons.stroke.LanguageCircle
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.ai.TranslationLanguages
 import me.rerere.rikkahub.ui.components.ai.translationLanguageName
+import me.rerere.rikkahub.ui.components.richtext.LocalMessageRenderPolicy
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import java.util.Locale
 
@@ -61,7 +62,7 @@ fun LanguageSelectionDialog(
     onClearTranslation: () -> Unit = {},
     onDismissRequest: () -> Unit
 ) {
-    ModalBottomSheet(
+    LiquidGlassModalBottomSheet(
         onDismissRequest = onDismissRequest,
         sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
     ) {
@@ -250,6 +251,8 @@ fun CollapsibleTranslationText(
                     // Show normal translation content
                     MarkdownBlock(
                         content = content,
+                        renderCards = false,
+                        isStreaming = LocalMessageRenderPolicy.current.isStreaming,
                         onClickCitation = onClickCitation,
                         modifier = Modifier
                             .padding(12.dp)

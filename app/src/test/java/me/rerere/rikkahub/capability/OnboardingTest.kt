@@ -1,5 +1,9 @@
 package me.rerere.rikkahub.capability
 
+import me.rerere.rikkahub.R
+import me.rerere.rikkahub.ui.pages.setting.HomeSetting
+import me.rerere.rikkahub.ui.pages.setting.searchHomeSettings
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -58,12 +62,12 @@ class OnboardingTest {
         // 首屏必须有「自己配」的直通出口
         assertTrue(
             "首屏要允许直接自己配",
-            page.contains("我自己配，别烦我"),
+            page.contains("skipLabel = stringResource(R.string.onboarding_skip_configure)"),
         )
         // 可选项那屏必须强调不必须
         assertTrue(
             "可选项要明说不必须",
-            page.contains("都不是必须的"),
+            page.contains("append(stringResource(R.string.onboarding_extras_desc_emphasis))"),
         )
     }
 
@@ -73,8 +77,8 @@ class OnboardingTest {
         assertTrue("有配模型这一步", state.contains("PROVIDER"))
         assertTrue("有可选项这一步", state.contains("EXTRAS"))
         // 可选项列表里的三样都得出现
-        listOf("导入角色卡", "导入世界书", "开启联网搜索").forEach {
-            assertTrue("可选项应包含 $it", page.contains(it))
+        listOf("onboarding_import_card_title", "onboarding_import_ext_title", "onboarding_enable_search_title").forEach {
+            assertTrue("可选项应包含 $it", page.contains("headlineContent = { Text(stringResource(R.string.$it))"))
         }
     }
 
@@ -96,7 +100,16 @@ class OnboardingTest {
         // 不能让新人自己去「左下角选模型」——那一步经常找不到。
         // 先把他丢进对话里爽一下，手动选模型降级成可选。
         assertTrue("要自动选默认模型", vm.contains("importModels"))
-        assertTrue("要设成默认", vm.contains("chatModelId = preferred.id"))
+        // 合并时已存在的同名模型会保留本地 ID，不能直接使用探测结果的 ID。
+        val importCode = vm.substringAfter("fun importModels(", "")
+            .replace(Regex("""\s+"""), " ").replace(" .", ".")
+        assertTrue("要从合并后的服务商中取出首选模型的实际 ID", importCode.contains(
+            "val selectedId = updatedProviders.first { it.id == candidate.id }" +
+                ".models.first { it.modelId == preferred.modelId }.id"
+        ))
+        assertTrue("要设成全局默认", importCode.contains("providers = updatedProviders, chatModelId = selectedId,"))
+        assertTrue("当前助手也要选中同一个模型", importCode.contains("val assistant = settings.getCurrentAssistant()") &&
+            importCode.contains("if (it.id == assistant.id) it.copy(chatModelId = selectedId) else it"))
     }
 
     @Test
@@ -105,7 +118,7 @@ class OnboardingTest {
         // 原子替换。所以恢复完成时数据还没生效，必须重启。
         // 不说清楚用户会以为卡住了。
         assertTrue("要有重启提示", page.contains("RestartRequiredDialog"))
-        assertTrue("说明为什么重启", page.contains("整体替换"))
+        assertTrue("说明为什么重启", page.contains("append(stringResource(R.string.onboarding_restart_body_emphasis))"))
         assertTrue("真的会重启", page.contains("exitProcess(0)"))
     }
 
@@ -202,7 +215,7 @@ class OnboardingTest {
         val decideIdx = route.indexOf("val hasUsableModel")
         assertTrue("等待要在判定之前", waitIdx in 1 until decideIdx)
         // 未加载完时不得下结论
-        assertTrue("加载完之前要提前返回", route.contains("if (!settingsLoaded)"))
+        assertTrue("加载完之前要提前返回", route.contains("if (!settingsLoaded || settings.init)"))
     }
 
     @Test
@@ -228,8 +241,8 @@ class OnboardingTest {
         assertTrue("检测要前置", page.contains("getLaunchIntentForPackage"))
         assertTrue("要传安装状态进去", page.contains("installed = originalLaunchIntent != null"))
         // 说清为什么不能自动导入，并给出两步路径
-        assertTrue("要解释系统限制", page.contains("App 之间不能直接读对方的数据"))
-        assertTrue("要能跳去原版", page.contains("打开原版去导出"))
+        assertTrue("要解释系统限制", page.contains("stringResource(R.string.onboarding_original_explain)"))
+        assertTrue("要能跳去原版", page.contains("Button(onClick = onLaunchOriginal) { Text(stringResource(R.string.onboarding_open_original_export))"))
     }
 
     @Test
@@ -301,7 +314,7 @@ class OnboardingTest {
     fun `success feedback appears above the list not at the bottom`() {
         // 测试成功之后用户视线就在配置卡片上，结论和下一步必须在那儿出现，
         // 而不是放在几十行之外的页面底部等着他去翻。
-        val okIdx = page.indexOf("配好了，能用了！")
+        val okIdx = page.indexOf("stringResource(R.string.onboarding_provider_ok_title)")
         val listIdx = page.indexOf("RECOMMENDED_PROVIDERS.forEach")
         assertTrue("要有成功提示", okIdx > 0)
         assertTrue("成功提示要在列表之前", okIdx < listIdx)
@@ -311,10 +324,10 @@ class OnboardingTest {
     fun `tavern mode can be toggled from the last step`() {
         // 角色扮演用户几乎一定要开酒馆模式，但多数人不知道设置里有这个
         // 选项。放在引导最后一步、一眼能看到的位置，省掉「用了一阵才发现」。
-        assertTrue("引导要有酒馆模式开关", page.contains("开启酒馆模式"))
+        assertTrue("引导要有酒馆模式开关", page.contains("stringResource(R.string.onboarding_tavern_title)"))
         assertTrue("要能真正写进设置", vm.contains("enableTavernMode"))
         // 说明为什么该开
-        assertTrue("要说清作用", page.contains("减少模型的安全拦截策略"))
+        assertTrue("要说清作用", page.contains("stringResource(R.string.onboarding_tavern_desc)"))
     }
 
     @Test
@@ -360,7 +373,10 @@ class OnboardingTest {
     fun `guide can be replayed from settings`() {
         // 「我自己配，别烦我」是必要的出口，但手滑点了之后得能找回来。
         assertTrue("设置里要有入口", setting.contains("Screen.Onboarding"))
-        assertTrue("入口要写清楚", setting.contains("新手引导"))
+        assertTrue("入口要写清楚", setting.contains("headlineContent = { Text(stringResource(HomeSetting.Onboarding.title))"))
+        assertEquals(R.string.setting_page_onboarding, HomeSetting.Onboarding.title)
+        assertTrue(HomeSetting.Onboarding in searchHomeSettings("") { "" })
+        assertTrue(HomeSetting.Onboarding in searchHomeSettings("新手引导") { "" })
     }
 
     @Test

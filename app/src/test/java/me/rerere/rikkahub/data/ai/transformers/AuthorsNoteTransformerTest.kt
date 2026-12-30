@@ -191,6 +191,25 @@ class AuthorsNoteTransformerTest {
     }
 
     @Test
+    fun `bound persona replaces global persona in the legacy note`() {
+        val global = Persona(description = "global", position = PersonaInjectionPosition.BOTTOM_OF_CHAT)
+        val bound = Persona(
+            description = "bound",
+            position = PersonaInjectionPosition.TOP_OF_CHAT,
+            lockedCharacterIds = listOf(assistant.id),
+        )
+        val settings = Settings(
+            authorNote = "note",
+            authorNoteEnabled = true,
+            personas = listOf(global, bound),
+            activePersonaId = global.id,
+        )
+        val result = labels(transform(settings, basicMessages(), userCount = 1, chatCount = 2))
+        assertEquals(1, result.count { it == "bound\nnote" })
+        assertFalse(result.any { "global" in it })
+    }
+
+    @Test
     fun `legacy note keeps persona merged into one injected message`() {
         PersonaInjectionPosition.entries
             .filter { it == PersonaInjectionPosition.TOP_OF_CHAT || it == PersonaInjectionPosition.BOTTOM_OF_CHAT }

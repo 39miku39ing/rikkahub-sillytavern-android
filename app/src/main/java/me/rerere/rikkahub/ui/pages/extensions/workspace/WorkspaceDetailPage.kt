@@ -1,9 +1,7 @@
 package me.rerere.rikkahub.ui.pages.extensions.workspace
 
-import android.content.Intent
 import android.os.Build
 import android.provider.OpenableColumns
-import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -72,7 +70,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
+import me.rerere.rikkahub.utils.launchFileAction
+import me.rerere.rikkahub.utils.openLocalOrRemoteFile
+import me.rerere.rikkahub.utils.shareFile
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
@@ -119,7 +119,10 @@ import me.rerere.rikkahub.ui.components.ui.PagerTabs
 import me.rerere.rikkahub.ui.components.ui.cardGroupItemShape
 import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.pages.extensions.extensionCardFill
+import me.rerere.rikkahub.ui.pages.extensions.extensionCardGlass
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.ui.theme.LocalSceneTopActive
 import me.rerere.rikkahub.utils.fileSizeToString
 import me.rerere.rikkahub.utils.writeClipboardText
 import me.rerere.ui.components.RikkaConfirmDialog
@@ -186,7 +189,7 @@ fun WorkspaceDetailPage(id: String) {
 
     val onFilesTab = pagerState.currentPage == WorkspaceDetailTab.FILES.ordinal
 
-    BackHandler(enabled = onFilesTab && state.path.isNotBlank()) {
+    BackHandler(enabled = onFilesTab && state.path.isNotBlank() && LocalSceneTopActive.current) {
         vm.goUp()
     }
 
@@ -257,7 +260,7 @@ fun WorkspaceDetailPage(id: String) {
                         isActive = onFilesTab,
                         onSelectArea = vm::selectArea,
                         onGoUp = vm::goUp,
-                        onResolveImage = { entry, area -> vm.resolveImageFile(entry, area) },
+                        onResolveImage = { entry, area -> vm.resolveWorkspaceFile(entry, area) },
                         onOpen = { entry ->
                             when {
                                 entry.isDirectory -> vm.open(entry)
@@ -272,28 +275,15 @@ fun WorkspaceDetailPage(id: String) {
                                         Screen.WorkspaceFileEditor(id, state.area.name, entry.path)
                                     )
 
-                                    WorkspaceFileType.IMAGE -> vm.exportToCacheFile(entry, context.cacheDir) { file ->
+                                    WorkspaceFileType.IMAGE -> vm.previewImage(entry) { file ->
                                         // 传绝对路径 (而非 content:// URI): Coil 可直接加载,
                                         // 预览弹窗的保存按钮 saveMessageImage 只认 "/" 开头路径, content URI 会报错
                                         previewImageUri = file.absolutePath
                                     }
 
-                                    WorkspaceFileType.OTHER -> vm.exportToCacheFile(entry, context.cacheDir) { file ->
-                                        val uri = FileProvider.getUriForFile(
-                                            context,
-                                            "${context.packageName}.fileprovider",
-                                            file,
-                                        )
-                                        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(
-                                            file.extension.lowercase()
-                                        ) ?: "*/*"
-                                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(uri, mime)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        runCatching {
-                                            context.startActivity(Intent.createChooser(intent, null))
-                                        }
+                                    WorkspaceFileType.OTHER -> context.launchFileAction {
+                                        val file = vm.resolveWorkspaceFile(entry, state.area)
+                                        context.openLocalOrRemoteFile(file.absolutePath)
                                     }
                                 }
                             }
@@ -307,18 +297,8 @@ fun WorkspaceDetailPage(id: String) {
                             exportLauncher.launch(entry.name)
                         },
                         onShare = { entry ->
-                            vm.exportToCacheFile(entry, context.cacheDir) { file ->
-                                val uri = FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    file,
-                                )
-                                val intent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "application/octet-stream"
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(Intent.createChooser(intent, null))
+                            context.launchFileAction {
+                                context.shareFile(vm.resolveWorkspaceFile(entry, state.area))
                             }
                         },
                     )
@@ -665,7 +645,7 @@ private fun WorkspaceFilesPage(
         selecting = false
         selectedPaths = emptySet()
     }
-    BackHandler(enabled = selecting && isActive) {
+    BackHandler(enabled = selecting && isActive && LocalSceneTopActive.current) {
         exitSelection()
     }
     Box(modifier = Modifier.fillMaxSize()) {
@@ -809,9 +789,9 @@ private fun WorkspacePathBar(
     onGoUp: () -> Unit,
 ) {
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().extensionCardGlass(CircleShape),
         shape = CircleShape,
-        color = CustomColors.listItemColors.containerColor,
+        color = CustomColors.listItemColors.containerColor.extensionCardFill(),
     ) {
         Row(
             modifier = Modifier.padding(start = 4.dp, top = 4.dp, bottom = 4.dp, end = 20.dp),
@@ -844,9 +824,9 @@ private fun ExportProgressCard(
     total: Int,
 ) {
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().extensionCardGlass(),
         shape = RoundedCornerShape(20.dp),
-        color = CustomColors.listItemColors.containerColor,
+        color = CustomColors.listItemColors.containerColor.extensionCardFill(),
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -900,14 +880,14 @@ private fun WorkspaceFileItem(
         targetValue = if (selected) {
             MaterialTheme.colorScheme.secondaryContainer
         } else {
-            CustomColors.listItemColors.containerColor
+            CustomColors.listItemColors.containerColor.extensionCardFill()
         },
         animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
     )
 
     Surface(
         modifier = modifier
-            .fillMaxWidth()
+            .fillMaxWidth().extensionCardGlass(shape)
             .clip(shape)
             .combinedClickable(
                 onClick = onOpen,

@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.components.richtext
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -24,6 +25,7 @@ internal sealed interface PanelLoadStage {
     data class MountingDom(val panelTitle: String) : PanelLoadStage
     data class WaitingVars(val panelTitle: String) : PanelLoadStage
     data class ResourcesLoading(val panelTitle: String) : PanelLoadStage
+    data object Suspended : PanelLoadStage
     data object Ready : PanelLoadStage
 }
 
@@ -39,15 +41,22 @@ internal object TavernPanelLoadScheduler {
     const val SINGLE_PANEL_TIMEOUT_MS = 2500L
     const val INTER_PANEL_COOLDOWN_MS = 60L
 
-    class Slot internal constructor(val key: String, val title: String) {
-        internal val gate = CompletableDeferred<Unit>()
+    class Slot internal constructor(val key: String, val title: String, private val generation: Long) {
+        internal val gate = CompletableDeferred<Boolean>()
         internal val done = CompletableDeferred<Unit>()
 
-        /** 挂起直到轮到本面板；被取消时返回 false。 */
-        suspend fun awaitTurn(): Boolean = runCatching { gate.await() }.isSuccess
+        // 放行后主线程可能尚未恢复就切换会话，旧请求不能再占用新会话的名额。
+        suspend fun awaitTurn(): Boolean = gate.await() && generation == currentGeneration
+
+        internal fun cancel() {
+            gate.complete(false)
+            done.complete(Unit)
+        }
     }
 
     private val lock = Any()
+    @Volatile
+    private var currentGeneration = 0L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val pendingQueue = ArrayDeque<Slot>()
     private var activeRequest: Slot? = null
@@ -63,17 +72,8 @@ internal object TavernPanelLoadScheduler {
     fun enqueue(key: String, title: String, prioritize: Boolean = false): Slot {
         val slot: Slot
         synchronized(lock) {
-            val active = activeRequest
-            if (active != null && active.key == key) return active
-            val existingIdx = pendingQueue.indexOfFirst { it.key == key }
-            if (existingIdx >= 0) {
-                val existing = pendingQueue.removeAt(existingIdx)
-                if (prioritize) pendingQueue.addFirst(existing) else pendingQueue.addLast(existing)
-                publishLocked()
-                ensurePumpLocked()
-                return existing
-            }
-            slot = Slot(key, title)
+            // 同一消息的旧容器可能还在释放；每次挂载独占自己的闸门。
+            slot = Slot(key, title, currentGeneration)
             if (prioritize) pendingQueue.addFirst(slot) else pendingQueue.addLast(slot)
             publishLocked()
             Log.i(PANEL_TAG, "[scheduler] queued key=$key pending=${pendingQueue.size}")
@@ -83,41 +83,27 @@ internal object TavernPanelLoadScheduler {
     }
 
     /** 面板完成首次装载（onPageFinished/首帧高度），放行下一个。 */
-    fun markDone(key: String) {
-        synchronized(lock) {
-            val active = activeRequest
-            if (active != null && active.key == key) active.done.complete(Unit)
-            val idx = pendingQueue.indexOfFirst { it.key == key }
-            if (idx >= 0) {
-                pendingQueue.removeAt(idx).done.complete(Unit)
-                publishLocked()
-            }
-        }
+    fun markDone(slot: Slot) {
+        slot.done.complete(Unit)
     }
 
-    fun cancel(key: String) {
+    fun cancel(slot: Slot) {
         synchronized(lock) {
-            val active = activeRequest
-            if (active != null && active.key == key) {
-                active.gate.cancel()
-                active.done.complete(Unit)
-            }
-            val idx = pendingQueue.indexOfFirst { it.key == key }
+            if (activeRequest === slot) slot.cancel()
+            val idx = pendingQueue.indexOfFirst { it === slot }
             if (idx >= 0) {
-                val removed = pendingQueue.removeAt(idx)
-                removed.gate.cancel()
-                removed.done.complete(Unit)
+                pendingQueue.removeAt(idx).cancel()
                 publishLocked()
             }
-            Log.i(PANEL_TAG, "[scheduler] cancel key=$key")
+            Log.i(PANEL_TAG, "[scheduler] cancel key=${slot.key}")
         }
     }
 
     /** 队列中的位次（1 起）；不在队列里返回 null。 */
-    fun positionOf(key: String): Int? {
+    fun positionOf(slot: Slot): Int? {
         synchronized(lock) {
-            if (activeRequest?.key == key) return 1
-            val idx = pendingQueue.indexOfFirst { it.key == key }
+            if (activeRequest === slot) return 1
+            val idx = pendingQueue.indexOfFirst { it === slot }
             return if (idx < 0) null else idx + (if (activeRequest != null) 2 else 1)
         }
     }
@@ -125,14 +111,17 @@ internal object TavernPanelLoadScheduler {
     fun queueSize(): Int = synchronized(lock) { pendingQueue.size + (if (activeRequest != null) 1 else 0) }
 
     fun resetForTest() {
-        synchronized(lock) {
+        val abandoned = synchronized(lock) {
+            currentGeneration++
             pumpJob?.cancel()
             pumpJob = null
-            activeRequest?.done?.complete(Unit)
+            val requests = listOfNotNull(activeRequest) + pendingQueue
             activeRequest = null
             pendingQueue.clear()
             _queueSnapshot.value = emptyList()
+            requests
         }
+        abandoned.forEach { it.cancel() }
     }
 
     private fun publishLocked() {
@@ -144,10 +133,12 @@ internal object TavernPanelLoadScheduler {
 
     private fun ensurePumpLocked() {
         if (pumpJob?.isActive == true) return
-        pumpJob = scope.launch { pumpLoop() }
+        val job = scope.launch(start = CoroutineStart.LAZY) { pumpLoop(coroutineContext[Job]!!) }
+        pumpJob = job
+        job.start()
     }
 
-    private suspend fun pumpLoop() {
+    private suspend fun pumpLoop(owner: Job) {
         var waited = 0L
         while (!hostReadyProvider() && waited < HOST_READY_WAIT_MAX_MS) {
             delay(50L)
@@ -155,18 +146,22 @@ internal object TavernPanelLoadScheduler {
         }
         while (true) {
             val next = synchronized(lock) {
+                // reset 取消旧任务后，旧协程仍可能在等锁，不能取走新队列的请求。
+                if (pumpJob !== owner) return
                 if (pendingQueue.isEmpty()) {
                     activeRequest = null
+                    pumpJob = null
                     publishLocked()
                     return
                 }
                 pendingQueue.removeFirst().also { activeRequest = it }.also { publishLocked() }
             }
             Log.i(PANEL_TAG, "[scheduler] grant key=${next.key} title=${next.title}")
-            next.gate.complete(Unit)
+            next.gate.complete(true)
             withTimeoutOrNull(SINGLE_PANEL_TIMEOUT_MS) { next.done.await() }
             synchronized(lock) {
-                if (activeRequest?.key == next.key) activeRequest = null
+                if (pumpJob !== owner) return
+                if (activeRequest === next) activeRequest = null
                 publishLocked()
             }
             delay(INTER_PANEL_COOLDOWN_MS)

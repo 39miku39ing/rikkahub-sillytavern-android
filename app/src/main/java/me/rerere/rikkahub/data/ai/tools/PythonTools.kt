@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import android.content.Context
+import android.system.Os
+import android.system.OsConstants
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +18,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.python.PythonBridge
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -86,6 +89,32 @@ private const val PYTHON_CONVERT_HINTS =
 private const val PYTHON_TOOL_TAIL =
     "code: Python source. Last expression is returned; use print() to debug."
 
+private val needsPythonPageGuard by lazy {
+    Os.sysconf(OsConstants._SC_PAGESIZE) >= 16384L
+}
+
+private val pythonStartMutex = kotlinx.coroutines.sync.Mutex()
+
+internal suspend fun pythonForTools(context: Context): Python {
+    if (!Python.isStarted()) {
+        withContext(Dispatchers.IO) {
+            pythonStartMutex.lock()
+            try {
+                if (!Python.isStarted()) Python.start(AndroidPlatform(context.applicationContext))
+            } finally {
+                pythonStartMutex.unlock()
+            }
+        }
+    }
+    val py = Python.getInstance()
+    if (needsPythonPageGuard) {
+        withContext(Dispatchers.IO) {
+            py.getModule("native_page_guard").callAttr("install", context.getString(R.string.python_native_page_limit))
+        }
+    }
+    return py
+}
+
 fun createPythonTool(
     context: Context,
     timeoutSec: Int = 30,
@@ -94,12 +123,17 @@ fun createPythonTool(
     name = "execute_python",
     description = buildString {
         append(PYTHON_TOOL_HEAD)
-        if (includeLibraryHints) {
+        if (needsPythonPageGuard) {
+            append("16 KB pages: use stdlib or pure Python. Avoid numpy, pandas, regex, " +
+                "lxml.etree/objectify, Pillow FreeType, cryptography native bindings and dependent features.\n")
+        } else {
+            if (includeLibraryHints) {
+                append("\n")
+                append(PYTHON_LIBRARY_HINTS)
+            }
             append("\n")
-            append(PYTHON_LIBRARY_HINTS)
+            append(PYTHON_CONVERT_HINTS)
         }
-        append("\n")
-        append(PYTHON_CONVERT_HINTS)
         append("\n")
         append(PYTHON_TOOL_TAIL)
     },
@@ -119,14 +153,7 @@ fun createPythonTool(
         val code = args.jsonObject["code"]?.jsonPrimitive?.content
             ?: error("code parameter is required")
 
-        // Start Python if needed (must be on main thread for Chaquopy init)
-        if (!Python.isStarted()) {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                Python.start(AndroidPlatform(context))
-            }
-        }
-
-        val py = Python.getInstance()
+        val py = pythonForTools(context)
         val executor = py.getModule("executor")
         val workdir = context.filesDir.absolutePath
 

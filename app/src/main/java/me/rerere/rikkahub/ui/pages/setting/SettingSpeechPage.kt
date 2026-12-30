@@ -23,7 +23,6 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -396,6 +395,7 @@ internal fun AddASRProviderButton(onAdd: (ASRProviderSetting) -> Unit) {
     val factories = remember {
         listOf<() -> ASRProviderSetting>(
             { ASRProviderSetting.OpenAIRealtime() },
+            { ASRProviderSetting.OpenAIWhisper() },
             { ASRProviderSetting.DashScope() },
             { ASRProviderSetting.Volcengine() },
             { ASRProviderSetting.MiMo() },
@@ -474,7 +474,8 @@ private fun SpeechProviderItem(
         animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
     )
 
-    Card(
+    SettingCard(
+        preserveContainer = isSelected,
         onClick = onEdit,
         modifier = modifier,
         shape = RoundedCornerShape(20.dp),

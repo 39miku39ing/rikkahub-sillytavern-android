@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Card
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -18,6 +19,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import me.rerere.hugeicons.HugeIcons
@@ -34,11 +37,10 @@ fun BackupReminderCard(
     val config = settings.backupReminderConfig
     var dismissed by remember { mutableStateOf(false) }
 
-    val isDue = config.enabled &&
-        (System.currentTimeMillis() - config.lastBackupTime) > config.intervalDays * 24L * 60 * 60 * 1000
+    if (settings.init || dismissed || !config.isBackupDue()) return
 
-    if (!isDue || dismissed) return
-
+    val dark = LocalDarkMode.current
+    val accent = if (dark) Color.White else MaterialTheme.colorScheme.primary
     Card(onClick = onClick) {
         Row(
             modifier = Modifier
@@ -51,13 +53,13 @@ fun BackupReminderCard(
                 imageVector = HugeIcons.DatabaseRestore,
                 contentDescription = null,
                 modifier = Modifier.size(20.dp),
-                tint = MaterialTheme.colorScheme.primary,
+                tint = accent,
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = stringResource(R.string.backup_page_reminder_title),
                     style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = accent,
                 )
                 val lastBackupText = if (config.lastBackupTime == 0L) {
                     stringResource(R.string.backup_page_reminder_never_backed_up)
@@ -67,6 +69,7 @@ fun BackupReminderCard(
                 }
                 Text(
                     text = lastBackupText,
+                    color = if (dark) Color.White else Color.Unspecified,
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -77,6 +80,7 @@ fun BackupReminderCard(
                 Icon(
                     imageVector = HugeIcons.Cancel01,
                     contentDescription = stringResource(R.string.backup_page_reminder_dismiss),
+                    tint = if (dark) Color.White else LocalContentColor.current,
                     modifier = Modifier.size(16.dp),
                 )
             }

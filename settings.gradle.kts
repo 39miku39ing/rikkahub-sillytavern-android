@@ -2,10 +2,12 @@ pluginManagement {
     includeBuild("build-logic")
 
     repositories {
+        maven("https://maven.aliyun.com/repository/google")
+        maven("https://maven.aliyun.com/repository/public")
+        maven("https://maven.aliyun.com/repository/gradle-plugin")
+        maven("https://mirrors.cloud.tencent.com/nexus/repository/maven-public/")
         google()
         mavenCentral()
-        // 插件门户偶发解析失败会让整个构建在配置阶段就挂掉，先走镜像兜底
-        maven("https://maven.aliyun.com/repository/gradle-plugin")
         gradlePluginPortal()
         maven("https://repo.itextsupport.com/android")
     }
@@ -20,6 +22,12 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        maven("https://maven.aliyun.com/repository/google") {
+            content { excludeGroupByRegex("com\\.github\\..*") }
+        }
+        maven("https://maven.aliyun.com/repository/public") {
+            content { excludeGroupByRegex("com\\.github\\..*") }
+        }
         google()
         mavenCentral()
         maven("https://jitpack.io")

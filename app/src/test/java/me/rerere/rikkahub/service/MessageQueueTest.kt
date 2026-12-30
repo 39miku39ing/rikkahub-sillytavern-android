@@ -12,6 +12,19 @@ import org.junit.Test
 class MessageQueueTest {
     private fun text(value: String) = listOf(UIMessagePart.Text(value))
 
+    @Test fun failedInputReturnsOnceAheadOfLaterMessages() {
+        val queue = MessageQueue()
+        queue.enqueue(text("first"))
+        val first = queue.takeNext()!!
+        queue.enqueue(text("later"))
+        repeat(2) { queue.restoreFailed(first) }
+        assertNull(queue.takeNext())
+        queue.resume()
+        assertEquals(first, queue.takeNext())
+        assertEquals(text("later"), queue.takeNext()!!.parts)
+        assertNull(queue.takeNext())
+    }
+
     @Test
     fun `editing a voice message preserves its reply observer and queue position`() {
         val queue = MessageQueue()

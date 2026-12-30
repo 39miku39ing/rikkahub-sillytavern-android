@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.datastore
 
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.mutablePreferencesOf
+import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.descriptors.elementNames
 import me.rerere.ai.core.MessageRole
@@ -27,10 +28,104 @@ import me.rerere.search.SearchCommonOptions
 import me.rerere.search.SearchServiceOptions
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.uuid.Uuid
 
 class SettingsFieldsTest {
+    @Test
+    fun `missing web keys default to loopback without jwt and explicit LAN survives`() {
+        val defaults = emptyPreferences().toSettings()
+        assertTrue(defaults.webServerLocalhostOnly)
+        assertFalse(defaults.webServerEnabled)
+        assertFalse(defaults.webServerJwtEnabled)
+        assertEquals(defaults.webServerLocalhostOnly, me.rerere.rikkahub.web.WebServerState().localhostOnly)
+        val existing = mutablePreferencesOf(SettingsStore.WEB_SERVER_LOCALHOST_ONLY to false)
+        assertFalse(existing.toSettings().webServerLocalhostOnly)
+    }
+
+    @Test
+    fun `legacy classic style survives normalized disk round trip`() {
+        val disk = mutablePreferencesOf(SettingsStore.THEME_ID to "liquid_glass_classic")
+        val migrated = disk.toSettings().normalized()
+        disk.putSettings(migrated)
+        assertEquals("liquid_glass", disk.toSettings().themeId)
+        assertEquals(GlassStylePreference.CLASSIC, disk.toSettings().displaySetting.glassStyle)
+    }
+
+    @Test
+    fun `unreadable target lists keep selections and bindings without disabling other cleanup`() {
+        val assistant = Assistant(
+            mcpServers = setOf(id(1)),
+            modeInjectionIds = setOf(id(2)),
+            quickMessageIds = setOf(id(3)),
+            lorebookIds = setOf(id(4)),
+        )
+        val prefs = mutablePreferencesOf().apply { putSettings(SAMPLE.copy(assistants = listOf(assistant))) }
+        val failed = listOf(
+            SettingsStore.MCP_SERVERS, SettingsStore.MODE_INJECTIONS, SettingsStore.QUICK_MESSAGES,
+            SettingsStore.ASR_PROVIDERS, SettingsStore.PROVIDERS, SettingsStore.SEARCH_SERVICES,
+        )
+        failed.forEach { prefs[it] = "[invalid" }
+        val loaded = prefs.toSettings().normalized()
+        prefs.putSettings(loaded.copy(themeId = "changed"))
+        failed.forEach { assertEquals("[invalid", prefs[it]) }
+        val saved = prefs.toSettings()
+        val card = saved.assistants.single()
+        assertEquals(assistant.mcpServers, card.mcpServers)
+        assertEquals(assistant.modeInjectionIds, card.modeInjectionIds)
+        assertEquals(assistant.quickMessageIds, card.quickMessageIds)
+        assertTrue(card.lorebookIds.isEmpty())
+        assertEquals(SAMPLE.selectedASRProviderId, saved.selectedASRProviderId)
+        assertEquals(SAMPLE.favoriteModels, saved.favoriteModels)
+        assertEquals(SAMPLE.searchServiceSelected, saved.searchServiceSelected)
+    }
+
+    @Test
+    fun `bad providers survive normalized full write and unrelated incremental edits`() {
+        val raw = "[{"
+        val prefs = mutablePreferencesOf(SettingsStore.PROVIDERS to raw)
+        val loaded = prefs.toSettings().normalized().copy(themeId = "first")
+        prefs.putSettings(loaded)
+        assertEquals(raw, prefs[SettingsStore.PROVIDERS])
+        assertEquals("first", prefs[SettingsStore.THEME_ID])
+        prefs.putSettings(loaded.copy(themeId = "next"), persisted = loaded)
+        assertEquals("next", prefs[SettingsStore.THEME_ID])
+        assertEquals(raw, prefs[SettingsStore.PROVIDERS])
+        assertEquals(raw, prefs[stringPreferencesKey("providers_corrupt_0")])
+    }
+
+    @Test
+    fun `provider repair keeps earlier recovery copies and does not duplicate the same value`() {
+        val raw = """[{"type":"unknown-provider"}]"""
+        val first = stringPreferencesKey("providers_corrupt_0")
+        val prefs = mutablePreferencesOf(SettingsStore.PROVIDERS to raw, first to "previous")
+        val loaded = prefs.toSettings()
+        prefs.putSettings(loaded)
+        prefs.putSettings(loaded.copy(providers = SAMPLE.providers), persisted = loaded)
+        assertTrue(SAMPLE.providers == prefs.toSettings().providers)
+        assertEquals("previous", prefs[first])
+        assertEquals(raw, prefs[stringPreferencesKey("providers_corrupt_1")])
+        assertFalse(stringPreferencesKey("providers_corrupt_2") in prefs)
+    }
+
+    @Test
+    fun `explicit restore can replace damaged providers with defaults after saving original`() {
+        val prefs = mutablePreferencesOf(SettingsStore.PROVIDERS to "broken")
+        prefs.putSettings(Settings(), restoring = true)
+        assertEquals("broken", prefs[stringPreferencesKey("providers_corrupt_0")])
+        val expected = mutablePreferencesOf().apply { putSettings(Settings()) }
+        assertTrue(expected[SettingsStore.PROVIDERS] == prefs[SettingsStore.PROVIDERS])
+    }
+
+    @Test
+    fun `valid providers can be updated without a recovery entry`() {
+        val prefs = mutablePreferencesOf().apply { putSettings(Settings()) }
+        prefs.putSettings(SAMPLE)
+        assertTrue(SAMPLE.providers == prefs.toSettings().providers)
+        assertFalse(stringPreferencesKey("providers_corrupt_0") in prefs)
+    }
+
     @OptIn(ExperimentalSerializationApi::class)
     @Test
     fun `every settings property has exactly one field`() {
@@ -59,7 +154,7 @@ class SettingsFieldsTest {
         val stored = mutablePreferencesOf().apply { putSettings(SAMPLE) }.asMap().mapKeys { it.key.name }
 
         assertEquals(STORED_KEYS, stored.keys)
-        assertEquals(false, stored["dynamic_color"])
+        assertEquals(true, stored["dynamic_color"])
         assertEquals(9090, stored["web_server_port"])
         assertEquals(1.5f, stored["default_tts_playback_speed"])
         assertEquals("title", stored["title_prompt"])
@@ -81,7 +176,7 @@ class SettingsFieldsTest {
         assertEquals(DEFAULT_SYSTEM_TTS_ID, settings.selectedTTSProviderId)
         assertEquals(null, settings.selectedASRProviderId)
         assertEquals(null, settings.memoryModelId)
-        assertEquals(true, settings.dynamicColor)
+        assertEquals(false, settings.dynamicColor)
         assertEquals(8080, settings.webServerPort)
     }
 
@@ -119,7 +214,7 @@ private fun id(n: Int) = Uuid.parse("00000000-0000-0000-0000-%012d".format(n))
 
 // 每个字段都取了和默认值不同的值
 private val SAMPLE = Settings(
-    dynamicColor = false,
+    dynamicColor = true,
     themeId = "custom",
     customThemes = listOf(CustomTheme(id = "theme", name = "Theme")),
     developerMode = true,
@@ -170,7 +265,7 @@ private val SAMPLE = Settings(
     webServerPort = 9090,
     webServerJwtEnabled = true,
     webServerAccessPassword = "secret",
-    webServerLocalhostOnly = true,
+    webServerLocalhostOnly = false,
     backupReminderConfig = BackupReminderConfig(enabled = true),
     sponsorAlertDismissedAt = 7,
 

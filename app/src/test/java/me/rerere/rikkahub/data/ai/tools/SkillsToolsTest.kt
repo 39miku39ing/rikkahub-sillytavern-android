@@ -6,6 +6,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.skills.SkillMetadata
+import me.rerere.rikkahub.data.skills.listPublicSkills
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -15,6 +16,19 @@ import org.junit.rules.TemporaryFolder
 class SkillsToolsTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `public skill requires explicit approval of the current document`() = runBlocking {
+        val dir = tempFolder.newFolder("shared")
+        dir.resolve("SKILL.md").writeText("---\nname: demo\ndescription: test\n---\nInstructions")
+        val skills = listPublicSkills(tempFolder.root)
+        assertTrue(createSkillTools(setOf("demo"), skills).isEmpty())
+        val tool = createSkillTools(setOf(skills.single().enableKey), skills).single()
+        val args = buildJsonObject { put("name", "demo") }
+        assertEquals("Instructions\n", (tool.execute(args).single() as UIMessagePart.Text).text)
+        dir.resolve("SKILL.md").appendText("modified")
+        assertTrue(runCatching { tool.execute(args) }.isFailure)
+    }
 
     @Test
     fun `use_skill reads metadata directory when display name differs`() = runBlocking {

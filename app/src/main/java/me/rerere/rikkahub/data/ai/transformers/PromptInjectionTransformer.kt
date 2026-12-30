@@ -3,6 +3,10 @@ package me.rerere.rikkahub.data.ai.transformers
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.EmbeddingGenerationParams
 import me.rerere.ai.provider.Model
@@ -12,10 +16,13 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.rikkahub.data.ai.VectorStoreCache
 import me.rerere.rikkahub.data.ai.resolveEmbeddingModel
+import me.rerere.rikkahub.data.datastore.resolveEffectivePersona
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AuthorNotePosition
 import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.PromptInjection
+import me.rerere.rikkahub.data.model.PromptSelection
+import me.rerere.rikkahub.data.model.selectPrompts
 import me.rerere.rikkahub.data.model.Lorebook
 import me.rerere.rikkahub.data.model.TavernBookEntry
 import me.rerere.rikkahub.data.model.TavernCharacterData
@@ -69,19 +76,13 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
         val assistant = ctx.assistant
         val settings = ctx.settings
         val allowConv = settings.huadengSettings.enableConversationPromptBinding
-        val modeIds = if (allowConv) ctx.conversationModeInjectionIds else assistant.modeInjectionIds
-        val lorebookIds = if (allowConv) ctx.conversationLorebookIds else assistant.lorebookIds
-        var h = modeIds.hashCode()
-        h = 31 * h + lorebookIds.hashCode()
+        var h = ctx.promptSelection.hashCode()
+        // 同一条用户消息重新生成时需按 triggers 重扫，但不额外推进 sticky/cooldown。
+        h = 31 * h + ctx.generationType.value.hashCode()
         h = 31 * h + allowConv.hashCode()
-        for (id in modeIds) {
-            val injection = settings.modeInjections.firstOrNull { it.id == id } ?: continue
-            h = 31 * h + injection.hashCode()
-        }
-        for (id in lorebookIds) {
-            val book = settings.lorebooks.firstOrNull { it.id == id } ?: continue
-            h = 31 * h + book.hashCode()
-        }
+        h = 31 * h + settings.worldInfoBudget
+        h = 31 * h + settings.worldInfoBudgetCap
+        h = 31 * h + settings.worldInfoOverflowAlert.hashCode()
         h = 31 * h + assistant.tavernData.hashCode()
         return h
     }
@@ -95,7 +96,8 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
         val key = "${ctx.assistant.id}:${ctx.conversationId ?: "no-conversation"}"
 
         val lastUserMsgId = messages.lastOrNull { it.role == MessageRole.USER }?.id?.toString()
-        val fingerprint = injectionFingerprint(ctx)
+        val personaDescription = ctx.settings.resolveEffectivePersona(ctx.assistant.id)?.description.orEmpty()
+        val fingerprint = 31 * injectionFingerprint(ctx) + personaDescription.hashCode()
         val frozen = lastUserMsgId?.let { id ->
             frozenTurnInjections[key]?.takeIf { it.first == id && it.second.fingerprint == fingerprint }?.second
         }
@@ -122,6 +124,7 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
             assistant = ctx.assistant,
             modeInjections = ctx.settings.modeInjections,
             lorebooks = ctx.settings.lorebooks,
+            selection = ctx.promptSelection,
             conversationModeInjectionIds = ctx.conversationModeInjectionIds,
             conversationLorebookIds = ctx.conversationLorebookIds,
             allowConversationBinding = ctx.settings.huadengSettings.enableConversationPromptBinding,
@@ -141,9 +144,7 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
             worldInfoUseGroupScoring = ctx.settings.worldInfoUseGroupScoring,
             generationType = ctx.generationType,
             onOverflow = { ctx.processingStatus?.value = l10n("世界书预算已满，部分条目未注入", "World book budget is full; some entries were not injected") },
-            personaDescription = ctx.settings.personas
-                .firstOrNull { p -> p.id == ctx.settings.activePersonaId && p.enabled }
-                ?.description ?: "",
+            personaDescription = personaDescription,
             vectorActivatedIds = vectorActivatedIds,
             tickState = !alreadyTicked,
             frozenInjections = frozen?.injections,
@@ -191,18 +192,11 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
             val (providerSetting, model) = settings.resolveEmbeddingModel()
                 ?: return@runCatching emptySet()
 
-            // 与 collectInjections 相同的书绑定过滤，只检索已绑定的书。
-            // 角色卡内嵌书不在绑定列表里，单独从卡片构建（官方模型：内嵌书始终随卡生效）
-            val effectiveLorebookIds = if (ctx.settings.huadengSettings.enableConversationPromptBinding) {
-                ctx.conversationLorebookIds
-            } else {
-                ctx.assistant.lorebookIds
-            }
+            // 与 collectInjections 共用角色书来源，避免检索已禁用或编辑前的条目。
+            val selection = ctx.promptSelection
             val vectorizedEntries = (
-                settings.lorebooks
-                    .filter { it.enabled && it.id in effectiveLorebookIds }
-                    .flatMap { it.entries } +
-                    buildCharacterBookEntries(ctx.assistant.tavernData)
+                selection.books.flatMap { it.entries } +
+                    buildCharacterBookEntries(ctx.assistant.tavernData, selection.embeddedBook != null)
                 ).filter { it.enabled && it.vectorized }
             if (vectorizedEntries.isEmpty()) return@runCatching emptySet()
 
@@ -278,22 +272,20 @@ object PromptInjectionTransformer : InputMessageTransformer, KoinComponent {
 }
 
 /**
- * 角色卡内嵌世界书 → RegexInjection 列表。
- *
- * 官方模型（world-info.js）：角色卡的 character_book 属于 characterLore，始终随卡生效，
- * 与全局/会话世界书合并扫描，互不覆盖。这里直接从卡片构建，不走"物化成独立外置书"，
- * 从结构上杜绝内嵌书与全局书互相覆盖。
- *
  * 同一卡片的同一条目在多次调用间需要稳定 id（sticky/cooldown/向量激活按 id 追踪），
  * 用卡内 entry.id + 内容哈希生成，保证跨轮一致。
  */
-internal fun buildCharacterBookEntries(tav: TavernCharacterData?): List<PromptInjection.RegexInjection> {
-    if (tav == null) return emptyList()
+internal fun buildCharacterBookEntries(
+    tav: TavernCharacterData?,
+    includeEmbeddedBook: Boolean = true,
+): List<PromptInjection.RegexInjection> {
+    // 导入器把 PHI 和深度提示一并物化，开关、编辑和删除都以外置书为准。
+    // 没有内嵌书的普通卡仍需生成独立提示。
+    if (tav == null || tav.embeddedBookMaterialized ||
+        (tav.embeddedBook != null && !includeEmbeddedBook)
+    ) return emptyList()
     val entries = mutableListOf<PromptInjection.RegexInjection>()
-    // 内嵌世界书条目
-    tav.embeddedBook?.let { book ->
-        entries.addAll(book.entries.map { tavernEntryToRegexInjection(it) })
-    }
+    tav.embeddedBook?.entries?.mapTo(entries, ::tavernEntryToRegexInjection)
     // PHI（post_history_instructions）→ 官方行为：聊天历史末尾之后追加（user 消息）
     if (tav.postHistoryInstructions.isNotBlank()) {
         entries.add(
@@ -329,12 +321,19 @@ internal fun buildCharacterBookEntries(tav: TavernCharacterData?): List<PromptIn
 
 /** 卡内条目 → RegexInjection（id 稳定，保证 sticky/cooldown 跨轮生效） */
 private fun tavernEntryToRegexInjection(entry: TavernBookEntry): PromptInjection.RegexInjection {
+    // 内嵌书模型只在原始扩展中保留 vectorized，旧卡的扩展可能为空或格式不完整。
+    val vectorized = entry.extensionsRaw.takeIf { it.contains("vectorized") }?.let { raw ->
+        val ext = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+        (ext?.get("vectorized") as? JsonPrimitive)?.booleanOrNull
+    } ?: false
     return PromptInjection.RegexInjection(
         id = stableCharacterEntryId("entry:${entry.id}", entry.content),
         name = entry.comment.ifEmpty { entry.keys.firstOrNull() ?: "Entry ${entry.id}" },
         enabled = !entry.disable,
         priority = entry.priority,
-        position = mapTavernPosition(entry.position),
+        position = if (entry.position == 7) InjectionPosition.OUTLET else mapTavernPosition(entry.position),
+        outletName = entry.outletName,
+        vectorized = vectorized,
         injectDepth = entry.depth,
         content = entry.content,
         role = mapTavernRole(entry.role),
@@ -383,8 +382,7 @@ private val CHARACTER_BOOK_PLACEHOLDER = Lorebook(name = "character_book", isCha
 
 /**
  * 卡内条目的稳定 id：以 (卡内 key, 内容) 哈希生成，同一卡同一条目每次得到同一个 id。
- * 注意与"导入时物化的外置书"条目的随机 id 不同，故迁移时必须删除旧的物化书，
- * 否则同一份内容会以两个 id 注入两次。
+ * 物化书使用独立的随机 id，由 selectPrompts 在扫描前选择来源。
  */
 private fun stableCharacterEntryId(key: String, content: String): Uuid {
     val h = (key.hashCode().toLong() shl 32) or (content.hashCode().toLong() and 0xFFFFFFFFL)
@@ -409,7 +407,7 @@ internal fun transformMessages(
     authorNotePosition: AuthorNotePosition = AuthorNotePosition.IN_CHAT,
     authorNoteDepth: Int = 4,
     tickState: Boolean = true,
-    worldInfoBudget: Int = 25,
+    worldInfoBudget: Int = 100,
     worldInfoBudgetCap: Int = 0,
     worldInfoMinActivations: Int = 0,
     worldInfoMinActivationsDepthMax: Int = 0,
@@ -427,6 +425,7 @@ internal fun transformMessages(
     anchors: java.util.concurrent.ConcurrentHashMap<String, String>? = null,
     onResolved: ((List<PromptInjection>) -> Unit)? = null,
     outletSink: ((Map<String, String>) -> Unit)? = null,
+    selection: PromptSelection? = null,
     worldInfoEventSink: ((String, String) -> Unit)? = null,
 ): List<UIMessage> {
     // 收集所有需要注入的内容（按用户轮冻结时直接复用首轮扫描结果）
@@ -435,6 +434,7 @@ internal fun transformMessages(
         assistant = assistant,
         modeInjections = modeInjections,
         lorebooks = lorebooks,
+        selection = selection,
         conversationModeInjectionIds = conversationModeInjectionIds,
         conversationLorebookIds = conversationLorebookIds,
         allowConversationBinding = allowConversationBinding,
@@ -465,6 +465,8 @@ internal fun transformMessages(
         }
         // 本轮未激活任何条目 -> 清空旧 outlet 快照（官方每次扫描重建 extension_prompts）
         outletSink?.invoke(emptyMap())
+        // 空集合也是本轮扫描结果，后续工具步骤不应重新掷概率或重复告警。
+        onResolved?.invoke(emptyList())
         return messages
     }
 
@@ -554,7 +556,7 @@ internal fun collectInjections(
     allowConversationBinding: Boolean = false,
     activeStickyEntries: MutableMap<Uuid, Int> = mutableMapOf(),
     cooldownEntries: MutableMap<Uuid, Int> = mutableMapOf(),
-    worldInfoBudget: Int = 25,
+    worldInfoBudget: Int = 100,
     worldInfoBudgetCap: Int = 0,
     worldInfoMinActivations: Int = 0,
     worldInfoMinActivationsDepthMax: Int = 0,
@@ -568,34 +570,22 @@ internal fun collectInjections(
     personaDescription: String = "",
     onOverflow: () -> Unit = {},
     vectorActivatedIds: Set<Uuid> = emptySet(),
+    selection: PromptSelection? = null,
     worldInfoEventSink: ((String, String) -> Unit)? = null,
 ): List<PromptInjection> {
-    val injections = mutableListOf<PromptInjection>()
-    // 会话级绑定开启时以会话为准，否则跟随角色卡
-    val effectiveModeInjectionIds =
-        if (allowConversationBinding) conversationModeInjectionIds else assistant.modeInjectionIds
-    val effectiveLorebookIds =
-        if (allowConversationBinding) conversationLorebookIds else assistant.lorebookIds
-
-    // 1. 获取关联的 ModeInjection
-    modeInjections
-        .filter { it.enabled && effectiveModeInjectionIds.contains(it.id) }
-        .forEach { injections.add(it) }
-
-    // 2. 获取关联的 Lorebook 中被触发的 RegexInjection。
-    //    官方模型（world-info.js checkWorldInfo）：characterLore（角色卡内嵌书）+ globalLore
-    //    （绑定的外置书）合并成一个列表统一扫描，两者始终同时生效、互不覆盖。
-    //    内嵌书直接从卡片构建（不物化成外置书），所以不可能与全局书互相改写。
-    val boundLorebooks = lorebooks.filter {
-        it.enabled && effectiveLorebookIds.contains(it.id)
-    }
-    // 角色卡内嵌书始终生效，不受绑定开关影响（解绑外置书不影响卡内书）
-    val characterEntries = buildCharacterBookEntries(assistant.tavernData)
+    val selected = selection ?: assistant.selectPrompts(
+        modeInjections, lorebooks,
+        if (allowConversationBinding) conversationModeInjectionIds else assistant.modeInjectionIds,
+        if (allowConversationBinding) conversationLorebookIds else assistant.lorebookIds,
+    )
+    val injections = mutableListOf<PromptInjection>().apply { addAll(selected.modes) }
+    val characterEntries = buildCharacterBookEntries(assistant.tavernData, selected.embeddedBook != null)
+    val boundLorebooks = selected.books
     android.util.Log.d(
         "WorldInfo",
         "assistant=${assistant.name}(${assistant.id}) allowConv=$allowConversationBinding " +
             "assistantBooks=${assistant.lorebookIds.size} convBooks=${conversationLorebookIds.size} " +
-            "effective=${effectiveLorebookIds.size} allBooks=${lorebooks.size} " +
+            "effective=${boundLorebooks.size} allBooks=${lorebooks.size} " +
             "boundBooks=${boundLorebooks.map { it.name to it.entries.size }} " +
             "characterEntries=${characterEntries.size}",
     )
@@ -607,12 +597,13 @@ internal fun collectInjections(
         // 官方 match_* 开关：按条目决定哪些角色卡字段纳入扫描（默认只扫聊天）
         val tav = assistant.tavernData
         fun buildCharScanContext(entry: PromptInjection.RegexInjection): String = buildString {
-            if (tav == null) return@buildString
-            if (entry.matchCharacterDescription && tav.description.isNotBlank()) appendLine(tav.description)
-            if (entry.matchCharacterPersonality && tav.personality.isNotBlank()) appendLine(tav.personality)
-            if (entry.matchScenario && tav.scenario.isNotBlank()) appendLine(tav.scenario)
-            if (entry.matchCreatorNotes && tav.creatorNotes.isNotBlank()) appendLine(tav.creatorNotes)
-            if (entry.matchCharacterDepthPrompt && tav.depthPrompt.isNotBlank()) appendLine(tav.depthPrompt)
+            if (tav != null) {
+                if (entry.matchCharacterDescription && tav.description.isNotBlank()) appendLine(tav.description)
+                if (entry.matchCharacterPersonality && tav.personality.isNotBlank()) appendLine(tav.personality)
+                if (entry.matchScenario && tav.scenario.isNotBlank()) appendLine(tav.scenario)
+                if (entry.matchCreatorNotes && tav.creatorNotes.isNotBlank()) appendLine(tav.creatorNotes)
+                if (entry.matchCharacterDepthPrompt && tav.depthPrompt.isNotBlank()) appendLine(tav.depthPrompt)
+            }
             if (entry.matchPersonaDescription && personaDescription.isNotBlank()) appendLine(personaDescription)
         }.trim()
 
@@ -668,20 +659,31 @@ internal fun collectInjections(
             .distinct()
             .sorted()
             .toMutableList()
-        // 本地不再按官方世界书预算（world_info_budget）裁剪条目：预算会把短对话的条目全部挤掉，
-        // 表现为世界书"随缘生效"。命中的条目全部注入，预算相关参数仅作导入兼容保留。
+        // 默认 100% 不按短对话长度裁剪，显式 token 上限仍生效。所有扫描轮共享额度。
+        val cap = worldInfoBudgetCap.takeIf { it > 0 } ?: Int.MAX_VALUE
+        val budget = if (worldInfoBudget >= 100) cap else {
+            val contextTokens = messages.sumOf { estimateTokens(it.toText()).toLong() }
+            minOf(cap.toLong(), contextTokens * worldInfoBudget.coerceAtLeast(0) / 100).toInt()
+        }
+        val characterBookEntryIds = sortedEntries.asSequence()
+            .filter { it.first.isCharacterBook }
+            .map { it.second.id }
+            .toHashSet()
+        var remaining = budget
+        var overflowed = false
 
         // 官方 while (scanState)：INITIAL → (RECURSION / MIN_ACTIVATIONS / 层级开放) 循环
-        // max_recursion_steps 语义（官方）：只对 RECURSION 轮计数，循环开头检查 count >= 上限则停止
-        // （INITIAL 轮不占步数）；0 = 不限制
+        // ST 按扫描总轮数计数：1 仅首轮，0 不限制。
         while (worldInfoMaxRecursionSteps <= 0 || count < worldInfoMaxRecursionSteps) {
             val isRecursion = scanState == 1
-            if (isRecursion) count++
+            count++
             val newlyTriggered = mutableListOf<PromptInjection.RegexInjection>()
             // 触发时的关键词匹配分（酒馆 use_group_scoring 用）
             val triggeredScores = mutableMapOf<Uuid, Int>()
 
             for ((lorebook, entry) in sortedEntries) {
+                // 溢出后仍允许豁免条目通过递归或补扫激活。
+                if (overflowed && !entry.ignoreBudget && entry.id !in characterBookEntryIds) continue
                 // 官方：已激活条目和概率失败过的条目直接跳过
                 if (knownIds.contains(entry.id) || failedProbabilityIds.contains(entry.id)) continue
 
@@ -764,18 +766,29 @@ internal fun collectInjections(
                 activeStickyEntries = activeStickyEntries,
                 alreadyActivated = activatedEntries,
                 globalUseGroupScoring = worldInfoUseGroupScoring,
-            )
+            ).distinctBy { it.id } // 同一条目只掷一次概率、扣一次预算。
             val accepted = mutableListOf<PromptInjection.RegexInjection>()
             for (entry in found.sortedWith(
                 compareByDescending<PromptInjection.RegexInjection> { activeStickyEntries.containsKey(it.id) }
                     .thenByDescending { it.priority }
             )) {
+                val budgetExempt = entry.ignoreBudget || entry.id in characterBookEntryIds
+                if (overflowed && !budgetExempt) continue
                 // 官方 verifyProbability：useProbability 且 <100 才掷；sticky 免掷；失败记入 failedProbabilityChecks
                 if (entry.useProbability && entry.probability < 100 && !activeStickyEntries.containsKey(entry.id)) {
                     if (Random.nextInt(100) >= entry.probability) {
                         failedProbabilityIds.add(entry.id)
                         continue
                     }
+                }
+                if (!budgetExempt && budget != Int.MAX_VALUE) {
+                    val cost = estimateTokens(entry.content)
+                    if (cost > remaining) {
+                        overflowed = true
+                        if (worldInfoOverflowAlert) onOverflow()
+                        continue
+                    }
+                    remaining -= cost
                 }
                 accepted.add(entry)
             }
@@ -802,7 +815,7 @@ internal fun collectInjections(
                 nextScanState = 1
                 currentLevel = availableLevels.removeAt(0)
             }
-            // 2. 本轮有成功新条目（不含 prevent_recursion）且未溢出 → 递归扫描
+            // 2. 仅成功注入的条目（不含 prevent_recursion）可触发递归扫描
             if (nextScanState == -1 && worldInfoRecursive && newRecursionText.isNotBlank()) {
                 nextScanState = 1
             }
@@ -822,7 +835,7 @@ internal fun collectInjections(
                 nextScanState = 2
                 skew++
             }
-            // ST WORLDINFO_SCAN_DONE（world-info.js:5149-5175）每轮扫描后发一次；budget=0 因本仓库不按预算裁剪（d31c52ed5）
+            // ST WORLDINFO_SCAN_DONE 每轮报告总额度（0 表示无限制）和累计溢出状态。
             if (sortedEntriesJson != null) worldInfoEventSink?.invoke(
                 TavernWorldInfoEvents.EVENT_SCAN_DONE,
                 TavernWorldInfoEvents.scanDonePayload(
@@ -836,8 +849,8 @@ internal fun collectInjections(
                     sortedEntriesJson = sortedEntriesJson,
                     recursionLevel = currentLevel,
                     availableLevels = availableLevels.toList(),
-                    budget = 0,
-                    overflowed = false,
+                    budget = if (budget == Int.MAX_VALUE) 0 else budget,
+                    overflowed = overflowed,
                 ),
             )
             if (nextScanState == -1) break
@@ -859,12 +872,15 @@ internal fun collectInjections(
     return injections
 }
 
+private fun PromptInjection.RegexInjection.groupLabels(): Set<String> =
+    (group.split(',') + inclusionGroup.split(',')).map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
 /**
  * 官方 filterByInclusionGroups 的本地实现：
  * 1. 同组内有粘性条目 → 只保留粘性条目（官方 filterGroupsByTimedEffects）
  * 2. 本次运行已有同组条目被激活 → 整组跳过（官方 allActivatedEntries 检查）
- * 3. group_override 条目 → 取优先级（order）最高的
- * 4. use_group_scoring 生效 → 移除分数低于组内最高分的条目（官方仅移除非最高分，未开启评分的条目保留）
+ * 3. use_group_scoring 生效 → 移除分数低于组内最高分的条目（未开启评分的条目保留）
+ * 4. group_override 条目 → 取优先级（order）最高的
  * 5. 剩余条目按 group_weight 加权随机选 1 条
  *
  * 分组跨全部 Lorebook（官方 global/character/chat/persona 世界书共同参与分组）。
@@ -878,43 +894,25 @@ private fun selectGroupWinners(
 ): List<PromptInjection.RegexInjection> {
     if (newlyTriggered.isEmpty()) return emptyList()
 
-    val grouped = newlyTriggered
-        .filter { it.group.isNotBlank() || it.inclusionGroup.isNotBlank() }
-        .flatMap { entry ->
-            val labels = buildList {
-                if (entry.group.isNotBlank()) add(entry.group)
-                entry.inclusionGroup.split(",").map { it.trim() }.filter { it.isNotEmpty() }.let { addAll(it) }
-            }.distinct()
-            labels.map { label -> label to entry }
-        }
-        .groupBy({ it.first }, { it.second })
-    val ungrouped = newlyTriggered.filter { it.group.isBlank() && it.inclusionGroup.isBlank() }
+    val labels = newlyTriggered.associate { it.id to it.groupLabels() }
+    val occupied = alreadyActivated.flatMapTo(mutableSetOf()) { it.groupLabels() }
     val activated = mutableListOf<PromptInjection.RegexInjection>()
-    activated.addAll(ungrouped)
-
-    for ((_, entries) in grouped) {
-        // 官方 filterGroupsByTimedEffects：组内粘性条目胜出，非粘性全部移除
-        val stickyEntries = entries.filter { activeStickyEntries.containsKey(it.id) }
-        if (stickyEntries.isNotEmpty()) {
-            activated.addAll(stickyEntries)
-            continue
+    val grouped = linkedMapOf<String, MutableList<PromptInjection.RegexInjection>>()
+    for (entry in newlyTriggered) {
+        val names = labels.getValue(entry.id)
+        if (names.isEmpty() || entry.id in activeStickyEntries) {
+            activated.add(entry)
+            occupied.addAll(names)
+        } else {
+            for (name in names) grouped.getOrPut(name) { mutableListOf() }.add(entry)
         }
+    }
 
-        // 官方：该组标签在本次扫描中已激活过任何条目 → 其余条目全部移除
-        // （官方按 group 标签比对 allActivatedEntries，即使上轮的胜者本轮不再命中也要拦下）
-        val alreadyActivatedLabels = alreadyActivated.flatMap { entry ->
-            buildList {
-                if (entry.group.isNotBlank()) add(entry.group)
-                entry.inclusionGroup.split(",").map { it.trim() }.filter { it.isNotEmpty() }.let { addAll(it) }
-            }.distinct()
-        }.toSet()
-        if (entries.any { entry ->
-                buildList {
-                    if (entry.group.isNotBlank()) add(entry.group)
-                    entry.inclusionGroup.split(",").map { it.trim() }.filter { it.isNotEmpty() }.let { addAll(it) }
-                }.any { it in alreadyActivatedLabels }
-            }
-        ) continue
+    for ((name, candidates) in grouped) {
+        if (name in occupied) continue
+        // 多组胜者占用全部标签；在前一组落选的条目也不能从其他组再次入选。
+        val entries = candidates.filter { entry -> labels.getValue(entry.id).none { it in occupied } }
+        if (entries.isEmpty()) continue
 
         // 官方 filterGroupsByScoring：全局 use_group_scoring 与条目开关取或
         // 先移除“参与评分且分数低于组内最高”的条目（未参与评分的条目保留，随后仍参与 override/加权随机）
@@ -951,7 +949,10 @@ private fun selectGroupWinners(
             }
             picked ?: finalCandidates.first()
         }
-        selected?.let { activated.add(it) }
+        selected?.let {
+            activated.add(it)
+            occupied.addAll(labels.getValue(it.id))
+        }
     }
     return activated
 }

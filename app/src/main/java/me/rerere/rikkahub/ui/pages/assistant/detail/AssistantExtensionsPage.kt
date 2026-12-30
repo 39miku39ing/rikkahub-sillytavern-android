@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.model.selectPrompts
 import me.rerere.rikkahub.ui.components.ai.ExtensionEmptyState
 import me.rerere.rikkahub.ui.components.ai.LorebooksContent
 import me.rerere.rikkahub.ui.components.ai.ModeInjectionsContent
@@ -130,7 +131,8 @@ fun AssistantExtensionsPage(id: String) {
                     }
 
                     2 -> {
-                        if (settings.lorebooks.isEmpty()) {
+                        val embeddedBook = settings.selectPrompts(assistant).embeddedBook
+                        if (settings.lorebooks.isEmpty() && embeddedBook == null) {
                             ExtensionEmptyState(
                                 message = stringResource(R.string.assistant_extensions_page_empty_lorebooks),
                                 buttonText = stringResource(R.string.assistant_extensions_page_goto_prompts),
@@ -139,6 +141,7 @@ fun AssistantExtensionsPage(id: String) {
                             )
                         } else {
                             LorebooksContent(
+                                embeddedBook = embeddedBook,
                                 contentPadding = listPadding,
                                 colors = listColors,
                                 lorebooks = settings.lorebooks,

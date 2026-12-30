@@ -5,6 +5,9 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,8 +64,13 @@ class OnboardingVM(
         data class Failed(val message: String, val hint: String) : TestResult
     }
 
-    private val _testResult = MutableStateFlow<TestResult>(TestResult.Idle)
-    val testResult: StateFlow<TestResult> = _testResult.asStateFlow()
+    private val tests = ProviderTestSession<TestResult>(TestResult.Idle, TestResult.Testing)
+    private val drafts = CustomProviderDrafts()
+
+    fun saveCustomAndTest(candidate: ProviderSetting.OpenAI) = saveAndTest(drafts.identify(candidate))
+    val testResult: StateFlow<TestResult> = tests.result
+
+    fun resetTestResult() = tests.reset()
 
     private val _restoring = MutableStateFlow(false)
     val restoring: StateFlow<Boolean> = _restoring.asStateFlow()
@@ -77,18 +85,18 @@ class OnboardingVM(
      * 是这类应用最高频的流失点。
      */
     fun saveAndTest(candidate: ProviderSetting) {
-        viewModelScope.launch {
-            _testResult.value = TestResult.Testing
-
+        tests.start(viewModelScope) {
             // 先落盘：即使测试失败，用户填的地址和 Key 也保留着，
             // 他改一下重试即可，不用从头再填一遍。
+            val attempt = currentCoroutineContext()
             runCatching {
                 settingsStore.update { settings ->
+                    attempt.ensureActive()
                     val existing = settings.providers.indexOfFirst { it.id == candidate.id }
                     if (existing >= 0) {
                         settings.copy(
                             providers = settings.providers.map {
-                                if (it.id == candidate.id) candidate else it
+                                if (it.id == candidate.id) candidate.copyProvider(models = it.models) else it
                             }
                         )
                     } else {
@@ -96,25 +104,16 @@ class OnboardingVM(
                     }
                 }
             }.onFailure {
+                if (it is CancellationException) throw it
                 Log.e(TAG, "Failed to persist provider", it)
-                _testResult.value = TestResult.Failed(
+                return@start TestResult.Failed(
                     message = str(R.string.onboarding_save_failed, it.message ?: it::class.simpleName ?: ""),
                     hint = str(R.string.onboarding_save_failed_hint),
                 )
-                return@launch
             }
 
-            val result = testConnection(candidate)
-            _testResult.value = result
-
-            // 测试通过 → 自动挑一个对话模型设成默认。
-            //
-            // 不再让用户手动去「左下角选模型」：那一步新人经常找不到，
-            // 而先让他聊上一句的体验回报高得多。手动选模型降级成
-            // 一句可选提示。
-            if (result is TestResult.Ok) {
-                importModels(candidate)
-            }
+            attempt.ensureActive()
+            testConnection(candidate)
         }
     }
 
@@ -125,6 +124,7 @@ class OnboardingVM(
                 .toList()
         }.fold(
             onSuccess = { models ->
+                currentCoroutineContext().ensureActive()
                 if (models.isEmpty()) {
                     // 连上了但一个模型都没有——多半是 key 有效但没开通任何模型
                     TestResult.Failed(
@@ -132,10 +132,21 @@ class OnboardingVM(
                         hint = str(R.string.onboarding_no_models_hint),
                     )
                 } else {
-                    TestResult.Ok(models.size)
+                    try {
+                        importModels(candidate, models)
+                        TestResult.Ok(models.size)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        TestResult.Failed(
+                            str(R.string.onboarding_save_failed, e::class.simpleName.orEmpty()),
+                            str(R.string.onboarding_save_failed_hint),
+                        )
+                    }
                 }
             },
             onFailure = { e ->
+                if (e is CancellationException) throw e
                 val raw = (e.message ?: e::class.simpleName ?: "").lowercase()
                 when {
                     raw.contains("401") || raw.contains("unauthorized") || raw.contains("invalid api key") ->
@@ -190,12 +201,7 @@ class OnboardingVM(
      * 查表比按名字猜可靠得多：猜错了会表现为「图片发不出去」或者
      * 「工具调不动」这类很难归因的故障。
      */
-    private suspend fun importModels(candidate: ProviderSetting) {
-        runCatching {
-            val discovered = providerManager.getProviderByType(candidate)
-                .listModels(candidate)
-                .toList()
-            if (discovered.isEmpty()) return@runCatching
+    private suspend fun importModels(candidate: ProviderSetting, discovered: List<Model>) {
 
             // 能力全部打开。
             //
@@ -237,29 +243,40 @@ class OnboardingVM(
                 m.abilities.isNotEmpty()
             } ?: enriched.first()
 
-            settingsStore.update { settings ->
-                val updatedProviders = settings.providers.map { p ->
-                    if (p.id != candidate.id) return@map p
-                    // 逐个 addModel，而不是直接替换整个 models 列表：
-                    // 用户可能已经手动加过几个，这里只补缺的。
-                    enriched.fold(p as ProviderSetting) { acc, m ->
-                        if (acc.models.any { it.modelId == m.modelId }) acc else acc.addModel(m)
+            // 与切卡、修改表单在主线程串行；等待设置加载期间也可能取消。
+            withContext(Dispatchers.Main.immediate) {
+                val attempt = currentCoroutineContext()
+                settingsStore.update { settings ->
+                    attempt.ensureActive()
+                    val saved = settings.providers.firstOrNull { it.id == candidate.id }
+                    if (saved == null || saved.name != candidate.name ||
+                        (candidate is ProviderSetting.ApiKey && (saved !is ProviderSetting.ApiKey ||
+                            saved.apiKey != candidate.apiKey || saved.baseUrl != candidate.baseUrl))
+                    ) throw CancellationException("Provider configuration changed")
+
+                    val updatedProviders = settings.providers.map { p ->
+                        if (p.id != candidate.id) return@map p
+                        // 保留用户手动添加的模型，只补缺的。
+                        enriched.fold(p as ProviderSetting) { acc, m ->
+                            if (acc.models.any { it.modelId == m.modelId }) acc else acc.addModel(m)
+                        }
                     }
+                    val selectedId = updatedProviders.first { it.id == candidate.id }
+                        .models.first { it.modelId == preferred.modelId }.id
+                    val assistant = settings.getCurrentAssistant()
+                    settings.copy(
+                        providers = updatedProviders,
+                        chatModelId = selectedId,
+                        assistants = settings.assistants.map {
+                            if (it.id == assistant.id) it.copy(chatModelId = selectedId) else it
+                        },
+                    )
                 }
-                val assistant = settings.getCurrentAssistant()
-                settings.copy(
-                    providers = updatedProviders,
-                    chatModelId = preferred.id,
-                    assistants = settings.assistants.map {
-                        if (it.id == assistant.id) it.copy(chatModelId = preferred.id) else it
-                    },
-                )
             }
             Log.i(
                 TAG,
                 "Imported ${enriched.size} models from ${candidate.name}, default=${preferred.modelId}",
             )
-        }.onFailure { Log.w(TAG, "Model import failed (non-fatal)", it) }
     }
 
     /**

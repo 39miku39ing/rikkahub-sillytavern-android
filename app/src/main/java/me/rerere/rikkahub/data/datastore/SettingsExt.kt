@@ -7,6 +7,11 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantRegex
 import me.rerere.rikkahub.data.model.AuthorNoteEntry
 import me.rerere.rikkahub.data.model.LEGACY_AUTHOR_NOTE_ENTRY_ID
+import me.rerere.rikkahub.data.model.RegexBinding
+import me.rerere.rikkahub.data.model.RegexGroup
+import me.rerere.rikkahub.data.model.presetKey
+import me.rerere.rikkahub.data.model.selectPrompts
+import me.rerere.rikkahub.data.st.runtime.TavernScriptStore
 import me.rerere.tts.provider.TTSProviderSetting
 import kotlin.uuid.Uuid
 import me.rerere.rikkahub.utils.l10n
@@ -87,9 +92,45 @@ fun Settings.getAssistantById(id: Uuid): Assistant? {
 fun Settings.getQuickMessagesOfAssistant(assistant: Assistant) =
     quickMessages.filter { it.id in assistant.quickMessageIds }
 
-/** 该消息实际生效的全部正则：角色卡自身的 + 全局（酒馆预设导入的脚本等）。 */
-fun Settings.allRegexesOf(assistant: Assistant?): List<AssistantRegex> =
-    assistant?.regexes.orEmpty() + globalRegexes
+internal fun Settings.activeRegexPresetGroups(
+    assistant: Assistant?, conversationIds: Set<Uuid>, conversationLorebookIds: Set<Uuid> = emptySet(),
+): Set<String> {
+    val selection = assistant?.let { selectPrompts(it, conversationIds, conversationLorebookIds) }
+    val byConversation = huadengSettings.enableConversationPromptBinding
+    val active = selection?.modes ?: modeInjections.filter { byConversation && it.enabled && it.id in conversationIds }
+    val books = selection?.books ?: lorebooks.filter { byConversation && it.enabled && it.id in conversationLorebookIds }
+    return buildSet {
+        active.mapNotNullTo(this) { it.presetGroup }
+        addAll(TavernScriptStore.presetGroupsOf(active.filter { it.presetGroup == null }.map { it.id }.toSet()))
+        books.forEach { book ->
+            // 老版导入器只保留书名和来源说明。
+            val legacy = book.description in setOf("SillyTavern 预设导入", "SillyTavern preset import")
+            (book.presetGroup ?: book.name.takeIf { legacy })?.let { add(it) }
+        }
+        removeAll { it.isBlank() }
+    }
+}
+
+internal fun Settings.regexGroupActive(group: RegexGroup, active: Set<String>): Boolean =
+    group.enabled && when (group.binding) {
+        RegexBinding.GLOBAL -> true
+        RegexBinding.PRESET -> group.presetKey in active
+        RegexBinding.CONVERSATION -> huadengSettings.enableConversationPromptBinding && group.presetKey in active
+    }
+
+fun Settings.globalRegexesOf(
+    assistant: Assistant?, conversationIds: Set<Uuid> = emptySet(), conversationLorebookIds: Set<Uuid> = emptySet(),
+): List<AssistantRegex> {
+    val active = activeRegexPresetGroups(assistant, conversationIds, conversationLorebookIds)
+    return regexGroups.filter { regexGroupActive(it, active) }.flatMap { it.regexes } +
+        me.rerere.rikkahub.plugin.runtime.PluginRegexRegistry.regexesFor(assistant?.id)
+}
+
+/** 用于会写回消息的旧引擎。仅提示词规则由请求副本执行。 */
+fun Settings.allRegexesOf(
+    assistant: Assistant?, conversationIds: Set<Uuid> = emptySet(), conversationLorebookIds: Set<Uuid> = emptySet(),
+): List<AssistantRegex> = (assistant?.effectiveRegexes.orEmpty() +
+    globalRegexesOf(assistant, conversationIds, conversationLorebookIds)).filterNot { it.promptOnly }
 
 /** 当前选中的 TTS 提供商，选中的 ID 已不存在时回退到第一个。 */
 fun Settings.getSelectedTTSProvider(): TTSProviderSetting? {

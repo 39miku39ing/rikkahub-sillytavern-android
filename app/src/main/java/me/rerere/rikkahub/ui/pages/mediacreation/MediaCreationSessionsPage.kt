@@ -33,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
@@ -54,6 +55,10 @@ import me.rerere.rikkahub.ui.components.ui.ItemActionMenu
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.hooks.heroContainer
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.ui.theme.GlassTier
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.iosLiquidGlass
+import me.rerere.rikkahub.ui.theme.isGlass
 import me.rerere.rikkahub.utils.plus
 import me.rerere.rikkahub.utils.toMessageTimeString
 import me.rerere.ui.components.RikkaConfirmDialog
@@ -226,12 +231,14 @@ private fun SessionItem(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val glass = LocalMaterialMode.current.isGlass
     ListItem(
         onClick = onOpen,
         shapes = ListItemDefaults.shapes(shape = SessionItemShape),
         // 点开时展开成创作页
-        modifier = modifier.heroContainer(mediaCreationHeroKey(session.id.toString()), SessionItemShape),
-        colors = CustomColors.listItemColors,
+        modifier = modifier.heroContainer(mediaCreationHeroKey(session.id.toString()), SessionItemShape)
+            .then(if (glass) Modifier.iosLiquidGlass(SessionItemShape, GlassTier.L1_CARD, enableLiveHaze = false) else Modifier),
+        colors = if (glass) ListItemDefaults.colors(containerColor = Color.Transparent) else CustomColors.listItemColors,
         leadingContent = {
             val shape = sessionShapes[session.id.hashCode().mod(sessionShapes.size)].toShape()
             val cover = session.cover

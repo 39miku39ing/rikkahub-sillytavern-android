@@ -69,9 +69,8 @@ fun Route.folderRoutes(
                 throw ConflictException("Folder has a generating conversation")
             }
 
-            // 对齐上游：先清活跃 session 内存态，再删库
-            chatService.clearFolderFromSessions(uuid)
             folderRepo.deleteFolder(uuid)
+            chatService.clearFolderFromSessions(uuid)
             call.respond(HttpStatusCode.NoContent)
         }
     }

@@ -134,7 +134,7 @@ class AnnouncementTest {
     @Test
     fun `the dialog offers a dont show again option`() {
         val dlg = read("src/main/java/me/rerere/rikkahub/ui/components/ui/AnnouncementDialog.kt")
-        assertTrue("要有不再提示", dlg.contains("不再提示"))
+        assertTrue("要有不再提示", dlg.contains("stringResource(R.string.announcement_dont_show_again)"))
         assertTrue("要能加图", dlg.contains("BitmapFactory.decodeStream"))
         // 图片解不出来时不该留一块空白
         assertTrue("图片要容错", dlg.contains("getOrNull()"))
@@ -148,9 +148,14 @@ class AnnouncementTest {
         //
         // 一个弹窗只需要一个决定性的按钮。
         val dlg = read("src/main/java/me/rerere/rikkahub/ui/components/ui/AnnouncementDialog.kt")
-        assertFalse("不该再有「稍后」这种语义重叠的按钮", dlg.contains("\"稍后\""))
-        assertTrue("主按钮是知道了", dlg.contains("\"知道了\""))
-        assertTrue("勾选框表达永久关闭", dlg.contains("\"不再提示\""))
+        val actions = dlg.substringAfter("confirmButton = {", "")
+        val confirm = actions.substringBefore("dismissButton = {")
+        val dismiss = actions.substringAfter("dismissButton = {", "")
+        assertEquals("不该再有「稍后」等重复按钮", 1, Regex("""\b\w*Button\s*\(""").findAll(actions).count())
+        assertTrue("主按钮是知道了", confirm.contains("Text(stringResource(R.string.announcement_got_it))"))
+        assertTrue("主按钮按勾选状态关闭", confirm.contains("onDismiss(dontShowAgain)"))
+        assertTrue("勾选框表达永久关闭", dismiss.contains("Checkbox(") && dismiss.contains("checked = dontShowAgain") &&
+            dismiss.contains("stringResource(R.string.announcement_dont_show_again)"))
     }
 
     @Test

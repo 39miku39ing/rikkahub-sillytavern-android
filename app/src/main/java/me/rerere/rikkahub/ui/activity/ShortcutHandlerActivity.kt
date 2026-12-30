@@ -10,9 +10,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
-import androidx.core.content.FileProvider
+import me.rerere.rikkahub.utils.CapturePhoto
+import me.rerere.rikkahub.utils.OpenFileResult
+import me.rerere.rikkahub.utils.fileActionResult
+import me.rerere.rikkahub.utils.providerUri
+import me.rerere.rikkahub.utils.showFileError
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.RouteActivity
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.ui.context.LocalSettings
@@ -41,7 +44,7 @@ class ShortcutHandlerActivity : ComponentActivity() {
         }
     }
 
-    private val takePictureLauncher = registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+    private val takePictureLauncher = registerForActivityResult(CapturePhoto()) { success ->
         if (success) {
             photoURI?.let {
                 val intent = Intent(this, RouteActivity::class.java).apply {
@@ -96,11 +99,16 @@ class ShortcutHandlerActivity : ComponentActivity() {
     }
 
     private fun launchCamera() {
-        val imageFile = File(cacheDir, "shortcut_camera_image.jpg")
-        photoURI = FileProvider.getUriForFile(this, "${BuildConfig.APPLICATION_ID}.fileprovider", imageFile)
-        photoURI?.let {
-            takePictureLauncher.launch(it)
-        } ?: finish()
+        val result = fileActionResult {
+            val uri = providerUri(File(cacheDir, "shortcut_camera_${Uuid.random()}.jpg"))
+            photoURI = uri
+            takePictureLauncher.launch(uri)
+            OpenFileResult.Launched
+        }
+        if (result != OpenFileResult.Launched) {
+            showFileError(result)
+            finish()
+        }
     }
 
     companion object {

@@ -75,6 +75,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineBreak
@@ -105,6 +106,8 @@ import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.heroAnimation
 import me.rerere.rikkahub.ui.pages.assistant.detail.TavernCharacterCard
 import me.rerere.rikkahub.utils.CardExporter
+import me.rerere.rikkahub.ui.pages.extensions.extensionCardFill
+import me.rerere.rikkahub.ui.pages.extensions.extensionCardGlass
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
@@ -127,7 +130,14 @@ fun AssistantDetailPage(id: String) {
     // 头部滚出屏幕后，名字改在顶栏里显示
     val showTitle by remember { derivedStateOf { listState.firstVisibleItemIndex > 0 } }
     val name = assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }
-    var showExport by remember { mutableStateOf(false) }
+    var showExport by androidx.compose.runtime.saveable.rememberSaveable(id) { mutableStateOf(false) }
+    val exportContext = LocalContext.current
+    val permissionRequired = stringResource(R.string.media_creation_page_storage_permission_required)
+    val exportToaster = LocalToaster.current
+    val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) showExport = true
+        else exportToaster.show(permissionRequired)
+    }
 
     Scaffold(
         topBar = {
@@ -179,7 +189,16 @@ fun AssistantDetailPage(id: String) {
                         onTavernUpdate = { transform -> vm.updateTavern(transform) },
                         settings = settings,
                         onSettingsUpdate = { updated -> vm.updateSettings(updated) },
-                        onExport = { showExport = true },
+                        onExport = {
+                            val permission = android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                                exportContext.checkSelfPermission(permission) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                            ) {
+                                storagePermission.launch(permission)
+                            } else {
+                                showExport = true
+                            }
+                        },
                     )
                 }
 
@@ -350,9 +369,9 @@ private fun GreetingSelectorCard(
     var showSheet by remember { mutableStateOf(false) }
 
     Card(
-        modifier = modifier.fillMaxWidth().clickable { showSheet = true },
+        modifier = modifier.fillMaxWidth().extensionCardGlass().clickable { showSheet = true },
         colors = CardDefaults.cardColors(
-            containerColor = CustomColors.listItemColors.containerColor,
+            containerColor = CustomColors.listItemColors.containerColor.extensionCardFill(),
         ),
         shape = RoundedCornerShape(20.dp),
     ) {
@@ -550,10 +569,12 @@ private fun ExportCardDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val toaster = LocalToaster.current
     // 独立于对话框的 scope（对话框关闭后仍可执行导出）
     val exportScope = remember { CoroutineScope(Dispatchers.Main + SupervisorJob()) }
     var downloadingAvatar by remember { mutableStateOf(false) }
+    val downloadScope = rememberCoroutineScope()
     val avatarUrl = (assistant.avatar as? Avatar.Image)?.url
 
     // 头像选取（当没有头像时手动选）
@@ -600,12 +621,14 @@ private fun ExportCardDialog(
                             onDismiss()
                             exportScope.launch {
                                 try {
-                                    val json = CardExporter.buildV3CardJson(assistant)
+                                    val json = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                        CardExporter.buildV3CardJson(assistant, context).toByteArray()
+                                    }
                                     val fileName = "RikkaHub_${assistant.name.replace(" ", "_")}_${System.currentTimeMillis()}.json"
-                                    saveToDownloads(context, fileName, "application/json", json.toByteArray())
-                                    toaster.show(context.getString(R.string.tavern_export_json_success, "Download/$fileName"))
+                                    saveToDownloads(context, fileName, "application/json", json)
+                                    toaster.show(resources.getString(R.string.tavern_export_json_success, "Download/$fileName"))
                                 } catch (e: Exception) {
-                                    toaster.show(context.getString(R.string.tavern_export_failed, e.message.orEmpty()))
+                                    toaster.show(resources.getString(R.string.tavern_export_failed, e.message.orEmpty()))
                                 }
                             }
                         },
@@ -624,16 +647,21 @@ private fun ExportCardDialog(
                                 }
                                 avatarUrl != null && (avatarUrl.startsWith("http://") || avatarUrl.startsWith("https://")) -> {
                                     // 网络头像：自动下载到缓存后合并导出，失败再落回图片选择器
-                                    downloadingAvatar = true
-                                    exportScope.launch {
-                                        val downloaded = downloadUrlAvatarToCache(context, avatarUrl)
-                                        downloadingAvatar = false
-                                        onDismiss()
-                                        if (downloaded != null) {
-                                            doPngExportInternal(context, exportScope, toaster, assistant, downloaded)
-                                        } else {
-                                            toaster.show(context.getString(R.string.tavern_export_png_download_failed))
-                                            pngImagePicker.launch("image/*")
+                                    if (!downloadingAvatar) {
+                                        downloadingAvatar = true
+                                        downloadScope.launch {
+                                            val downloaded = try {
+                                                downloadUrlAvatarToCache(context, avatarUrl)
+                                            } finally {
+                                                downloadingAvatar = false
+                                            }
+                                            if (downloaded != null) {
+                                                onDismiss()
+                                                doPngExportInternal(context, exportScope, toaster, assistant, downloaded, temporary = true)
+                                            } else {
+                                                toaster.show(resources.getString(R.string.tavern_export_png_download_failed))
+                                                pngImagePicker.launch("image/*")
+                                            }
                                         }
                                     }
                                 }
@@ -646,11 +674,11 @@ private fun ExportCardDialog(
                         supportingContent = {
                             Text(
                                 when {
-                                    downloadingAvatar -> context.getString(R.string.tavern_export_png_downloading)
-                                    avatarUri != null -> context.getString(R.string.tavern_export_png_desc_avatar)
+                                    downloadingAvatar -> stringResource(R.string.tavern_export_png_downloading)
+                                    avatarUri != null -> stringResource(R.string.tavern_export_png_desc_avatar)
                                     avatarUrl != null && (avatarUrl.startsWith("http://") || avatarUrl.startsWith("https://")) ->
-                                        context.getString(R.string.tavern_export_png_desc_network)
-                                    else -> context.getString(R.string.tavern_export_png_desc_pick)
+                                        stringResource(R.string.tavern_export_png_desc_network)
+                                    else -> stringResource(R.string.tavern_export_png_desc_pick)
                                 }
                             )
                         },
@@ -677,12 +705,18 @@ private fun doPngExportInternal(
     toaster: me.rerere.ui.toast.ToasterState,
     assistant: Assistant,
     imageUri: Uri,
+    temporary: Boolean = false,
 ) {
     scope.launch {
         try {
-            val json = CardExporter.buildV3CardJson(assistant)
-            val pngBytes = CardExporter.embedCardToPng(imageUri, context, json)
-                ?: error(context.getString(R.string.assistant_detail_export_png_error))
+            val pngBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val json = CardExporter.buildV3CardJson(assistant, context)
+                    CardExporter.embedCardToPng(imageUri, context, json)
+                } finally {
+                    if (temporary) imageUri.path?.let { java.io.File(it).delete() }
+                }
+            } ?: error(context.getString(R.string.assistant_detail_export_png_error))
             val fileName = "RikkaHub_${assistant.name.replace(" ", "_")}_${System.currentTimeMillis()}.png"
             saveToDownloads(context, fileName, "image/png", pngBytes)
             toaster.show(context.getString(R.string.assistant_detail_export_png_success, fileName))
@@ -708,16 +742,29 @@ private suspend fun downloadUrlAvatarToCache(context: Context, url: String): Uri
                 if (connection.responseCode !in 200..299) {
                     return@runCatching null
                 }
-                val bytes = connection.inputStream.use { it.readBytes() }
-                if (bytes.isEmpty()) {
-                    return@runCatching null
+                val limit = 20L * 1024 * 1024
+                if (connection.contentLengthLong > limit) return@runCatching null
+                val file = java.io.File.createTempFile("avatar_download_", ".img", context.cacheDir)
+                try {
+                    connection.inputStream.use { input ->
+                        file.outputStream().use { output ->
+                            val buffer = ByteArray(8192)
+                            var size = 0L
+                            while (true) {
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                size += n
+                                require(size <= limit)
+                                output.write(buffer, 0, n)
+                            }
+                            require(size > 0)
+                        }
+                    }
+                    Uri.fromFile(file)
+                } catch (e: Exception) {
+                    file.delete()
+                    throw e
                 }
-                val file = java.io.File(
-                    context.cacheDir,
-                    "avatar_download_${System.currentTimeMillis()}.img"
-                )
-                file.writeBytes(bytes)
-                Uri.fromFile(file)
             } finally {
                 connection.disconnect()
             }
@@ -730,22 +777,41 @@ private suspend fun downloadUrlAvatarToCache(context: Context, url: String): Uri
  */
 private suspend fun saveToDownloads(context: Context, fileName: String, mimeType: String, data: ByteArray) {
     withContext(Dispatchers.IO) {
+        val safeName = fileName.replace('/', '_').replace('\\', '_')
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val contentValues = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
                 put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
             }
             val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
-            uri?.let {
-                context.contentResolver.openOutputStream(it)?.use { output ->
-                    output.write(data)
+                ?: error(context.getString(R.string.assistant_detail_download_file_error))
+            try {
+                val stream = context.contentResolver.openOutputStream(uri)
+                    ?: error(context.getString(R.string.assistant_detail_download_file_error))
+                stream.use { it.write(data) }
+                val ready = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                check(context.contentResolver.update(uri, ready, null, null) > 0) {
+                    context.getString(R.string.assistant_detail_download_file_error)
                 }
-            } ?: error(context.getString(R.string.assistant_detail_download_file_error))
+            } catch (e: Exception) {
+                runCatching { context.contentResolver.delete(uri, null, null) }
+                throw e
+            }
         } else {
             val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            val file = java.io.File(downloadsDir, fileName)
-            file.writeBytes(data)
+            check(downloadsDir.isDirectory || downloadsDir.mkdirs()) {
+                context.getString(R.string.assistant_detail_download_file_error)
+            }
+            val file = java.io.File(downloadsDir, safeName)
+            val temp = java.io.File.createTempFile(".card-", ".tmp", downloadsDir)
+            try {
+                temp.writeBytes(data)
+                java.nio.file.Files.move(temp.toPath(), file.toPath())
+            } finally {
+                temp.delete()
+            }
         }
     }
 }

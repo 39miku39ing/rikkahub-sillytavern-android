@@ -17,10 +17,12 @@ import android.os.Binder
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,13 +30,19 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.asr.ASRAutoSendDetector
+import me.rerere.asr.ASRStatus
+import me.rerere.asr.TranscriptStatus
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.VOICE_CALL_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -90,9 +98,10 @@ class VoiceCallService : Service(), KoinComponent {
     private val _uiState = MutableStateFlow(VoiceCallUiState())
     val uiState: StateFlow<VoiceCallUiState> = _uiState.asStateFlow()
 
-    val conversation: StateFlow<Conversation>
-        get() = chatService.getConversationFlow(conversationId)
+    val conversation: StateFlow<Conversation>?
+        get() = if (::conversationId.isInitialized) chatService.getConversationFlow(conversationId) else null
 
+    private var initJob: Job? = null
     private var vadJob: Job? = null
     private var speakingMonitorJob: Job? = null
     private var conversationMonitorJob: Job? = null
@@ -100,8 +109,8 @@ class VoiceCallService : Service(), KoinComponent {
     private var asrMonitorJob: Job? = null
     private var interruptDetectJob: Job? = null
 
-    /** 已经发送给流式 TTS 的 assistant 文本长度。 */
-    private var ttsSentLength = 0
+    private val transcriptCursor = CallTranscript()
+    private var activeTurn: VoiceCallTurn? = null
     private var isMuted = false
 
     companion object {
@@ -199,30 +208,38 @@ class VoiceCallService : Service(), KoinComponent {
             return START_NOT_STICKY
         }
 
-        serviceScope.launch {
+        initJob = serviceScope.launch {
             try {
                 // 视频/语音页面离开聊天页后仍要长期观察同一个 ConversationSession。
                 // 没有引用时 Session 5 秒后可能被回收，导致 AI 写入新 Session、通话 UI 还盯旧 Flow。
                 holdConversationReference()
                 chatService.initializeConversation(conversationId)
+                // 初始化期间可能已挂断，即使底层吞掉取消也不能再开麦。
+                ensureActive()
 
                 asr = createCustomAsrState(applicationContext, httpClient, settingsStore)
                 tts = createCustomTtsState(applicationContext, settingsStore)
                 startCall()
 
                 launch {
-                    uiState.collect { state ->
-                        runCatching {
-                            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                            manager.notify(NOTIFICATION_ID, buildNotification(state))
-                        }.onFailure { Log.e(TAG, "刷新通话通知失败", it) }
-                    }
+                    // 仅在通知实际依赖的 status / errorMessage 变化时刷新系统通知，
+                    // 避免 10-60Hz 声波振幅与流式文字每帧触发 NotificationManager Binder IPC
+                    uiState
+                        .map { it.status to it.errorMessage }
+                        .distinctUntilChanged()
+                        .collect {
+                            val state = uiState.value
+                            runCatching {
+                                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                                manager.notify(NOTIFICATION_ID, buildNotification(state))
+                            }.onFailure { Log.e(TAG, "刷新通话通知失败", it) }
+                        }
                 }
 
                 launch {
                     asr.state.collect { asrState ->
                         updateAmplitudes(asrState.amplitudes)
-                        if (asrState.status == me.rerere.asr.ASRStatus.Error) {
+                        if (asrState.status == ASRStatus.Error) {
                             val message = asrState.errorMessage ?: l10n("语音识别发生未知错误", "Unknown speech recognition error")
                             Log.e(TAG, "ASR 底层报错, conversationId=$conversationId, msg=$message")
                             _uiState.update {
@@ -234,7 +251,10 @@ class VoiceCallService : Service(), KoinComponent {
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                ensureActive()
                 Log.e(TAG, "初始化通话失败, conversationId=$conversationId", e)
                 releaseConversationReference()
                 _uiState.update {
@@ -306,7 +326,7 @@ class VoiceCallService : Service(), KoinComponent {
 
     fun startCall() {
         if (_uiState.value.status != VoiceCallStatus.Idle) return
-        ttsSentLength = 0
+        activeTurn = null
         isMuted = false
         prepareAudioRoute()
         _uiState.update {
@@ -320,7 +340,7 @@ class VoiceCallService : Service(), KoinComponent {
         }
 
         try {
-            asr.start { transcript -> _uiState.update { it.copy(userTranscript = transcript) } }
+            startCallRecording()
         } catch (e: Exception) {
             Log.e(TAG, "启动 ASR 失败, conversationId=$conversationId", e)
             _uiState.update {
@@ -331,17 +351,31 @@ class VoiceCallService : Service(), KoinComponent {
 
         startVadDetection()
         startAsrMonitor()
-        startConversationMonitor()
+    }
+
+    private fun startCallRecording() {
+        // 快速取消静音时旧录音可能仍在 Stopping，等 Idle 后由监听器重启。
+        if (asr.state.value.isRecording) return
+        // 统一在主线程的 ASR StateFlow 中读取转写，避免迟到的回调覆盖新一轮。
+        asr.start { }
+        if (asr.state.value.isRecording) {
+            transcriptCursor.consume("")
+            if (_uiState.value.status == VoiceCallStatus.Speaking) {
+                _uiState.update { it.copy(userTranscript = "") }
+                startInterruptDetection()
+            }
+        }
     }
 
     /** 回到用户回合；若 ASR provider 已在上一轮停止，主动重新启动录音。 */
-    private fun startListening() {
+    private fun startListening(interrupted: Boolean = false) {
         if (::tts.isInitialized) tts.stop()
-        ttsSentLength = 0
+        activeTurn = null
+        if (!interrupted) transcriptCursor.consume(asr.state.value.transcript)
         _uiState.update {
             it.copy(
                 status = VoiceCallStatus.Listening,
-                userTranscript = "",
+                userTranscript = if (interrupted) it.userTranscript else "",
                 errorMessage = null,
             )
         }
@@ -355,40 +389,26 @@ class VoiceCallService : Service(), KoinComponent {
     private fun startVadDetection() {
         vadJob?.cancel()
         vadJob = serviceScope.launch {
-            var lastTranscript = ""
-            var silenceStartTime = 0L
-            var lastAmplitudeTime = System.currentTimeMillis()
-            val silenceThresholdMs = 800L
-            val minTranscriptLength = 2
-            val amplitudeTimeoutMs = 2_000L
+            val detector = ASRAutoSendDetector()
 
             while (true) {
                 delay(100)
                 if (_uiState.value.status != VoiceCallStatus.Listening) break
-                if (isMuted || !_uiState.value.autoSendEnabled) continue
+                if (isMuted || !_uiState.value.autoSendEnabled) {
+                    detector.reset()
+                    continue
+                }
 
-                val transcript = _uiState.value.userTranscript
-                val recentAmplitude = _uiState.value.amplitudes.takeLast(3).average().toFloat()
-                if (recentAmplitude > 0.05f) lastAmplitudeTime = System.currentTimeMillis()
-
-                if (transcript != lastTranscript) {
-                    lastTranscript = transcript
-                    silenceStartTime = 0L
-                } else if (transcript.length >= minTranscriptLength) {
-                    if (silenceStartTime == 0L) silenceStartTime = System.currentTimeMillis()
-                    val silentFor = System.currentTimeMillis() - silenceStartTime
-                    val amplitudeSilentFor = System.currentTimeMillis() - lastAmplitudeTime
-                    if (silentFor >= silenceThresholdMs || amplitudeSilentFor >= amplitudeTimeoutMs) {
-                        Log.d(TAG, "VAD auto-send: $transcript")
-                        sendCurrentMessage()
-                        break
-                    }
+                // 文字、定稿标记和音量必须来自同一快照，UI 可能仍在显示临时转写。
+                val state = asr.state.value
+                val transcript = transcriptCursor.pending(state.transcript)
+                if (detector.sample(state, transcript, SystemClock.elapsedRealtime())) {
+                    sendCallMessage(transcript, state.transcript)
+                    break
                 }
             }
         }
     }
-
-    private fun sendCurrentMessage() = sendCallMessage(_uiState.value.userTranscript.trim())
 
     /** 视频电话文字输入与语音输入共用 Processing → AI → TTS → Listening 状态机。 */
     fun sendTextMessage(text: String) {
@@ -397,7 +417,9 @@ class VoiceCallService : Service(), KoinComponent {
         sendCallMessage(normalized)
     }
 
-    private fun sendCallMessage(text: String) {
+    private fun sendCallMessage(text: String, transcriptSnapshot: String? = null) {
+        if (!::asr.isInitialized || !::tts.isInitialized || _uiState.value.status == VoiceCallStatus.Idle) return
+        val current = conversation?.value ?: return
         val transcript = text.trim()
         vadJob?.cancel()
         if (transcript.isBlank()) {
@@ -418,7 +440,8 @@ class VoiceCallService : Service(), KoinComponent {
                 errorMessage = null,
             )
         }
-        ttsSentLength = 0
+        transcriptCursor.consume(transcriptSnapshot ?: asr.state.value.transcript)
+        activeTurn = VoiceCallTurn(current.currentMessages.mapTo(mutableSetOf()) { it.id })
         lastMessageSentAt = System.currentTimeMillis()
 
         // 每轮发送前重新挂好 Conversation / generationDone / error 监听，避免某个 provider
@@ -438,32 +461,9 @@ class VoiceCallService : Service(), KoinComponent {
     private fun startConversationMonitor() {
         conversationMonitorJob?.cancel()
         conversationMonitorJob = serviceScope.launch {
-            conversation.collect { currentConversation ->
-                if (_uiState.value.status != VoiceCallStatus.Processing &&
-                    _uiState.value.status != VoiceCallStatus.Speaking
-                ) return@collect
-
-                val lastMessage = currentConversation.currentMessages.lastOrNull()
-                if (lastMessage?.role != MessageRole.ASSISTANT) return@collect
-
-                val currentText = lastMessage.toText()
-                _uiState.update { it.copy(assistantText = currentText) }
-
-                if (currentText.length > ttsSentLength) {
-                    val newText = currentText.substring(ttsSentLength)
-                    extractCompleteSentences(newText).forEach { sentence ->
-                        if (sentence.isNotBlank()) {
-                            tts.speak(sentence, flushCalled = false)
-                            Log.d(TAG, "Streaming TTS: $sentence")
-                        }
-                    }
-                    ttsSentLength = currentText.length - getPendingRemainder(newText).length
-                }
-
-                if (_uiState.value.status == VoiceCallStatus.Processing && currentText.isNotBlank()) {
-                    _uiState.update { it.copy(status = VoiceCallStatus.Speaking) }
-                    startInterruptDetection()
-                }
+            val flow = conversation ?: return@launch
+            flow.collect { currentConversation ->
+                readReply(currentConversation, finished = false)
             }
         }
 
@@ -494,15 +494,28 @@ class VoiceCallService : Service(), KoinComponent {
         }
     }
 
-    private suspend fun onGenerationDone() {
-        val finalText = _uiState.value.assistantText
-        if (finalText.length > ttsSentLength) {
-            val remaining = finalText.substring(ttsSentLength)
-            if (remaining.isNotBlank()) {
-                tts.speak(remaining, flushCalled = false)
-                ttsSentLength = finalText.length
-            }
+    private fun readReply(current: Conversation, finished: Boolean): Boolean {
+        val turn = activeTurn ?: return false
+        val status = _uiState.value.status
+        if (status != VoiceCallStatus.Processing && status != VoiceCallStatus.Speaking) return false
+        val messages = current.currentMessages
+        if (!turn.acceptsUser(messages.lastOrNull { it.role == MessageRole.USER }?.id)) return false
+        val last = messages.lastOrNull() ?: return false
+        if (last.role != MessageRole.ASSISTANT) return true
+        val text = last.toText()
+        _uiState.update { it.copy(assistantText = text) }
+        turn.sentences(last.id, text, finished).forEach { tts.speak(it, flushCalled = false) }
+        if (status == VoiceCallStatus.Processing && text.isNotBlank()) {
+            _uiState.update { it.copy(status = VoiceCallStatus.Speaking) }
+            startInterruptDetection()
         }
+        return true
+    }
+
+    private suspend fun onGenerationDone() {
+        // 完成通知和会话更新是两个独立的流，直接取最终快照，避免漏读尾句。
+        if (!readReply(conversation?.value ?: return, finished = true)) return
+        val finalText = _uiState.value.assistantText
 
         // 空回复也不要让状态永久卡 Processing。
         if (finalText.isBlank()) {
@@ -510,8 +523,7 @@ class VoiceCallService : Service(), KoinComponent {
             return
         }
 
-        _uiState.update { it.copy(status = VoiceCallStatus.Speaking) }
-        startInterruptDetection()
+        // readReply 已在开始朗读时启动检测。生成结束时保留同一份转写基线。
         waitForTtsToFinish()
         if (_uiState.value.status == VoiceCallStatus.Speaking) startListening()
     }
@@ -544,46 +556,15 @@ class VoiceCallService : Service(), KoinComponent {
         delay(300)
     }
 
-    private fun extractCompleteSentences(text: String): List<String> {
-        val result = mutableListOf<String>()
-        val current = StringBuilder()
-        for (char in text) {
-            current.append(char)
-            if (char in charArrayOf('。', '？', '！', '.', '?', '!', '\n')) {
-                current.toString().trim().takeIf { it.isNotEmpty() }?.let(result::add)
-                current.clear()
-            }
-        }
-        return result
-    }
-
-    private fun getPendingRemainder(text: String): String {
-        val lastEnd = text.lastIndexOfAny(charArrayOf('。', '？', '！', '.', '?', '!', '\n'))
-        return when {
-            lastEnd < 0 -> text
-            lastEnd < text.length - 1 -> text.substring(lastEnd + 1)
-            else -> ""
-        }
-    }
-
     private fun startInterruptDetection() {
         interruptDetectJob?.cancel()
+        val detector = CallInterruptionDetector(_uiState.value.userTranscript)
         interruptDetectJob = serviceScope.launch {
-            val detector = VoiceInterruptDetector(_uiState.value.userTranscript)
             while (true) {
                 delay(150)
                 if (_uiState.value.status != VoiceCallStatus.Speaking) break
-                if (isMuted) continue
-
-                val transcript = _uiState.value.userTranscript
-                val recentAmplitudes = _uiState.value.amplitudes.takeLast(3)
-                val recentAmplitude = if (recentAmplitudes.isEmpty()) {
-                    0f
-                } else {
-                    recentAmplitudes.average().toFloat()
-                }
-                if (detector.onSample(transcript, recentAmplitude)) {
-                    Log.d(TAG, "检测到用户打断: transcript=$transcript, amplitude=$recentAmplitude")
+                if (detector.sample(_uiState.value.userTranscript, isMuted)) {
+                    Log.d(TAG, "检测到新的语音转写，打断朗读")
                     interruptSpeaking()
                     break
                 }
@@ -596,9 +577,12 @@ class VoiceCallService : Service(), KoinComponent {
         speakingMonitorJob?.cancel()
         interruptDetectJob?.cancel()
         tts.stop()
-        startListening()
-        // generationDone collector 在打断后重新挂回，避免后续轮次失去完成事件。
-        startConversationMonitor()
+        conversationId?.let { id ->
+            serviceScope.launch {
+                runCatching { chatService.stopGeneration(id) }
+            }
+        }
+        startListening(interrupted = true)
     }
 
     private fun startAsrMonitor() {
@@ -607,13 +591,18 @@ class VoiceCallService : Service(), KoinComponent {
             var wasRecording = false
             asr.state.collect { state ->
                 val isRecording = state.isRecording
-                if (wasRecording && !isRecording && !isMuted &&
-                    _uiState.value.status == VoiceCallStatus.Listening
+                val transcript = transcriptCursor.pending(state.transcript)
+                if (!isMuted && _uiState.value.userTranscript != transcript) {
+                    _uiState.update { it.copy(userTranscript = transcript) }
+                }
+                val status = _uiState.value.status
+                if (wasRecording && state.status == ASRStatus.Idle && !isMuted &&
+                    status in setOf(VoiceCallStatus.Listening, VoiceCallStatus.Processing, VoiceCallStatus.Speaking)
                 ) {
-                    val transcript = state.transcript.trim()
-                    if (transcript.isNotEmpty() && _uiState.value.autoSendEnabled) {
-                        Log.d(TAG, "ASR provider stopped; auto-send: $transcript")
-                        sendCurrentMessage()
+                    if (status == VoiceCallStatus.Listening && state.transcriptStatus == TranscriptStatus.Final &&
+                        transcript.isNotBlank() && _uiState.value.autoSendEnabled
+                    ) {
+                        sendCallMessage(transcript, state.transcript)
                     } else {
                         restartAsrAfterProviderStop()
                     }
@@ -624,9 +613,9 @@ class VoiceCallService : Service(), KoinComponent {
     }
 
     private fun restartAsrAfterProviderStop() {
-        if (isMuted || _uiState.value.status != VoiceCallStatus.Listening) return
+        if (isMuted || _uiState.value.status !in setOf(VoiceCallStatus.Listening, VoiceCallStatus.Processing, VoiceCallStatus.Speaking)) return
         runCatching {
-            asr.start { transcript -> _uiState.update { it.copy(userTranscript = transcript) } }
+            startCallRecording()
         }.onFailure {
             Log.e(TAG, "ASR 自动恢复失败", it)
             _uiState.update { state -> state.copy(errorMessage = l10n("麦克风恢复失败: ${it.message}", "Failed to restore microphone: ${it.message}")) }
@@ -640,7 +629,7 @@ class VoiceCallService : Service(), KoinComponent {
                 asr.stop()
                 isMuted = true
             } else {
-                asr.start { transcript -> _uiState.update { it.copy(userTranscript = transcript) } }
+                startCallRecording()
                 isMuted = false
             }
             _uiState.update { it.copy(isMuted = isMuted) }
@@ -665,6 +654,9 @@ class VoiceCallService : Service(), KoinComponent {
      * 同时再 onBack 一次造成双重导航；通知栏挂断则显式传 clearActiveState=true。
      */
     fun endCall(clearActiveState: Boolean = false) {
+        initJob?.cancel()
+        initJob = null
+        activeTurn = null
         vadJob?.cancel()
         speakingMonitorJob?.cancel()
         conversationMonitorJob?.cancel()
@@ -759,69 +751,5 @@ class VoiceCallService : Service(), KoinComponent {
             serviceScope.cancel()
             super.onDestroy()
         }
-    }
-}
-
-/**
- * TTS 播放期间的打断判定。
- *
- * 振幅只作为门控辅助，不能单独触发打断；必须同时有新的非空 transcript 证据。
- * 文本证据要求 novel transcript 至少 [minTranscriptChars] 个字符，并连续 [minGrowthSamples]
- * 次采样持续包含足够的文本：既可以是长度继续增长，也可以是流式 ASR 暂时稳定在同一段
- * 两字以上的结果（避免一次返回多字后因文本不再变化而永远无法打断短句）。长度回退或
- * 空文本会清零已有采样证据。单次流式部分结果达到 [directTranscriptChars] 个字符时也
- * 可直接确认，不必等待最终完整 ASR 结果。
- * 振幅门槛取 0.26，高于约 0.18 的环境底噪并留出余量，避免底噪直接停掉 TTS。
- */
-internal class VoiceInterruptDetector(
-    baselineTranscript: String = "",
-    private val minTranscriptChars: Int = 2,
-    private val minGrowthSamples: Int = 2,
-    private val directTranscriptChars: Int = 4,
-    private val amplitudeGate: Float = 0.26f,
-) {
-    private val baseline = baselineTranscript.trim()
-    private var lastNovelLength = 0
-    private var growthSamples = 0
-
-    fun onSample(transcript: String, averageAmplitude: Float): Boolean {
-        val novelText = extractNovelText(transcript)
-        if (novelText.isEmpty()) {
-            // 空 transcript 清除旧的文本证据；振幅再高也不能单独打断。
-            lastNovelLength = 0
-            growthSamples = 0
-            return false
-        }
-
-        when {
-            novelText.length > lastNovelLength -> {
-                growthSamples += 1
-                lastNovelLength = novelText.length
-            }
-            novelText.length < lastNovelLength -> {
-                // ASR 修正或回退时重置连续采样证据，避免抖动拼成打断证据。
-                lastNovelLength = novelText.length
-                growthSamples = 0
-            }
-            novelText.length >= minTranscriptChars -> {
-                // 流式结果暂未变化但已包含足够新文本时，稳定采样同样算作连续证据。
-                growthSamples += 1
-            }
-            // 长度不变且不足 minTranscriptChars 时不累计，避免单字抖动拼成打断证据。
-        }
-        growthSamples = growthSamples.coerceAtMost(minGrowthSamples)
-
-        val hasTextEvidence = novelText.length >= minTranscriptChars &&
-            (growthSamples >= minGrowthSamples || novelText.length >= directTranscriptChars)
-        val hasVoiceGate = averageAmplitude.isFinite() && averageAmplitude >= amplitudeGate
-        return hasTextEvidence && hasVoiceGate
-    }
-
-    private fun extractNovelText(transcript: String): String {
-        val normalized = transcript.trim()
-        if (normalized.isEmpty()) return ""
-        if (baseline.isEmpty()) return normalized
-        if (normalized.startsWith(baseline)) return normalized.substring(baseline.length).trim()
-        return normalized
     }
 }

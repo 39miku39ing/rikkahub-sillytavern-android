@@ -2,7 +2,6 @@ package me.rerere.rikkahub.ui.pages.assistant.detail
 
 import android.content.Context
 import android.net.Uri
-import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -40,18 +39,25 @@ import com.composables.icons.lucide.Lucide
 import me.rerere.ui.toast.ToastType
 import me.rerere.ui.toast.ToasterState
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.BuildConfig
@@ -70,19 +76,29 @@ import me.rerere.rikkahub.data.model.TavernAsset
 import me.rerere.rikkahub.data.model.SelectiveLogic
 import me.rerere.rikkahub.data.model.AssistantRegex
 import me.rerere.rikkahub.data.export.SillyTavernRegexImporter
+import me.rerere.rikkahub.data.files.FileUtils
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.utils.ImageUtils
-import me.rerere.common.http.await
 import me.rerere.rikkahub.utils.jsonPrimitiveOrNull
+import me.rerere.rikkahub.utils.l10n
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.koin.compose.koinInject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
+import kotlin.math.roundToLong
 import kotlin.uuid.Uuid
 
 /**
@@ -96,30 +112,51 @@ data class TavernImportResult(
 @Composable
 fun AssistantImporter(
     modifier: Modifier = Modifier,
-    onImport: (TavernImportResult) -> Unit,
+    importScope: CoroutineScope? = null,
+    externalLoading: Boolean? = null,
+    onLoadingChange: ((Boolean) -> Unit)? = null,
+    onImport: suspend (TavernImportResult) -> Unit,
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier,
     ) {
-        SillyTavernImporter(onImport = onImport)
+        SillyTavernImporter(
+            importScope = importScope,
+            externalLoading = externalLoading,
+            onLoadingChange = onLoadingChange,
+            onImport = onImport,
+        )
     }
 }
 
 @Composable
 private fun SillyTavernImporter(
-    onImport: (TavernImportResult) -> Unit
+    importScope: CoroutineScope? = null,
+    externalLoading: Boolean? = null,
+    onLoadingChange: ((Boolean) -> Unit)? = null,
+    onImport: suspend (TavernImportResult) -> Unit
 ) {
-    val context = LocalContext.current
+    val context = LocalContext.current.applicationContext
     val filesManager: FilesManager = koinInject()
-    val scope = rememberCoroutineScope()
+    val fallbackScope = rememberCoroutineScope()
+    val scope = importScope ?: fallbackScope
     val toaster = LocalToaster.current
-    var isLoading by remember { mutableStateOf(false) }
-    // 复用应用内已配置的 OkHttpClient（含用户设置的代理），仅收紧总超时
+    var localLoading by remember { mutableStateOf(false) }
+    val isLoading = externalLoading ?: localLoading
+    val setLoading: (Boolean) -> Unit = { loading ->
+        localLoading = loading
+        onLoadingChange?.invoke(loading)
+    }
+    // 复用应用内已配置的 OkHttpClient（含用户设置的代理），显式限定连接/读取/整体超时
     val httpClient: OkHttpClient = koinInject()
     val downloadClient = remember(httpClient) {
-        httpClient.newBuilder().callTimeout(30, TimeUnit.SECONDS).build()
+        httpClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .build()
     }
     // 多个开场白时，合并为同一对话的多条消息（部分卡片把开场白拆成连续多条）
     var mergeGreetings by remember { mutableStateOf(false) }
@@ -129,13 +166,25 @@ private fun SillyTavernImporter(
     val pngPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        uri?.let { importFile(context, uri, onImport, filesManager, toaster, scope, mergeGreetings) { isLoading = it } }
+        if (uri != null && !isLoading) {
+            importFile(context, uri, onImport, filesManager, toaster, scope, mergeGreetings, setLoading)
+        }
     }
 
     val jsonPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        uri?.let { importFile(context, uri, onImport, filesManager, toaster, scope, mergeGreetings) { isLoading = it } }
+        if (uri != null && !isLoading) {
+            importFile(context, uri, onImport, filesManager, toaster, scope, mergeGreetings, setLoading)
+        }
+    }
+
+    val charxPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null && !isLoading) {
+            importFile(context, uri, onImport, filesManager, toaster, scope, mergeGreetings, setLoading)
+        }
     }
 
     // 春水 AI 的对话导出走同一套 importFile——格式判定放在
@@ -143,7 +192,7 @@ private fun SillyTavernImporter(
     // 这样 URL 导入和拖文件两条路也能吃到它，不用各写一遍。
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(
-            onClick = { pngPickerLauncher.launch(arrayOf("image/png")) },
+            onClick = { pngPickerLauncher.launch(arrayOf("image/png", "image/webp", "application/octet-stream")) },
             enabled = !isLoading
         ) {
             AutoAIIcon(name = "tavern", modifier = Modifier.padding(end = 8.dp))
@@ -151,12 +200,24 @@ private fun SillyTavernImporter(
                  else stringResource(R.string.assistant_importer_import_tavern_png))
         }
         OutlinedButton(
-            onClick = { jsonPickerLauncher.launch(arrayOf("application/json")) },
+            onClick = { jsonPickerLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) },
             enabled = !isLoading
         ) {
             AutoAIIcon(name = "tavern", modifier = Modifier.padding(end = 8.dp))
             Text(if (isLoading) stringResource(R.string.assistant_importer_importing)
                  else stringResource(R.string.assistant_importer_import_tavern_json))
+        }
+        OutlinedButton(
+            onClick = {
+                charxPickerLauncher.launch(
+                    arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "*/*")
+                )
+            },
+            enabled = !isLoading
+        ) {
+            AutoAIIcon(name = "tavern", modifier = Modifier.padding(end = 8.dp))
+            Text(if (isLoading) stringResource(R.string.assistant_importer_importing)
+                 else stringResource(R.string.assistant_importer_import_tavern_charx))
         }
         OutlinedButton(
             onClick = { showUrlDialog = true },
@@ -174,11 +235,13 @@ private fun SillyTavernImporter(
                 isLoading = isLoading,
                 onDismiss = { showUrlDialog = false },
                 onConfirm = { url ->
-                    runImport(scope, { isLoading = it }, { e ->
-                        e.printStackTrace()
-                        toaster.show(e.message ?: context.getString(R.string.assistant_importer_download_failed, ""))
-                    }) {
-                        importFromUrl(context, url, downloadClient, filesManager, onImport, toaster, mergeGreetings)
+                    if (!isLoading) {
+                        runImport(scope, setLoading, { e ->
+                            e.printStackTrace()
+                            toaster.show(e.message ?: context.getString(R.string.assistant_importer_download_failed, ""))
+                        }) {
+                            importFromUrl(context, url, downloadClient, filesManager, onImport, toaster, mergeGreetings)
+                        }
                     }
                 },
             )
@@ -259,7 +322,7 @@ private fun UrlImportDialog(
     )
 }
 
-/** 统一的导入执行包装：文件选择器导入与 URL 导入共用，负责 loading 状态与错误提示 */
+/** 统一的导入执行包装：文件选择器导入与 URL 导入共用，负责 loading 状态与错误提示（保留取消传播与 JVM Error） */
 private fun runImport(
     scope: CoroutineScope,
     setLoading: (Boolean) -> Unit,
@@ -269,7 +332,11 @@ private fun runImport(
     setLoading(true)
     scope.launch {
         try {
-            runCatching { block() }.onFailure { e -> onError(e) }
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            onError(e)
         } finally {
             setLoading(false)
         }
@@ -278,7 +345,7 @@ private fun runImport(
 
 private fun importFile(
     context: Context, uri: Uri,
-    onImport: (TavernImportResult) -> Unit,
+    onImport: suspend (TavernImportResult) -> Unit,
     filesManager: FilesManager, toaster: ToasterState,
     scope: CoroutineScope,
     mergeGreetings: Boolean = false,
@@ -292,38 +359,278 @@ private fun importFile(
     }
 }
 
-private suspend fun importFromUri(
-    context: Context, uri: Uri, filesManager: FilesManager,
-    onImport: (TavernImportResult) -> Unit, toaster: ToasterState,
-    mergeGreetings: Boolean = false,
-) {
-    val mime = withContext(Dispatchers.IO) { filesManager.getFileMimeType(uri) }
-    val (jsonString, backgroundStr, avatarUri) = withContext(Dispatchers.IO) {
-        when (mime) {
-            "image/png" -> {
-                val result = ImageUtils.getTavernCharacterMeta(context, uri)
-                result.map { base64Data ->
-                    val json = String(Base64.decode(base64Data, Base64.DEFAULT))
-                    // PNG本身既是背景源也是头像
-                    val savedUris = filesManager.createChatFilesByContents(listOf(uri))
-                    val bg = savedUris.first().toString()
-                    val avatar = savedUris.first().toString()
-                    Triple(json, bg, avatar)
-                }.getOrElse { throw it }
-            }
-            "application/json" -> {
-                val json = context.contentResolver.openInputStream(uri)?.bufferedReader()
-                    .use { it?.readText() }
-                    ?: error(context.getString(R.string.assistant_importer_read_json_failed))
-                Triple(json, null, null)
-            }
-            else -> error(context.getString(R.string.assistant_importer_unsupported_file_type, mime ?: "unknown"))
-        }
-    }
-    importFromString(context, jsonString, backgroundStr, avatarUri, onImport, toaster, mergeGreetings)
+/** 角色卡 JSON 文本体积上限（16 MiB），防止误选超大文件耗尽内存 */
+private const val MAX_CARD_JSON_BYTES = 16 * 1024 * 1024
+
+private val lenientCardJson = Json {
+    isLenient = true
+    ignoreUnknownKeys = true
 }
 
-/** 角色卡下载体积上限，防止误贴大文件链接耗尽内存 */
+private fun isZipBytes(bytes: ByteArray): Boolean =
+    bytes.size >= 4 &&
+        bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte() &&
+        ((bytes[2] == 0x03.toByte() && bytes[3] == 0x04.toByte()) ||
+            (bytes[2] == 0x05.toByte() && bytes[3] == 0x06.toByte()) ||
+            (bytes[2] == 0x07.toByte() && bytes[3] == 0x08.toByte()))
+
+private fun looksLikeJsonPrefix(bytes: ByteArray): Boolean {
+    var i = 0
+    // 跳过 UTF-8 BOM (EF BB BF)
+    if (bytes.size >= 3 &&
+        bytes[0] == 0xEF.toByte() &&
+        bytes[1] == 0xBB.toByte() &&
+        bytes[2] == 0xBF.toByte()
+    ) {
+        i = 3
+    }
+    while (i < bytes.size) {
+        val c = bytes[i].toInt() and 0xFF
+        if (c == ' '.code || c == '\t'.code || c == '\r'.code || c == '\n'.code) {
+            i++
+        } else {
+            return c == '{'.code
+        }
+    }
+    return false
+}
+
+private fun readUpTo(stream: InputStream, count: Int): ByteArray {
+    val buf = ByteArray(count)
+    var total = 0
+    while (total < count) {
+        val n = stream.read(buf, total, count - total)
+        if (n <= 0) break
+        total += n
+    }
+    return if (total == count) buf else buf.copyOf(total)
+}
+
+private fun readBoundedBytesFromStream(stream: InputStream, maxBytes: Int, onExceed: () -> Nothing): ByteArray {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    while (true) {
+        val n = stream.read(buf)
+        if (n <= 0) break
+        if (out.size() + n > maxBytes) {
+            onExceed()
+        }
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
+}
+
+private fun readBoundedUtf8Text(context: Context, uri: Uri, maxBytes: Int): String {
+    val input = context.contentResolver.openInputStream(uri)
+        ?: error(context.getString(R.string.assistant_importer_read_json_failed))
+    return input.use { stream ->
+        readBoundedBytesFromStream(stream, maxBytes) {
+            error(context.getString(R.string.assistant_importer_file_too_large, maxBytes / 1024 / 1024))
+        }.toString(Charsets.UTF_8)
+    }
+}
+
+/**
+ * 为 CHARX 暂存目录建立最外层所有权作用域：
+ * - 在进入任何挂起点/withContext 前即建立清理保护，消除跨 dispatcher 返回时的 prompt-cancellation 泄漏空窗；
+ * - 仅构造 File 引用而不预先 mkdirs，普通 PNG/JSON 导入零目录创建；
+ * - 清理通过 [withCleanupIo] + [cleanupStageDir] 执行，不阻塞主线程、不覆盖主异常，也不因清理失败误报已提交导入失败。
+ */
+private suspend fun <T> withCharxStage(
+    context: Context,
+    block: suspend (File) -> T,
+): T {
+    val stageDir = File(context.filesDir, ".stage_charx_${Uuid.random()}")
+    var failure: Throwable? = null
+    return try {
+        block(stageDir)
+    } catch (t: Throwable) {
+        failure = t
+        throw t
+    } finally {
+        withCleanupIo {
+            cleanupStageDir(stageDir, primaryError = failure)
+        }
+    }
+}
+
+/**
+ * 统一导入文件事务作用域：在创建任何聊天文件（含本地/URL PNG 预存头像）或资产落盘前建立，
+ * 消除跨 `withContext` 返回时的文件泄漏窗口；失败或取消时在 [withCleanupIo] 中按严格创建逆序回滚并检查删除结果。
+ */
+private suspend fun <T> withImportTransaction(
+    filesManager: FilesManager,
+    block: suspend (TavernImportTransaction) -> T,
+): T {
+    val transaction = TavernImportTransaction()
+    return try {
+        block(transaction)
+    } catch (t: Throwable) {
+        transaction.rollback(
+            primaryError = t,
+            deleteChatUri = { uri -> deleteChatUrisChecked(filesManager, listOf(uri)) },
+        )
+        throw t
+    }
+}
+
+/** 绑定协程取消的 OkHttp 异步请求封装：协程取消时立即调用 Call.cancel() 释放连接。 */
+private suspend fun Call.awaitCancellable(): Response = suspendCancellableCoroutine { cont ->
+    cont.invokeOnCancellation {
+        runCatching { cancel() }
+    }
+    enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            if (cont.isActive) {
+                cont.resumeWithException(e)
+            }
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+            cont.resume(response) { _, _, _ ->
+                runCatching { response.close() }
+            }
+        }
+    })
+}
+
+private sealed interface UriImportPayload {
+    data class TextCard(
+        val jsonString: String,
+        val backgroundStr: String?,
+        val avatarUri: String?,
+        val fallbackName: String?,
+    ) : UriImportPayload
+
+    data class CharxArchive(
+        val extracted: TavernCharxImporter.ExtractedCharx,
+        val fallbackName: String?,
+    ) : UriImportPayload
+}
+
+private fun prepareImageCard(
+    context: Context,
+    bytes: ByteArray,
+    filesManager: FilesManager,
+    transaction: TavernImportTransaction,
+    fallbackName: String?,
+): UriImportPayload.TextCard {
+    val webp = WebpCardReader.matches(bytes)
+    val json = if (webp) WebpCardReader.extract(bytes) else ImageUtils.extractTavernCharacterJsonFromBytes(bytes).getOrNull()
+    if (json == null) error(context.getString(R.string.assistant_importer_not_character_card))
+    val extension = if (webp) "webp" else "png"
+    val saved = filesManager.createChatFilesByByteArrays(listOf(bytes), "image.$extension", "image/$extension")
+        .firstOrNull()?.also { transaction.registerChatUri(it) }?.toString()
+    return UriImportPayload.TextCard(json, saved, saved, fallbackName)
+}
+
+private suspend fun importFromUri(
+    context: Context, uri: Uri, filesManager: FilesManager,
+    onImport: suspend (TavernImportResult) -> Unit, toaster: ToasterState,
+    mergeGreetings: Boolean = false,
+) {
+    val missingCardMsg = context.getString(R.string.assistant_importer_charx_missing_card_json)
+    val missingCardManifestMsg = context.getString(R.string.assistant_importer_charx_missing_card_json_manifest)
+
+    withCharxStage(context) { stageDir ->
+        withImportTransaction(filesManager) { transaction ->
+            val payload = withContext(Dispatchers.IO) {
+                val ctx = currentCoroutineContext()
+                val mime = filesManager.getFileMimeType(uri)?.lowercase()
+                val displayName = FileUtils.getFileNameFromUri(context, uri)
+                    ?.substringBeforeLast('.')
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+
+                val header = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    readUpTo(stream, 32)
+                } ?: error(context.getString(R.string.assistant_importer_read_json_failed))
+
+                // 魔数优先、MIME 辅助：兼容三星我的文件/微信/MT管理器返回 application/octet-stream 或 null
+                val isPng = isPngBytes(header) || (header.isEmpty() && mime == "image/png")
+                val isWebp = WebpCardReader.matches(header)
+                val isZip = isZipBytes(header)
+                val isJson = !isPng && !isWebp && !isZip && (
+                    looksLikeJsonPrefix(header) ||
+                        mime in setOf("application/json", "text/json", "text/plain")
+                    )
+
+                when {
+                    isPng -> {
+                        val json = ImageUtils.extractTavernCharacterJson(context, uri).getOrThrow()
+                        // 创建成功后在 IO 块内立即登记至外层 transaction，杜绝跨 withContext 取消泄漏
+                        val savedUri = filesManager.createChatFilesByContents(listOf(uri)).firstOrNull()
+                        if (savedUri != null) {
+                            transaction.registerChatUri(savedUri)
+                        }
+                        val savedStr = savedUri?.toString()
+                        UriImportPayload.TextCard(json, savedStr, savedStr, displayName)
+                    }
+                    isZip -> {
+                        val input = context.contentResolver.openInputStream(uri)
+                            ?: error(context.getString(R.string.assistant_importer_read_json_failed))
+                        val extracted = input.use { stream ->
+                            TavernCharxImporter.extractCharxToStage(
+                                rawInput = stream,
+                                stageDir = stageDir,
+                                missingCardJsonMessage = missingCardMsg,
+                                missingCardJsonWithManifestMessage = missingCardManifestMsg,
+                                checkActive = { ctx.ensureActive() },
+                            )
+                        }
+                        UriImportPayload.CharxArchive(extracted, displayName)
+                    }
+                    isWebp -> {
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                            readBoundedBytesFromStream(stream, MAX_DOWNLOAD_BYTES.toInt()) {
+                                error(context.getString(R.string.assistant_importer_file_too_large, MAX_DOWNLOAD_BYTES / 1024 / 1024))
+                            }
+                        } ?: error(context.getString(R.string.assistant_importer_read_json_failed))
+                        ctx.ensureActive()
+                        prepareImageCard(context, bytes, filesManager, transaction, displayName)
+                    }
+                    isJson -> {
+                        val json = readBoundedUtf8Text(context, uri, MAX_CARD_JSON_BYTES)
+                        UriImportPayload.TextCard(json, null, null, displayName)
+                    }
+                    else -> error(context.getString(R.string.assistant_importer_unsupported_file_type, mime ?: "unknown"))
+                }
+            }
+
+            when (payload) {
+                is UriImportPayload.TextCard -> importFromString(
+                    context = context,
+                    filesManager = filesManager,
+                    transaction = transaction,
+                    jsonString = payload.jsonString,
+                    backgroundStr = payload.backgroundStr,
+                    avatarUri = payload.avatarUri,
+                    onImport = onImport,
+                    toaster = toaster,
+                    mergeGreetings = mergeGreetings,
+                    fallbackName = payload.fallbackName,
+                )
+                is UriImportPayload.CharxArchive -> finishCharxImport(
+                    context = context,
+                    filesManager = filesManager,
+                    transaction = transaction,
+                    extracted = payload.extracted,
+                    onImport = onImport,
+                    toaster = toaster,
+                    mergeGreetings = mergeGreetings,
+                    fallbackName = payload.fallbackName,
+                )
+            }
+        }
+    }
+}
+
+private sealed interface UrlDownloadPayload {
+    data class RawBytes(val bytes: ByteArray, val isImage: Boolean) : UrlDownloadPayload
+    data class CharxArchive(val extracted: TavernCharxImporter.ExtractedCharx) : UrlDownloadPayload
+}
+
+/** 本地 WebP 和 PNG/WebP/JSON 下载上限 20 MiB；CHARX 单独限制。 */
 private const val MAX_DOWNLOAD_BYTES = 20L * 1024 * 1024
 
 private fun isPngBytes(bytes: ByteArray): Boolean =
@@ -342,9 +649,9 @@ private fun parseCardUrl(context: Context, raw: String): HttpUrl {
 }
 
 /**
- * 从 URL 下载角色卡并导入，PNG 与 JSON 均可
+ * 从 URL 下载角色卡并导入，支持 PNG、WebP、JSON 与 CHARX（ZIP 容器流式有界解压，不整包入内存）
  *
- * 类型判定按权威性排序：Content-Type → URL 后缀 → PNG 魔数兜底
+ * 类型判定按权威性排序：魔数（ZIP/PNG/WebP）→ Content-Type → URL 后缀
  * （很多图床/CDN 直链返回 application/octet-stream 或 text/plain）
  */
 private suspend fun importFromUrl(
@@ -352,163 +659,418 @@ private suspend fun importFromUrl(
     rawUrl: String,
     client: OkHttpClient,
     filesManager: FilesManager,
-    onImport: (TavernImportResult) -> Unit,
+    onImport: suspend (TavernImportResult) -> Unit,
     toaster: ToasterState,
     mergeGreetings: Boolean = false,
 ) {
     val url = parseCardUrl(context, rawUrl)
-    val (bytes, isPng) = withContext(Dispatchers.IO) {
-        val request = Request.Builder()
-            .url(url)
-            .get()
-            .addHeader("User-Agent", "RikkaHub/${BuildConfig.VERSION_NAME}")
-            .build()
-        client.newCall(request).await().use { response ->
-            if (!response.isSuccessful) {
-                error(context.getString(R.string.assistant_importer_download_failed, "${response.code}"))
-            }
-            val declaredLength = response.body?.contentLength() ?: -1L
-            if (declaredLength > MAX_DOWNLOAD_BYTES) {
-                error(context.getString(R.string.assistant_importer_file_too_large, MAX_DOWNLOAD_BYTES / 1024 / 1024))
-            }
-            val data = response.body?.bytes()
-                ?: error(context.getString(R.string.assistant_importer_download_failed, "empty body"))
-            if (data.size > MAX_DOWNLOAD_BYTES) {
-                error(context.getString(R.string.assistant_importer_file_too_large, MAX_DOWNLOAD_BYTES / 1024 / 1024))
+    val fallbackName = url.pathSegments.lastOrNull()
+        ?.substringBeforeLast('.')
+        ?.trim()
+        ?.takeIf { it.isNotBlank() }
+    val missingCardMsg = context.getString(R.string.assistant_importer_charx_missing_card_json)
+    val missingCardManifestMsg = context.getString(R.string.assistant_importer_charx_missing_card_json_manifest)
+
+    withCharxStage(context) { stageDir ->
+        withImportTransaction(filesManager) { transaction ->
+            val downloadPayload = withContext(Dispatchers.IO) {
+                val ctx = currentCoroutineContext()
+                val request = Request.Builder()
+                    .url(url)
+                    .get()
+                    .addHeader("User-Agent", "RikkaHub/${BuildConfig.VERSION_NAME}")
+                    .build()
+                val call = client.newCall(request)
+                // 使用结构化并发取消监听子协程：父协程进入 Cancelling 时立即触发 call.cancel() 中断阻塞读取，
+                // 且读取任务完全退出后才会走出 withCharxStage 清理暂存目录，杜绝提前删目录竞态。
+                coroutineScope {
+                    val cancelWatcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            runCatching { call.cancel() }
+                        }
+                    }
+                    try {
+                        call.awaitCancellable().use responseUse@{ response ->
+                            if (!response.isSuccessful) {
+                                error(context.getString(R.string.assistant_importer_download_failed, "${response.code}"))
+                            }
+                            val body = response.body
+                            val declaredLength = body.contentLength()
+                            if (declaredLength > TavernCharxImporter.MAX_ZIP_COMPRESSED_BYTES) {
+                                error(
+                                    context.getString(
+                                        R.string.assistant_importer_file_too_large,
+                                        TavernCharxImporter.MAX_ZIP_COMPRESSED_BYTES / 1024 / 1024,
+                                    )
+                                )
+                            }
+
+                            body.byteStream().buffered(16 * 1024).use streamUse@{ buffered ->
+                                buffered.mark(64)
+                                val header = readUpTo(buffered, 32)
+                                if (header.isEmpty()) {
+                                    error(context.getString(R.string.assistant_importer_download_failed, "empty body"))
+                                }
+                                buffered.reset()
+
+                                if (isZipBytes(header)) {
+                                    val extracted = TavernCharxImporter.extractCharxToStage(
+                                        rawInput = buffered,
+                                        stageDir = stageDir,
+                                        missingCardJsonMessage = missingCardMsg,
+                                        missingCardJsonWithManifestMessage = missingCardManifestMsg,
+                                        checkActive = { ctx.ensureActive() },
+                                    )
+                                    return@streamUse UrlDownloadPayload.CharxArchive(extracted)
+                                }
+
+                                if (declaredLength > MAX_DOWNLOAD_BYTES) {
+                                    error(
+                                        context.getString(
+                                            R.string.assistant_importer_file_too_large,
+                                            MAX_DOWNLOAD_BYTES / 1024 / 1024,
+                                        )
+                                    )
+                                }
+                                // 流式有界读取，防止未知长度 / chunked 响应绕过 contentLength 检查引发 OOM
+                                val data = readBoundedBytesFromStream(buffered, MAX_DOWNLOAD_BYTES.toInt()) {
+                                    error(
+                                        context.getString(
+                                            R.string.assistant_importer_file_too_large,
+                                            MAX_DOWNLOAD_BYTES / 1024 / 1024,
+                                        )
+                                    )
+                                }
+                                if (data.isEmpty()) {
+                                    error(context.getString(R.string.assistant_importer_download_failed, "empty body"))
+                                }
+
+                                if (WebpCardReader.matches(data)) return@streamUse UrlDownloadPayload.RawBytes(data, isImage = true)
+                                val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+                                val path = url.encodedPath.lowercase()
+                                // HTML 错误页/过期链接提示（用户体验层提前过滤，真正格式校验在解析器）
+                                if (!isPngBytes(data) &&
+                                    (contentType?.contains("text/html") == true ||
+                                        String(data.copyOfRange(0, minOf(256, data.size)), Charsets.UTF_8)
+                                            .trimStart().lowercase().startsWith("<!doctype html"))
+                                ) {
+                                    error(context.getString(R.string.assistant_importer_not_character_card))
+                                }
+                                // 魔数最可靠，其次是明确的 Content-Type / 后缀
+                                val png = isPngBytes(data) ||
+                                    contentType == "image/png" ||
+                                    (contentType == null && path.endsWith(".png"))
+                                if (!png && contentType != null &&
+                                    contentType !in setOf(
+                                        "application/json", "text/json", "text/plain",
+                                        "application/octet-stream", "binary/octet-stream",
+                                    ) && !path.endsWith(".json")
+                                ) {
+                                    error(context.getString(R.string.assistant_importer_not_character_card))
+                                }
+                                UrlDownloadPayload.RawBytes(data, png)
+                            }
+                        }
+                    } catch (e: IOException) {
+                        // 若 IOException 由 call.cancel() 中断引发，优先恢复协程取消语义
+                        ctx.ensureActive()
+                        throw e
+                    } finally {
+                        cancelWatcher.cancel()
+                    }
+                }
             }
 
-            val contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
-            val path = url.encodedPath.lowercase()
-            // HTML 错误页/过期链接嗅探：明显是网页就直接报错，不给解析器猜
-            if (!isPngBytes(data) &&
-                (contentType?.contains("text/html") == true ||
-                    String(data.copyOfRange(0, minOf(256, data.size)), Charsets.UTF_8)
-                        .trimStart().lowercase().startsWith("<!doctype html"))
-            ) {
-                error(context.getString(R.string.assistant_importer_not_character_card))
+            if (downloadPayload is UrlDownloadPayload.CharxArchive) {
+                finishCharxImport(
+                    context = context,
+                    filesManager = filesManager,
+                    transaction = transaction,
+                    extracted = downloadPayload.extracted,
+                    onImport = onImport,
+                    toaster = toaster,
+                    mergeGreetings = mergeGreetings,
+                    fallbackName = fallbackName,
+                )
+                return@withImportTransaction
             }
-            // 魔数最可靠，其次是明确的 Content-Type / 后缀
-            val png = isPngBytes(data) ||
-                contentType == "image/png" ||
-                (contentType == null && path.endsWith(".png"))
-            if (!png && contentType != null &&
-                contentType !in setOf(
-                    "application/json", "text/json", "text/plain",
-                    "application/octet-stream", "binary/octet-stream",
-                ) && !path.endsWith(".json")
-            ) {
-                error(context.getString(R.string.assistant_importer_not_character_card))
+
+            val (bytes, isImage) = downloadPayload as UrlDownloadPayload.RawBytes
+            if (isImage) {
+                val card = withContext(Dispatchers.IO) {
+                    prepareImageCard(context, bytes, filesManager, transaction, fallbackName)
+                }
+                importFromString(
+                    context = context,
+                    filesManager = filesManager,
+                    transaction = transaction,
+                    jsonString = card.jsonString,
+                    backgroundStr = card.backgroundStr,
+                    avatarUri = card.avatarUri,
+                    onImport = onImport,
+                    toaster = toaster,
+                    mergeGreetings = mergeGreetings,
+                    fallbackName = fallbackName,
+                )
+            } else {
+                if (bytes.size > MAX_CARD_JSON_BYTES) {
+                    error(context.getString(R.string.assistant_importer_file_too_large, MAX_CARD_JSON_BYTES / 1024 / 1024))
+                }
+                val jsonString = withContext(Dispatchers.Default) { String(bytes, Charsets.UTF_8) }
+                try {
+                    importFromString(
+                        context = context,
+                        filesManager = filesManager,
+                        transaction = transaction,
+                        jsonString = jsonString,
+                        backgroundStr = null,
+                        avatarUri = null,
+                        onImport = onImport,
+                        toaster = toaster,
+                        mergeGreetings = mergeGreetings,
+                        fallbackName = fallbackName,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 网页错误页 / 非角色卡 JSON 在这里暴露，给出可读提示而非解析器内部异常
+                    Log.w(TAG, "URL 内容不是有效的角色卡", e)
+                    error(context.getString(R.string.assistant_importer_not_character_card))
+                }
             }
-            data to png
         }
     }
+}
 
-    if (isPng) {
-        val jsonString = runCatching {
-            val base64Data = ImageUtils.getTavernCharacterMetaFromBytes(bytes).getOrThrow()
-            String(Base64.decode(base64Data, Base64.DEFAULT))
-        }.getOrElse { e ->
-            Log.w(TAG, "PNG 角色卡解析失败", e)
-            error(context.getString(R.string.assistant_importer_not_character_card))
-        }
-        // 下载的 PNG 本身既是背景源也是头像
-        val savedUris = withContext(Dispatchers.IO) { filesManager.createChatFilesByByteArrays(listOf(bytes)) }
-        val saved = savedUris.firstOrNull()?.toString()
-        importFromString(context, jsonString, saved, saved, onImport, toaster, mergeGreetings)
-    } else {
-        val jsonString = String(bytes, Charsets.UTF_8)
-        try {
-            importFromString(context, jsonString, null, null, onImport, toaster, mergeGreetings)
-        } catch (e: Exception) {
-            // 网页错误页 / 非角色卡 JSON 在这里暴露，给出可读提示而非解析器内部异常
-            Log.w(TAG, "URL 内容不是有效的角色卡", e)
-            error(context.getString(R.string.assistant_importer_not_character_card))
-        }
+private suspend fun finishCharxImport(
+    context: Context,
+    filesManager: FilesManager,
+    transaction: TavernImportTransaction,
+    extracted: TavernCharxImporter.ExtractedCharx,
+    onImport: suspend (TavernImportResult) -> Unit,
+    toaster: ToasterState,
+    mergeGreetings: Boolean,
+    fallbackName: String?,
+) {
+    val worldbookNameTemplate = context.getString(R.string.assistant_importer_worldbook_name, "%s")
+    val historyLabel = context.getString(R.string.assistant_importer_label_history_instruction)
+    val depthLabel = context.getString(R.string.assistant_importer_label_depth_prompt)
+    val missingDataMsg = context.getString(R.string.assistant_importer_missing_data_field)
+    val missingNameMsg = context.getString(R.string.assistant_importer_missing_name_field)
+
+    val outcome = TavernCharxImporter.finishExtractedCharxImport(
+        context = context,
+        filesManager = filesManager,
+        extracted = extracted,
+        transaction = transaction,
+        mergeGreetings = mergeGreetings,
+        fallbackName = fallbackName,
+        worldbookNameFormatter = { name -> worldbookNameTemplate.format(name) },
+        historyInstructionLabel = historyLabel,
+        depthPromptLabel = depthLabel,
+        missingDataMessage = missingDataMsg,
+        missingNameMessage = missingNameMsg,
+        unsupportedSpecMessage = { spec -> context.getString(R.string.assistant_importer_unsupported_spec, spec) },
+        onDeliver = onImport,
+    )
+
+    // 先交付下游并提交事务，再向用户展示导入成功与附加提醒
+    toaster.show(context.getString(R.string.assistant_importer_import_success))
+    if (outcome.skippedAssets.isNotEmpty()) {
+        toaster.show(
+            l10n(
+                "已跳过 ${outcome.skippedAssets.size} 个缺失、超限或异常的角色卡素材",
+                "Skipped ${outcome.skippedAssets.size} missing, oversized or invalid card assets",
+            ),
+            type = ToastType.Warning,
+        )
+    }
+    if (outcome.hasFrontend) {
+        toaster.show(
+            l10n(
+                "已识别前端角色卡（当前为气泡兼容模式，重度卡可在助手设置切换「对话兼容模式」）",
+                "Frontend card detected (using inline compat mode; switch to full-page mode in assistant settings if needed)",
+            ),
+            type = ToastType.Success,
+        )
     }
 }
 
 private const val TAG = "AssistantImporter"
 
 /**
- * 解析角色卡 JSON 字符串并回调导入结果
- * 文件导入与 URL 导入共用此入口
+ * 解析角色卡 JSON 字符串并交付导入结果（全部 CPU 解析与正则/HTML 嗅探均在 Dispatchers.Default 执行，不阻塞主线程）
+ * 文件导入与 URL 导入共用此入口；由外层 [withImportTransaction] 统一管理落盘资产、预存头像与下游交付的补偿回滚。
  */
 private suspend fun importFromString(
     context: Context,
+    filesManager: FilesManager,
+    transaction: TavernImportTransaction,
     jsonString: String,
     backgroundStr: String?,
     avatarUri: String?,
-    onImport: (TavernImportResult) -> Unit,
+    onImport: suspend (TavernImportResult) -> Unit,
     toaster: ToasterState,
     mergeGreetings: Boolean = false,
+    fallbackName: String? = null,
 ) {
-    val json = Json.parseToJsonElement(jsonString).jsonObject
+    val worldbookNameTemplate = context.getString(R.string.assistant_importer_worldbook_name, "%s")
+    val historyLabel = context.getString(R.string.assistant_importer_label_history_instruction)
+    val depthLabel = context.getString(R.string.assistant_importer_label_depth_prompt)
+    val missingDataMsg = context.getString(R.string.assistant_importer_missing_data_field)
+    val missingNameMsg = context.getString(R.string.assistant_importer_missing_name_field)
 
-    // spec 缺失时按数据结构推断（V1 卡及部分社区导出没有 spec 字段）：
-    // 有 data 对象视为 V2 结构，否则视为 V1 平铺结构
-    val spec = json["spec"]?.jsonPrimitive?.contentOrNull
-        ?: if (json["data"]?.jsonObjectOrNull != null) "chara_card_v2" else "chara_card_v1"
+    val (finalAssistant, lorebooks, hasFrontend) = withContext(Dispatchers.Default) {
+        currentCoroutineContext().ensureActive()
+        val (assistant, books) = parseTavernCardJson(
+            jsonString = jsonString,
+            backgroundStr = backgroundStr,
+            avatarUri = avatarUri,
+            mergeGreetings = mergeGreetings,
+            fallbackName = fallbackName,
+            worldbookNameFormatter = { name -> worldbookNameTemplate.format(name) },
+            historyInstructionLabel = historyLabel,
+            depthPromptLabel = depthLabel,
+            missingDataMessage = missingDataMsg,
+            missingNameMessage = missingNameMsg,
+            unsupportedSpecMessage = { spec -> context.getString(R.string.assistant_importer_unsupported_spec, spec) },
+        )
+        currentCoroutineContext().ensureActive()
+        val detected = detectFrontendCard(assistant, books)
+        val adjusted = if (detected) {
+            assistant.copy(
+                frontendCardPreferred = true,
+                frontendCardMode = if (assistant.frontendCardMode == me.rerere.rikkahub.data.model.FrontendCardMode.NATIVE) {
+                    me.rerere.rikkahub.data.model.FrontendCardMode.COMPAT
+                } else {
+                    assistant.frontendCardMode
+                },
+            )
+        } else {
+            assistant
+        }
+        Triple(adjusted, books, detected)
+    }
 
-    val (assistant, lorebooks) = when (spec) {
-        "chara_card_v2" -> parseV2Card(context, json, backgroundStr, avatarUri, mergeGreetings)
-        "chara_card_v3" -> parseV3Card(context, json, backgroundStr, avatarUri, mergeGreetings)
-        // V1 卡：字段平铺在顶层，等价映射到 V2 解析器
-        "chara_card_v1", "chara_card" -> parseV2Card(context, flattenV1Card(json), backgroundStr, avatarUri, mergeGreetings)
-        else -> error(context.getString(R.string.assistant_importer_unsupported_spec, spec))
+    val offloadResult = TavernCardAssetOffloader.offloadAndSlimAssistant(
+        context = context,
+        assistant = finalAssistant,
+        filesManager = filesManager,
+        transaction = transaction,
+    )
+
+    currentCoroutineContext().ensureActive()
+    withContext(NonCancellable) {
+        onImport(TavernImportResult(assistant = offloadResult.assistant, newLorebooks = lorebooks))
+        transaction.commit()
     }
 
     toaster.show(context.getString(R.string.assistant_importer_import_success))
-    onImport(
-        TavernImportResult(
-            assistant = applyFrontendCardPreference(context, assistant, lorebooks, toaster),
-            newLorebooks = lorebooks,
+    if (offloadResult.skippedAssets.isNotEmpty()) {
+        toaster.show(
+            l10n(
+                "已跳过 ${offloadResult.skippedAssets.size} 个超限或异常内嵌资产",
+                "Skipped ${offloadResult.skippedAssets.size} oversized or invalid embedded assets",
+            ),
+            type = ToastType.Warning,
         )
-    )
+    }
+    if (hasFrontend) {
+        toaster.show(
+            l10n(
+                "已识别前端角色卡（当前为气泡兼容模式，重度卡可在助手设置切换「对话兼容模式」）",
+                "Frontend card detected (using inline compat mode; switch to full-page mode in assistant settings if needed)",
+            ),
+            type = ToastType.Success,
+        )
+    }
 }
 
+/**
+ * 纯 JVM 角色卡 JSON 解析入口（无 Android Context 依赖，便于单元测试直接覆盖 V1/V2/V3/JsonNull/边界异常）。
+ */
+internal fun parseTavernCardJson(
+    jsonString: String,
+    backgroundStr: String? = null,
+    avatarUri: String? = null,
+    mergeGreetings: Boolean = false,
+    fallbackName: String? = null,
+    worldbookNameFormatter: (String) -> String = { "$it Worldbook" },
+    historyInstructionLabel: String = "Post-History Instructions",
+    depthPromptLabel: String = "Depth Prompt",
+    missingDataMessage: String = "Missing data field",
+    missingNameMessage: String = "Missing name field",
+    unsupportedSpecMessage: (String) -> String = { "Unsupported spec: $it" },
+): Pair<Assistant, List<Lorebook>> {
+    if (jsonString.length > MAX_CARD_JSON_BYTES) {
+        error("Character card JSON exceeds size limit")
+    }
+    val cleanedJson = jsonString.removePrefix("\uFEFF").trim()
+    val braceIdx = cleanedJson.indexOf('{')
+    val normalizedJson = if (braceIdx > 0) cleanedJson.substring(braceIdx) else cleanedJson
+    val json = lenientCardJson.parseToJsonElement(normalizedJson).jsonObjectSafe()
+        ?: error(missingDataMessage)
+
+    val rawSpec = json["spec"].stringSafe()?.trim()?.lowercase()
+    val fields = ImageUtils.selectCardFields(json, rawSpec)
+    val (assistant, books) = when (rawSpec) {
+        null, "chara_card_v2", "chara_card_v1", "chara_card" -> parseV2Card(
+            json = json,
+            data = fields ?: error(missingDataMessage),
+            background = backgroundStr,
+            avatarUri = avatarUri,
+            mergeGreetings = mergeGreetings,
+            fallbackName = fallbackName,
+            worldbookNameFormatter = worldbookNameFormatter,
+            historyInstructionLabel = historyInstructionLabel,
+            depthPromptLabel = depthPromptLabel,
+            missingNameMessage = missingNameMessage,
+        )
+        "chara_card_v3" -> parseV3Card(
+            json = json,
+            data = fields ?: error(missingDataMessage),
+            background = backgroundStr,
+            avatarUri = avatarUri,
+            mergeGreetings = mergeGreetings,
+            fallbackName = fallbackName,
+            worldbookNameFormatter = worldbookNameFormatter,
+            historyInstructionLabel = historyInstructionLabel,
+            depthPromptLabel = depthPromptLabel,
+            missingNameMessage = missingNameMessage,
+        )
+        else -> error(unsupportedSpecMessage(rawSpec))
+    }
+    return assistant.copy(
+        mergeGreetings = mergeGreetings,
+        tavernData = if (books.isEmpty()) assistant.tavernData else assistant.tavernData?.copy(embeddedBookMaterialized = true),
+    ) to books
+}
 
 /**
  * 卡内嵌世界书物化成外置书，让扩展管理能看到、能逐条开关。
- * 卡自带的预设类内容（历史后指令、深度提示）也一并物化进来。
+ * 直接复用 [tavernEntryToInjection] 完整保留正则/次关键词/整词/递归/出口等 20+ 上游字段，
+ * 并维持「导入的世界书条目一律默认关闭」的产品策略。
  */
-private fun materializeEmbeddedBook(context: Context, assistantName: String, tavData: TavernCharacterData): List<Lorebook> {
+private fun materializeEmbeddedBook(
+    assistantName: String,
+    tavData: TavernCharacterData,
+    worldbookNameFormatter: (String) -> String,
+    historyInstructionLabel: String,
+    depthPromptLabel: String,
+): List<Lorebook> {
     val book = tavData.embeddedBook ?: return emptyList()
     if (book.entries.isEmpty()) return emptyList()
     val bookEntries = buildList {
         addAll(book.entries.map { entry ->
-            val keywords = entry.keys + entry.secondaryKeys
-            PromptInjection.RegexInjection(
-                name = entry.comment.ifEmpty { entry.keys.firstOrNull() ?: "Entry ${entry.id}" },
-                // 导入的世界书条目一律默认关闭，由用户按需逐条启用
-                enabled = false,
-                content = entry.content,
-                keywords = keywords,
-                constantActive = entry.constant,
-                probability = if (entry.useProbability) entry.probability else 100,
-                scanDepth = entry.scanDepth,
-                position = when (entry.position) {
-                    0 -> InjectionPosition.BEFORE_CHARACTER
-                    2 -> InjectionPosition.AUTHOR_NOTE
-                    3 -> InjectionPosition.AUTHOR_NOTE
-                    4 -> InjectionPosition.AT_DEPTH
-                    5 -> InjectionPosition.EM_TOP
-                    6 -> InjectionPosition.EM_BOTTOM
-                    else -> InjectionPosition.AFTER_SYSTEM_PROMPT
-                },
-                injectDepth = entry.depth,
-                role = mapEntryRole(entry.role),
-                group = entry.group,
-                priority = entry.priority,
-                sticky = entry.sticky,
-                cooldown = entry.cooldown,
-                delay = entry.delay,
-            )
+            tavernEntryToInjection(entry).copy(enabled = false)
         })
         // 预设类内容也物化进来，扩展管理里可见可开关
         if (tavData.postHistoryInstructions.isNotBlank()) {
             add(
                 PromptInjection.RegexInjection(
-                    name = context.getString(R.string.assistant_importer_label_history_instruction),
+                    name = historyInstructionLabel,
                     enabled = false,
                     content = tavData.postHistoryInstructions,
                     constantActive = true,
@@ -519,19 +1081,20 @@ private fun materializeEmbeddedBook(context: Context, assistantName: String, tav
         if (tavData.depthPrompt.isNotBlank()) {
             add(
                 PromptInjection.RegexInjection(
-                    name = context.getString(R.string.assistant_importer_label_depth_prompt),
+                    name = depthPromptLabel,
                     enabled = false,
                     content = tavData.depthPrompt,
                     constantActive = true,
                     position = InjectionPosition.AT_DEPTH,
                     injectDepth = tavData.depthPromptDepth,
+                    role = mapTavernRole(tavData.depthPromptRole),
                 )
             )
         }
     }
     return listOf(
         Lorebook(
-            name = book.name.ifBlank { context.getString(R.string.assistant_importer_worldbook_name, assistantName) },
+            name = book.name.ifBlank { worldbookNameFormatter(assistantName) },
             description = book.description,
             enabled = true,
             entries = bookEntries,
@@ -560,45 +1123,73 @@ private fun resolveCardAvatar(avatarUri: String?, remoteAvatar: String?): Avatar
 private fun JsonElement?.jsonObjectSafe(): JsonObject? =
     (this as? JsonObject)
 
-// ==================== V2 Parser ====================
+private fun JsonElement?.jsonArraySafe(): JsonArray? =
+    (this as? JsonArray)
 
-/**
- * V1 卡（chara_card_v1 / 无 spec）：字段平铺在顶层，包装成 V2 的 data 结构。
- * V1 的 embeddings 也归一为 character_book 以复用解析。
- */
-private fun flattenV1Card(json: JsonObject): JsonObject {
-    val fields = listOf(
-        "name", "description", "personality", "scenario", "first_mes",
-        "mes_example", "system_prompt", "creator", "creator_notes",
-        "character_version", "tags", "post_history_instructions",
-    )
-    val data = buildMap<String, JsonElement> {
-        fields.forEach { f -> json[f]?.let { put(f, it) } }
-        json["alternate_greetings"]?.let { put("alternate_greetings", it) }
-        // V1 世界书字段名是 character_embdings
-        (json["character_book"] ?: json["character_embdings"])?.let { put("character_book", it) }
-        json["extensions"]?.let { put("extensions", it) }
-    }
-    return JsonObject(json.toMap() + ("data" to JsonObject(data)))
+private fun JsonElement?.stringSafe(): String? =
+    (this as? JsonPrimitive)?.takeIf { it !is JsonNull }?.contentOrNull
+
+private fun JsonElement?.rawNonNullJson(): String =
+    if (this == null || this is JsonNull) "" else this.toString()
+
+private fun JsonElement?.intSafe(): Int? {
+    val raw = stringSafe()?.trim() ?: return null
+    raw.toIntOrNull()?.let { return it }
+    val d = raw.toDoubleOrNull() ?: return null
+    if (!d.isFinite()) return null
+    return d.roundToLong().coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
 }
 
-private fun parseV2Card(context: Context, json: JsonObject, background: String?, avatarUri: String?, mergeGreetings: Boolean = false): Pair<Assistant, List<Lorebook>> {
-    val data = json["data"]?.jsonObjectSafe() ?: error(context.getString(R.string.assistant_importer_missing_data_field))
-    val name = data["name"]?.jsonPrimitiveOrNull?.contentOrNull
-        ?: error(context.getString(R.string.assistant_importer_missing_name_field))
+private fun JsonElement?.boolSafe(): Boolean? {
+    val raw = stringSafe()?.trim()?.lowercase() ?: return null
+    return when (raw) {
+        "true", "1" -> true
+        "false", "0" -> false
+        else -> null
+    }
+}
 
-    // 官方兼容：V2 顶层 talkativeness/fav 归入 data.ext
+private fun resolveCardName(
+    data: JsonObject,
+    root: JsonObject,
+    fallbackName: String?,
+    missingNameMessage: String,
+): String {
+    val candidate = data["name"].stringSafe()?.trim()?.takeIf { it.isNotBlank() }
+        ?: data["nickname"].stringSafe()?.trim()?.takeIf { it.isNotBlank() }
+        ?: root["name"].stringSafe()?.trim()?.takeIf { it.isNotBlank() }
+        ?: fallbackName?.trim()?.takeIf { it.isNotBlank() }
+    return candidate ?: error(missingNameMessage)
+}
+
+// ==================== V2 Parser ====================
+
+private fun parseV2Card(
+    json: JsonObject,
+    data: JsonObject,
+    background: String?,
+    avatarUri: String?,
+    mergeGreetings: Boolean = false,
+    fallbackName: String? = null,
+    worldbookNameFormatter: (String) -> String,
+    historyInstructionLabel: String,
+    depthPromptLabel: String,
+    missingNameMessage: String,
+): Pair<Assistant, List<Lorebook>> {
+    val name = resolveCardName(data, json, fallbackName, missingNameMessage)
+
+    // 官方兼容：V2 顶层 talkativeness/fav 归入 data.extensions
     // 原始 extensions 结构保持无损
     val extensionsObj = data["extensions"]?.jsonObjectOrNull?.let { JsonObject(it.toMap()) }
         ?: JsonObject(emptyMap())
     val mergedExtensions = extensionsObj.toMutableMap()
-    (json["talkativeness"]?.jsonPrimitiveOrNull)?.let { mergedExtensions.putIfAbsent("talkativeness", it) }
-    (json["fav"]?.jsonPrimitiveOrNull)?.let { mergedExtensions.putIfAbsent("fav", it) }
+    (json["talkativeness"]?.jsonPrimitiveOrNull)?.takeIf { it !is JsonNull }?.let { mergedExtensions.putIfAbsent("talkativeness", it) }
+    (json["fav"]?.jsonPrimitiveOrNull)?.takeIf { it !is JsonNull }?.let { mergedExtensions.putIfAbsent("fav", it) }
     val mergedExtensionsRaw = if (mergedExtensions.isEmpty()) "" else JsonObject(mergedExtensions).toString()
 
     val tavData = TavernCharacterData(
         spec = "chara_card_v2",
-        specVersion = json["spec_version"]?.jsonPrimitive?.contentOrNull ?: "",
+        specVersion = json["spec_version"].stringSafe() ?: "",
         name = name,
         description = data["description"]?.jsonPrimitiveOrNull?.contentOrNull ?: "",
         personality = data["personality"]?.jsonPrimitiveOrNull?.contentOrNull ?: "",
@@ -617,7 +1208,7 @@ private fun parseV2Card(context: Context, json: JsonObject, background: String?,
         depthPrompt = parseDepthPromptText(data["extensions"]?.jsonObjectSafe()),
         depthPromptDepth = parseDepthPromptDepth(data["extensions"]?.jsonObjectSafe()),
         depthPromptRole = parseDepthPromptRole(data["extensions"]?.jsonObjectSafe()),
-        embeddedBook = parseEmbeddedBook(data["character_book"]?.jsonObjectSafe()),
+        embeddedBook = parseEmbeddedBook(data["character_book"].jsonObjectSafe() ?: data["character_embdings"].jsonObjectSafe()),
     )
 
     val systemPrompt = buildTavernSystemPrompt(tavData)
@@ -639,19 +1230,34 @@ private fun parseV2Card(context: Context, json: JsonObject, background: String?,
     )
 
     // 内嵌世界书物化成独立外置书，让用户在扩展管理里能看到、能开关
-    return assistant to materializeEmbeddedBook(context, assistant.name, tavData)
+    return assistant to materializeEmbeddedBook(
+        assistantName = assistant.name,
+        tavData = tavData,
+        worldbookNameFormatter = worldbookNameFormatter,
+        historyInstructionLabel = historyInstructionLabel,
+        depthPromptLabel = depthPromptLabel,
+    )
 }
 
 // ==================== V3 Parser ====================
 
-private fun parseV3Card(context: Context, json: JsonObject, background: String?, avatarUri: String?, mergeGreetings: Boolean = false): Pair<Assistant, List<Lorebook>> {
-    val data = json["data"]?.jsonObjectSafe() ?: error(context.getString(R.string.assistant_importer_missing_data_field))
-    val name = data["name"]?.jsonPrimitiveOrNull?.contentOrNull
-        ?: error(context.getString(R.string.assistant_importer_missing_name_field))
+private fun parseV3Card(
+    json: JsonObject,
+    data: JsonObject,
+    background: String?,
+    avatarUri: String?,
+    mergeGreetings: Boolean = false,
+    fallbackName: String? = null,
+    worldbookNameFormatter: (String) -> String,
+    historyInstructionLabel: String,
+    depthPromptLabel: String,
+    missingNameMessage: String,
+): Pair<Assistant, List<Lorebook>> {
+    val name = resolveCardName(data, json, fallbackName, missingNameMessage)
 
     val tavData = TavernCharacterData(
         spec = "chara_card_v3",
-        specVersion = json["spec_version"]?.jsonPrimitive?.contentOrNull ?: "",
+        specVersion = json["spec_version"].stringSafe() ?: "",
         name = name,
         description = data["description"]?.jsonPrimitiveOrNull?.contentOrNull ?: "",
         personality = data["personality"]?.jsonPrimitiveOrNull?.contentOrNull ?: "",
@@ -666,14 +1272,14 @@ private fun parseV3Card(context: Context, json: JsonObject, background: String?,
         tags = parseStringArray(data["tags"]),
         postHistoryInstructions = data["post_history_instructions"]?.jsonPrimitiveOrNull?.contentOrNull ?: "",
         extensions = parseExtensions(data["extensions"]?.jsonObjectSafe()),
-        extensionsRaw = data["extensions"]?.toString() ?: "",
-        assets = parseAssets(data["assets"]?.jsonArray),
+        extensionsRaw = data["extensions"].rawNonNullJson(),
+        assets = parseAssets(data["assets"].jsonArraySafe()),
         groupOnlyGreetings = parseStringArray(data["group_only_greetings"]),
         nickname = data["nickname"]?.jsonPrimitiveOrNull?.contentOrNull ?: "",
-        creatorNotesMultilingual = data["creator_notes_multilingual"]?.toString() ?: "",
+        creatorNotesMultilingual = data["creator_notes_multilingual"].rawNonNullJson(),
         source = parseStringArray(data["source"]),
-        creationDate = data["creation_date"]?.toString() ?: "",
-        modificationDate = data["modification_date"]?.toString() ?: "",
+        creationDate = data["creation_date"].rawNonNullJson(),
+        modificationDate = data["modification_date"].rawNonNullJson(),
         depthPrompt = parseDepthPromptText(data["extensions"]?.jsonObjectSafe()),
         depthPromptDepth = parseDepthPromptDepth(data["extensions"]?.jsonObjectSafe()),
         depthPromptRole = parseDepthPromptRole(data["extensions"]?.jsonObjectSafe()),
@@ -699,16 +1305,28 @@ private fun parseV3Card(context: Context, json: JsonObject, background: String?,
     )
 
     // 内嵌世界书物化成独立外置书，让用户在扩展管理里能看到、能开关
-    return assistant to materializeEmbeddedBook(context, assistant.name, tavData)
+    return assistant to materializeEmbeddedBook(
+        assistantName = assistant.name,
+        tavData = tavData,
+        worldbookNameFormatter = worldbookNameFormatter,
+        historyInstructionLabel = historyInstructionLabel,
+        depthPromptLabel = depthPromptLabel,
+    )
 }
 
 // ==================== Helpers ====================
 
-private fun parseStringArray(element: kotlinx.serialization.json.JsonElement?): List<String> {
-    if (element == null) return emptyList()
-    return try {
-        element.jsonArray.map { it.jsonPrimitive.contentOrNull ?: "" }.filter { it.isNotBlank() }
-    } catch (_: Exception) { emptyList() }
+private fun parseStringArray(element: JsonElement?): List<String> {
+    if (element == null || element is JsonNull) return emptyList()
+    return when (element) {
+        is JsonArray -> element.mapNotNull { it.stringSafe()?.takeIf(String::isNotBlank) }
+        is JsonPrimitive -> element.stringSafe()
+            ?.split(',', '，')
+            ?.map { it.trim() }
+            ?.filter { it.isNotBlank() }
+            ?: emptyList()
+        else -> emptyList()
+    }
 }
 
 private fun parseExtensions(obj: JsonObject?): Map<String, String> {
@@ -722,227 +1340,154 @@ private fun parseDepthPrompt(obj: JsonObject?): JsonObject? {
     return try {
         (obj["depth_prompt"] as? JsonObject) ?: runCatching {
             (obj["depth_prompt"]?.jsonPrimitiveOrNull?.contentOrNull?.let {
-                kotlinx.serialization.json.Json.parseToJsonElement(it)
+                lenientCardJson.parseToJsonElement(it)
             } as? JsonObject)
         }.getOrNull()
     } catch (_: Exception) { null }
 }
 
 private fun parseDepthPromptText(obj: JsonObject?): String =
-    parseDepthPrompt(obj)?.get("prompt")?.jsonPrimitiveOrNull?.contentOrNull ?: ""
+    parseDepthPrompt(obj)?.get("prompt").stringSafe() ?: ""
 
 private fun parseDepthPromptDepth(obj: JsonObject?): Int =
-    parseDepthPrompt(obj)?.get("depth")?.jsonPrimitiveOrNull?.contentOrNull?.toIntOrNull() ?: 4
+    parseDepthPrompt(obj)?.get("depth").intSafe() ?: 4
 
 private fun parseDepthPromptRole(obj: JsonObject?): String =
-    parseDepthPrompt(obj)?.get("role")?.jsonPrimitiveOrNull?.contentOrNull?.lowercase() ?: "system"
+    parseDepthPrompt(obj)?.get("role").stringSafe()?.lowercase() ?: "system"
 
-private fun parseAssets(arr: kotlinx.serialization.json.JsonArray?): List<TavernAsset> {
+private fun parseAssets(arr: JsonArray?): List<TavernAsset> {
     if (arr == null) return emptyList()
     return arr.mapNotNull { el ->
-        try {
-            val obj = el.jsonObject
-            TavernAsset(
-                type = obj["type"]?.jsonPrimitive?.contentOrNull ?: "",
-                name = obj["name"]?.jsonPrimitive?.contentOrNull ?: "",
-                uri = obj["uri"]?.jsonPrimitive?.contentOrNull ?: "",
-                ext = obj["ext"]?.jsonPrimitive?.contentOrNull ?: "",
-            )
-        } catch (_: Exception) { null }
+        val obj = el.jsonObjectSafe() ?: return@mapNotNull null
+        TavernAsset(
+            type = obj["type"].stringSafe() ?: "",
+            name = obj["name"].stringSafe() ?: "",
+            uri = obj["uri"].stringSafe() ?: "",
+            ext = obj["ext"].stringSafe() ?: "",
+        )
     }
 }
 
 private fun parseEmbeddedBook(obj: JsonObject?): TavernEmbeddedBook? {
     if (obj == null) return null
-    val entries = try {
-        val entriesJson = obj["entries"]
-        when {
-            entriesJson == null -> emptyList()
-            entriesJson is kotlinx.serialization.json.JsonArray -> parseEntriesArray(entriesJson)
-            else -> parseEntriesMap(entriesJson.jsonObject)
-        }
-    } catch (_: Exception) { emptyList() }
+    val entries = parseWorldEntries(obj) { entry, _ ->
+        // 卡内书遵循产品策略，导入后由用户手动开启。
+        entry.copy(disable = true)
+    }
 
     if (entries.isEmpty()) return null
 
     return TavernEmbeddedBook(
-        name = obj["name"]?.jsonPrimitive?.contentOrNull ?: "",
-        description = obj["description"]?.jsonPrimitive?.contentOrNull ?: "",
+        name = obj["name"].stringSafe() ?: "",
+        description = obj["description"].stringSafe() ?: "",
         extensions = parseExtensions(obj["extensions"]?.jsonObjectSafe()),
-        extensionsRaw = obj["extensions"]?.toString() ?: "",
+        extensionsRaw = obj["extensions"].rawNonNullJson(),
         entries = entries,
     )
 }
 
-private fun parseEntriesArray(arr: kotlinx.serialization.json.JsonArray): List<TavernBookEntry> {
-    return arr.mapNotNull { el ->
-        try {
-            val e = el.jsonObject
-            applyEntryExtensions(TavernBookEntry(
-                id = e["id"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
-                keys = parseStringArray(e["keys"]) + parseStringArray(e["key"]),
-                secondaryKeys = parseStringArray(e["secondary_keys"]),
-                comment = e["comment"]?.jsonPrimitive?.contentOrNull ?: "",
-                content = e["content"]?.jsonPrimitive?.contentOrNull ?: "",
-                constant = e["constant"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
-                selective = e["selective"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
-                selectiveLogic = e["selectiveLogic"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
-                group = e["group"]?.jsonPrimitive?.contentOrNull ?: "",
-                position = parseEntryPosition(e),
-                priority = e["order"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                    ?: e["insertion_order"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                    ?: e["priority"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 100,
-                // 导入的世界书条目一律默认关闭，由用户按需逐条启用
-                disable = true,
-                caseSensitive = e["caseSensitive"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
-                useRegex = e["useRegex"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                    ?: e["use_regex"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
-                probability = e["probability"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 100,
-                sticky = parseStickyInt(e["sticky"]),
-                cooldown = e["cooldown"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
-                depth = e["depth"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 4,
-                // 官方语义：条目未写 scan_depth 时为 null → 注入时用全局默认（
-                scanDepth = e["scan_depth"]?.jsonPrimitive?.contentOrNull?.toIntOrNull(),
-                role = parseEntryRole(e),
-                groupWeight = e["group_weight"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 100,
-                groupOverride = e["group_override"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
-                delay = e["delay"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
-                useProbability = e["useProbability"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                    ?: e["use_probability"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
-                extensionsRaw = e["extensions"]?.toString() ?: "",
-            ), e)
-        } catch (_: Exception) { null }
+internal fun parseStandaloneWorldEntries(book: JsonObject): List<PromptInjection.RegexInjection> =
+    parseWorldEntries(book) { entry, vectorized ->
+        tavernEntryToInjection(entry).copy(vectorized = vectorized)
     }
-}
 
-private fun parseEntriesMap(obj: JsonObject): List<TavernBookEntry> {
-    return obj.entries.mapNotNull { (idStr, el) ->
-        try {
-            val e = el.jsonObject
-            applyEntryExtensions(TavernBookEntry(
-                id = idStr.toIntOrNull() ?: 0,
-                keys = parseStringArray(e["keys"]) + parseStringArray(e["key"]),
-                secondaryKeys = parseStringArray(e["secondary_keys"]),
-                comment = e["comment"]?.jsonPrimitive?.contentOrNull ?: "",
-                content = e["content"]?.jsonPrimitive?.contentOrNull ?: "",
-                constant = e["constant"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
-                selective = e["selective"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
-                selectiveLogic = e["selectiveLogic"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
-                group = e["group"]?.jsonPrimitive?.contentOrNull ?: "",
-                position = parseEntryPosition(e),
-                priority = e["order"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                    ?: e["insertion_order"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                    ?: e["priority"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 100,
-                // 导入的世界书条目一律默认关闭，由用户按需逐条启用
-                disable = true,
-                caseSensitive = e["caseSensitive"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
-                useRegex = e["useRegex"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                    ?: e["use_regex"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
-                probability = e["probability"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 100,
-                sticky = parseStickyInt(e["sticky"]),
-                cooldown = e["cooldown"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
-                depth = e["depth"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 4,
-                // 官方语义：条目未写 scan_depth 时为 null → 注入时用全局默认（
-                scanDepth = e["scan_depth"]?.jsonPrimitive?.contentOrNull?.toIntOrNull(),
-                role = parseEntryRole(e),
-                groupWeight = e["group_weight"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 100,
-                groupOverride = e["group_override"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
-                delay = e["delay"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
-                useProbability = e["useProbability"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                    ?: e["use_probability"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false,
-                extensionsRaw = e["extensions"]?.toString() ?: "",
-            ), e)
-        } catch (_: Exception) { null }
-    }
-}
-
-/**
- * 应用酒馆条目 extensions 里的新字段（整词匹配/递归控制/概率/权重等）。
- * 旧版顶层字段优先保留，只有 extensions 显式提供时才覆盖。
- */
-private fun applyEntryExtensions(entry: TavernBookEntry, e: JsonObject?): TavernBookEntry {
-    if (e == null) return entry
-    val extensions = e["extensions"] as? JsonObject
-    if (extensions == null) return entry
-    return try {
-        entry.copy(
-            matchWholeWords = extensions["match_whole_words"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: entry.matchWholeWords,
-            preventRecursion = extBool(extensions["prevent_recursion"]) || entry.preventRecursion,
-            // 官方 delay_until_recursion 可为 true 或数字层级（1
-            delayUntilRecursion = parseDelayUntilRecursionInt(extensions["delay_until_recursion"])
-                ?: parseDelayUntilRecursionInt(e["delayUntilRecursion"])
-                ?: entry.delayUntilRecursion,
-            excludeRecursion = extensions["exclude_recursion"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: entry.excludeRecursion,
-            caseSensitive = extensions["case_sensitive"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: entry.caseSensitive,
-            selectiveLogic = extensions["selectiveLogic"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                ?: entry.selectiveLogic,
-            probability = extensions["probability"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: entry.probability,
-            useProbability = extensions["useProbability"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: extensions["use_probability"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                // 旧卡只写 probability 没写开关时，按“有概率值即启用”兜底
-                ?: (extensions["probability"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() != null || entry.useProbability),
-            sticky = extensions["sticky"]?.let { parseStickyInt(it) }?.takeIf { it > 0 } ?: entry.sticky,
-            cooldown = extensions["cooldown"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: entry.cooldown,
-            delay = extensions["delay"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: entry.delay,
-            scanDepth = extensions["scan_depth"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: entry.scanDepth,
-            priority = extensions["order"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: entry.priority,
-            position = extensions["position"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: entry.position,
-            depth = extensions["depth"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: entry.depth,
-            group = extensions["group"]?.jsonPrimitive?.contentOrNull ?: entry.group,
-            groupWeight = extensions["group_weight"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: entry.groupWeight,
-            groupOverride = extensions["group_priority"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: entry.groupOverride,
-            inclusionGroup = (extensions?.let { parseInclusionGroup(it["inclusion_group"]) } ?: "")
-                .ifBlank { parseInclusionGroup(e["inclusion_group"]) },
-            useGroupScoring = extensions?.get("use_group_scoring")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: e["use_group_scoring"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: entry.useGroupScoring,
-            groupPriority = extensions?.get("group_priority")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: e["group_priority"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: entry.groupPriority,
-            automationId = extensions?.get("automation_id")?.jsonPrimitive?.contentOrNull
-                ?: e["automation_id"]?.jsonPrimitive?.contentOrNull ?: entry.automationId,
-            displayIndex = extensions?.get("display_index")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                ?: e["display_index"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: entry.displayIndex,
-            displayPosition = extensions?.get("display_position")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-                ?: e["display_position"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: entry.displayPosition,
-            triggers = (extensions?.let { parseStringArray(it["triggers"]) }.orEmpty() +
-                parseStringArray(e["triggers"])).distinct(),
-            matchPersonaDescription = extensions?.get("match_persona_description")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: e["match_persona_description"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: entry.matchPersonaDescription,
-            matchCharacterDescription = extensions?.get("match_character_description")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: e["match_character_description"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: entry.matchCharacterDescription,
-            matchCharacterPersonality = extensions?.get("match_character_personality")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: e["match_character_personality"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: entry.matchCharacterPersonality,
-            matchCharacterDepthPrompt = extensions?.get("match_character_depth_prompt")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: e["match_character_depth_prompt"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: entry.matchCharacterDepthPrompt,
-            matchScenario = extensions?.get("match_scenario")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: e["match_scenario"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: entry.matchScenario,
-            matchCreatorNotes = extensions?.get("match_creator_notes")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: e["match_creator_notes"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: entry.matchCreatorNotes,
-            ignoreBudget = extensions?.get("ignore_budget")?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
-                ?: e["ignore_budget"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: entry.ignoreBudget,
+private fun <T : Any> parseWorldEntries(
+    book: JsonObject,
+    convert: (TavernBookEntry, Boolean) -> T,
+): List<T> {
+    val entries = book["entries"]
+    val scanDepth = book["scan_depth"].intSafe()
+    val noRecursion = book["recursive_scanning"].boolSafe() == false
+    fun parse(raw: JsonElement, id: Int): T? {
+        val e = raw.jsonObjectSafe() ?: return null
+        val content = (e["content"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+        // World Info 编辑后顶层字段可能与旧 extensions 不一致；卡内书则以扩展为准。
+        val worldInfo = entries is JsonObject || ("key" in e && "keys" !in e)
+        val ext = e["extensions"].jsonObjectSafe()
+        fun field(key: String, alias: String = key): JsonElement? {
+            fun read(obj: JsonObject?, first: String, second: String) =
+                obj?.get(first)?.takeUnless { it is JsonNull } ?: obj?.get(second)?.takeUnless { it is JsonNull }
+            return if (worldInfo) read(e, key, alias) ?: read(ext, alias, key)
+            else read(ext, alias, key) ?: read(e, key, alias)
+        }
+        val position = field("position").stringSafe()?.trim()?.lowercase()
+        val group = parseInclusionGroup(field("inclusionGroup", "inclusion_group"))
+        val entry = TavernBookEntry(
+            id = e["id"].intSafe() ?: e["uid"].intSafe() ?: id,
+            keys = (parseStringArray(e["keys"]) + parseStringArray(e["key"])).distinct(),
+            secondaryKeys = (parseStringArray(e["secondary_keys"]) + parseStringArray(e["keysecondary"])).distinct(),
+            comment = e["comment"].stringSafe()?.ifBlank { null } ?: e["name"].stringSafe().orEmpty(),
+            content = content,
+            constant = e["constant"].boolSafe() ?: false,
+            selective = e["selective"].boolSafe() ?: worldInfo,
+            selectiveLogic = field("selectiveLogic", "selective_logic").intSafe() ?: 0,
+            group = field("group").stringSafe() ?: group,
+            position = when (position) {
+                "before_char", "before" -> 0
+                "after_char", "after" -> 1
+                "outlet" -> 7
+                else -> field("position").intSafe() ?: if (worldInfo) 0 else 1
+            },
+            priority = (if (worldInfo) e["order"].intSafe() else null)
+                ?: e["insertion_order"].intSafe() ?: field("order").intSafe() ?: e["priority"].intSafe() ?: 100,
+            disable = e["disable"].boolSafe() ?: (e["enabled"].boolSafe() == false),
+            caseSensitive = field("caseSensitive", "case_sensitive").boolSafe() ?: false,
+            matchWholeWords = field("matchWholeWords", "match_whole_words").boolSafe() ?: false,
+            useRegex = field("useRegex", "use_regex").boolSafe() ?: false,
+            probability = field("probability").intSafe() ?: 100,
+            sticky = parseStickyInt(field("sticky")),
+            cooldown = field("cooldown").intSafe() ?: 0,
+            depth = field("depth").intSafe() ?: 4,
+            scanDepth = field("scanDepth", "scan_depth").intSafe() ?: scanDepth,
+            role = parseRoleString(field("role")),
+            groupWeight = field("groupWeight", "group_weight").intSafe() ?: 100,
+            groupOverride = field("groupOverride", "group_override").boolSafe()
+                ?: field("groupPriority", "group_priority").boolSafe() ?: false,
+            delay = field("delay").intSafe() ?: 0,
+            excludeRecursion = noRecursion || field("excludeRecursion", "exclude_recursion").boolSafe() == true,
+            preventRecursion = noRecursion || extBoolNullable(field("preventRecursion", "prevent_recursion")) == true,
+            delayUntilRecursion = parseDelayUntilRecursionInt(field("delayUntilRecursion", "delay_until_recursion")) ?: 0,
+            useProbability = field("useProbability", "use_probability").boolSafe() ?: true,
+            extensionsRaw = field("vectorized").boolSafe()?.let { enabled ->
+                JsonObject(ext.orEmpty() + ("vectorized" to JsonPrimitive(enabled))).toString()
+            } ?: e["extensions"].rawNonNullJson(),
+            inclusionGroup = group,
+            useGroupScoring = field("useGroupScoring", "use_group_scoring").boolSafe() ?: false,
+            groupPriority = field("groupPriority", "group_priority").boolSafe() ?: false,
+            automationId = field("automationId", "automation_id").stringSafe().orEmpty(),
+            displayIndex = field("displayIndex", "display_index").intSafe() ?: id,
+            displayPosition = field("displayPosition", "display_position").intSafe() ?: 0,
+            triggers = parseStringArray(field("triggers")).distinct(),
+            matchPersonaDescription = field("matchPersonaDescription", "match_persona_description").boolSafe() ?: false,
+            matchCharacterDescription = field("matchCharacterDescription", "match_character_description").boolSafe() ?: false,
+            matchCharacterPersonality = field("matchCharacterPersonality", "match_character_personality").boolSafe() ?: false,
+            matchCharacterDepthPrompt = field("matchCharacterDepthPrompt", "match_character_depth_prompt").boolSafe() ?: false,
+            matchScenario = field("matchScenario", "match_scenario").boolSafe() ?: false,
+            matchCreatorNotes = field("matchCreatorNotes", "match_creator_notes").boolSafe() ?: false,
+            ignoreBudget = field("ignoreBudget", "ignore_budget").boolSafe() ?: false,
+            outletName = field("outletName", "outlet_name").stringSafe() ?: field("outlet").stringSafe().orEmpty(),
         )
-    } catch (_: Exception) { entry }
+        return convert(entry, field("vectorized").boolSafe() ?: false)
+    }
+    return when (entries) {
+        is JsonArray -> entries.mapIndexedNotNull { i, raw -> parse(raw, i) }
+        is JsonObject -> entries.entries.mapIndexedNotNull { i, (key, raw) -> parse(raw, key.toIntOrNull() ?: i) }
+        else -> emptyList()
+    }
 }
 
 /** inclusion_group 可为逗号分隔字符串或数组，统一转逗号分隔字符串 */
-private fun parseInclusionGroup(element: JsonElement?): String = when {
-    element == null -> ""
-    element is JsonArray -> element.mapNotNull { it.jsonPrimitive.contentOrNull }.joinToString(",")
-    else -> element.jsonPrimitive?.contentOrNull ?: ""
+private fun parseInclusionGroup(element: JsonElement?): String = when (element) {
+    null, is JsonNull -> ""
+    is JsonArray -> element.mapNotNull { it.stringSafe() }.joinToString(",")
+    else -> element.stringSafe() ?: ""
 }
 
-/** extensions 里的递归控制可为布尔、数字（延迟层级）或 uid 数组，统一转布尔 */
-private fun extBool(element: JsonElement?): Boolean = when {
-    element == null -> false
-    element is JsonArray -> element.isNotEmpty()
-    else -> try {
-        element.jsonPrimitive.contentOrNull?.let { str ->
-            str.toBooleanStrictOrNull() ?: (str.toIntOrNull()?.let { it > 0 } ?: false)
-        } ?: false
-    } catch (_: Exception) { false }
+/** extensions 里的递归控制可为布尔、数字（延迟层级）或 uid 数组；字段缺失/null 时返回 null，便于允许显式 false 覆盖 */
+private fun extBoolNullable(element: JsonElement?): Boolean? = when (element) {
+    null, is JsonNull -> null
+    is JsonArray -> element.isNotEmpty()
+    else -> element.boolSafe() ?: element.intSafe()?.let { it > 0 }
 }
 
 /**
@@ -950,73 +1495,35 @@ private fun extBool(element: JsonElement?): Boolean = when {
  * 返回 null 表示字段不存在/无法解析。
  */
 internal fun parseDelayUntilRecursionInt(element: JsonElement?): Int? {
-    if (element == null) return null
-    val content = try {
-        element.jsonPrimitive.contentOrNull
-    } catch (_: Exception) {
-        return null
-    } ?: return null
+    if (element == null || element is JsonNull) return null
+    val content = element.stringSafe()?.trim() ?: return null
     content.toBooleanStrictOrNull()?.let { return if (it) 1 else 0 }
-    return content.toIntOrNull()
+    return element.intSafe()
 }
 
 /**
  * 解析 role 字段：酒馆 JSON 可能用 0/1/2 数字或 "system"/"user"/"assistant" 字符串
  */
-private fun parseRoleString(element: kotlinx.serialization.json.JsonElement?): String {
-    if (element == null) return "system"
-    return try {
-        element.jsonPrimitive.contentOrNull?.let { str ->
-            when (str.lowercase()) {
-                "system" -> "system"
-                "user" -> "user"
-                "assistant" -> "assistant"
-                "0" -> "system"
-                "1" -> "user"
-                "2" -> "assistant"
-                else -> "system"
-            }
-        } ?: when (element.jsonPrimitive.content.toIntOrNull()) {
+private fun parseRoleString(element: JsonElement?): String {
+    val str = element.stringSafe()?.trim()?.lowercase() ?: return "system"
+    return when (str) {
+        "system", "0" -> "system"
+        "user", "1" -> "user"
+        "assistant", "2" -> "assistant"
+        else -> when (element.intSafe()) {
             0 -> "system"
             1 -> "user"
             2 -> "assistant"
             else -> "system"
         }
-    } catch (_: Exception) { "system" }
-}
-
-/**
- * 解析世界书条目 position（官方 V2 spec 字符串 + 新版 extensions.position 数字优先）：
- * 0=before_char 1=after_char 2=ANTop 3=ANBottom 4=atDepth 5=EMTop 6=EMBottom 7=outlet
- */
-private fun parseEntryPosition(e: JsonObject): Int {
-    val base = e["position"]?.jsonPrimitiveOrNull?.contentOrNull?.let { raw ->
-        when (raw.trim().lowercase()) {
-            "before_char", "before" -> 0
-            "after_char", "after" -> 1
-            else -> raw.trim().toIntOrNull()
-        }
-    } ?: 1
-    // 官方新版 UI：扩展位置数字存 extensions.position
-    return e["extensions"]?.jsonObjectOrNull
-        ?.get("position")?.jsonPrimitiveOrNull?.contentOrNull?.trim()?.toIntOrNull()
-        ?: base
-}
-
-/** 解析世界书条目 role（官方 extensions.role 数字/字符串优先） */
-private fun parseEntryRole(e: JsonObject): String {
-    val fromExtensions = e["extensions"]?.jsonObjectOrNull?.get("role")
-    return parseRoleString(fromExtensions ?: e["role"])
+    }
 }
 
 /** 解析 sticky：兼容数字和布尔值（酒馆旧格式） */
-private fun parseStickyInt(element: kotlinx.serialization.json.JsonElement?): Int {
-    if (element == null) return 0
-    return try {
-        element.jsonPrimitive.contentOrNull?.let { str ->
-            str.toIntOrNull() ?: if (str.toBooleanStrictOrNull() == true) 1 else 0
-        } ?: 0
-    } catch (_: Exception) { 0 }
+private fun parseStickyInt(element: JsonElement?): Int {
+    if (element == null || element is JsonNull) return 0
+    element.intSafe()?.let { return it }
+    return if (element.boolSafe() == true) 1 else 0
 }
 
 /**
@@ -1066,6 +1573,10 @@ private fun tavernEntryToInjection(entry: TavernBookEntry): PromptInjection.Rege
         matchScenario = entry.matchScenario,
         matchCreatorNotes = entry.matchCreatorNotes,
         ignoreBudget = entry.ignoreBudget,
+        outletName = entry.outletName,
+        vectorized = if (entry.extensionsRaw.isBlank()) false else runCatching {
+            Json.parseToJsonElement(entry.extensionsRaw).jsonObjectSafe()?.get("vectorized").boolSafe()
+        }.getOrNull() ?: false,
     )
 }
 
@@ -1077,7 +1588,8 @@ internal fun mapTavernPosition(pos: Int): InjectionPosition = when (pos) {
     4 -> InjectionPosition.AT_DEPTH
     5 -> InjectionPosition.EM_TOP             // 官方 EMTop：示例消息之前
     6 -> InjectionPosition.EM_BOTTOM          // 官方 EMBottom：示例消息之后
-    else -> InjectionPosition.AFTER_CHARACTER // 官方 outlet 等暂不支持，落到角色卡后
+    7 -> InjectionPosition.OUTLET
+    else -> InjectionPosition.AFTER_CHARACTER
 }
 
 internal fun mapTavernRole(role: String): me.rerere.ai.core.MessageRole = when (role.lowercase()) {
@@ -1153,6 +1665,8 @@ internal fun injectionToTavernEntry(
         matchScenario = injection.matchScenario,
         matchCreatorNotes = injection.matchCreatorNotes,
         ignoreBudget = injection.ignoreBudget,
+        outletName = injection.outletName,
+        extensionsRaw = if (injection.vectorized) """{"vectorized":true}""" else "",
     )
 }
 
@@ -1210,38 +1724,43 @@ private fun buildPresetMessages(d: TavernCharacterData, mergeGreetings: Boolean 
 private fun extractCardRegexScripts(tavData: TavernCharacterData): List<AssistantRegex> {
     val raw = tavData.extensionsRaw.ifBlank { return emptyList() }
     val extensions = runCatching {
-        Json.parseToJsonElement(raw) as? JsonObject
+        lenientCardJson.parseToJsonElement(raw) as? JsonObject
     }.getOrNull() ?: return emptyList()
     val scripts = extensions["regex_scripts"] as? JsonArray ?: return emptyList()
     if (scripts.isEmpty()) return emptyList()
     return SillyTavernRegexImporter.parse(scripts.toString())
 }
 
-/**
- * 导入的角色卡若带前端（HTML 卡片），自动为该助手打开前端模式并提示用户。
- *
- * 只在导入这一刻判断并落在助手配置上：会话中途新出现的卡片不改变渲染方式，
- * 避免聊天途中界面突然换掉。用户也可以在华灯设置里手动开关。
- */
-private fun applyFrontendCardPreference(
-    context: Context,
+/** 限制前端 HTML 嗅探扫描量，避免超大世界书/超长文本阻塞解析 */
+private const val MAX_FRONTEND_SCAN_TEXT_CHARS = 256 * 1024
+private const val MAX_FRONTEND_SCAN_BOOK_ENTRIES = 120
+
+private fun textHasFrontendCard(text: String): Boolean {
+    if (text.isBlank()) return false
+    if (text.contains("<html", ignoreCase = true) ||
+        text.contains("<head", ignoreCase = true) ||
+        text.contains("<body", ignoreCase = true)
+    ) {
+        return true
+    }
+    if (text.length > MAX_FRONTEND_SCAN_TEXT_CHARS) return false
+    return findFencedHtmlDocument(text) != null || splitCardSegments(text).any { it.first }
+}
+
+internal fun detectFrontendCard(
     assistant: Assistant,
     lorebooks: List<Lorebook>,
-    toaster: ToasterState,
-): Assistant {
-    val hasFrontend = assistant.hasFrontendCardContent() || lorebooks.any { book ->
-        book.entries.any { entry ->
-            entry.content.isNotBlank() && (
-                findFencedHtmlDocument(entry.content) != null ||
-                    splitCardSegments(entry.content).any { it.first } ||
-                    entry.content.contains("<html", ignoreCase = true) ||
-                    entry.content.contains("<body", ignoreCase = true)
-                )
+): Boolean {
+    if (assistant.hasFrontendCardContent()) return true
+    var scanned = 0
+    for (book in lorebooks) {
+        for (entry in book.entries) {
+            if (scanned >= MAX_FRONTEND_SCAN_BOOK_ENTRIES) return false
+            scanned++
+            if (textHasFrontendCard(entry.content)) return true
         }
     }
-    if (!hasFrontend) return assistant
-    toaster.show(context.getString(R.string.huadeng_frontend_card_auto_switched), type = ToastType.Success)
-    return assistant.copy(frontendCardPreferred = true)
+    return false
 }
 
 // 助手是否含前端卡内容：导入时置位，渲染时兜底（旧助手不会被追溯置位）
@@ -1253,14 +1772,5 @@ fun Assistant.hasFrontendCardContent(): Boolean {
             message.parts.filterIsInstance<me.rerere.ai.ui.UIMessagePart.Text>().forEach { add(it.text) }
         }
     }
-    return texts.any { text ->
-        text.isNotBlank() && (
-            findFencedHtmlDocument(text) != null ||
-                splitCardSegments(text).any { it.first } ||
-                // 内容嗅探兜底：酒馆卡片就是靠这几个标签判定的
-                text.contains("<html", ignoreCase = true) ||
-                text.contains("<head", ignoreCase = true) ||
-                text.contains("<body", ignoreCase = true)
-            )
-    }
+    return texts.any(::textHasFrontendCard)
 }

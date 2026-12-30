@@ -5,11 +5,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -43,21 +45,27 @@ import kotlinx.coroutines.withContext
 import kotlin.uuid.Uuid
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Edit01
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.FolderAdd
+import me.rerere.hugeicons.stroke.Search01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.export.SillyTavernRegexImporter
 import me.rerere.rikkahub.data.model.AssistantRegex
 import me.rerere.rikkahub.data.model.RegexGroup
 import me.rerere.rikkahub.data.model.RegexGroupSource
+import me.rerere.rikkahub.data.model.RegexBinding
+import me.rerere.rikkahub.data.model.presetKey
+import me.rerere.rikkahub.data.st.regex.deleteRegexGroup
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
 import me.rerere.rikkahub.ui.components.ui.ItemAction
 import me.rerere.rikkahub.ui.components.ui.ItemActionMenu
+import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.pages.assistant.detail.AssistantRegexCard
 import me.rerere.rikkahub.ui.pages.assistant.detail.SectionAddButton
@@ -82,10 +90,13 @@ fun TavernRegexPage(vm: SettingVM = koinViewModel()) {
 
     val customFolderName = stringResource(R.string.tavern_regex_custom_folder)
     val unnamedFolder = stringResource(R.string.tavern_regex_unnamed_group)
+    val unnamedAssistant = stringResource(R.string.setting_memory_unnamed_assistant)
     val importedMsg = stringResource(R.string.assistant_page_regex_imported)
     val importFailedMsg = stringResource(R.string.assistant_page_regex_import_failed)
     val importErrorMsg = stringResource(R.string.export_import_failed)
 
+    var searchQuery by remember { mutableStateOf("") }
+    var hideEmptyCards by remember { mutableStateOf(true) }
     var expandedCards by remember { mutableStateOf(emptySet<Uuid>()) }
     var expandedRegexes by remember { mutableStateOf(emptySet<Uuid>()) }
     var collapsedGroups by remember { mutableStateOf(emptySet<Uuid>()) }
@@ -94,6 +105,34 @@ fun TavernRegexPage(vm: SettingVM = koinViewModel()) {
     var renameTarget by remember { mutableStateOf<RegexGroup?>(null) }
     var renameText by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<RegexGroup?>(null) }
+
+    val normalizedQuery = searchQuery.trim()
+    val filteredGroups = remember(settings.regexGroups, normalizedQuery, unnamedFolder) {
+        if (normalizedQuery.isBlank()) {
+            settings.regexGroups
+        } else {
+            settings.regexGroups.filter { group ->
+                group.name.ifBlank { unnamedFolder }.contains(normalizedQuery, ignoreCase = true) ||
+                    group.regexes.any { it.name.contains(normalizedQuery, ignoreCase = true) }
+            }
+        }
+    }
+    val searchedAssistants = remember(settings.assistants, normalizedQuery, unnamedAssistant) {
+        if (normalizedQuery.isBlank()) {
+            settings.assistants
+        } else {
+            settings.assistants.filter { card ->
+                card.name.ifBlank { unnamedAssistant }.contains(normalizedQuery, ignoreCase = true) ||
+                    card.regexes.any { it.name.contains(normalizedQuery, ignoreCase = true) }
+            }
+        }
+    }
+    val visibleAssistants = remember(searchedAssistants, hideEmptyCards) {
+        if (hideEmptyCards) searchedAssistants.filter { it.regexes.isNotEmpty() } else searchedAssistants
+    }
+    val hiddenEmptyCardCount = remember(searchedAssistants, hideEmptyCards) {
+        if (hideEmptyCards) searchedAssistants.count { it.regexes.isEmpty() } else 0
+    }
 
     // 首次进入时补一个可编辑的默认文件夹，用户手动删掉后不再回填
     LaunchedEffect(Unit) {
@@ -209,6 +248,43 @@ fun TavernRegexPage(vm: SettingVM = koinViewModel()) {
             contentPadding = contentPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            item("regexSearch") {
+                CardGroup(modifier = Modifier.padding(horizontal = 8.dp)) {
+                    formItem {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            placeholder = { Text("搜索文件夹、角色卡或正则名称") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = HugeIcons.Search01,
+                                    contentDescription = null,
+                                )
+                            },
+                            trailingIcon = if (searchQuery.isNotEmpty()) {
+                                {
+                                    IconButton(onClick = { searchQuery = "" }) {
+                                        Icon(
+                                            imageVector = HugeIcons.Cancel01,
+                                            contentDescription = null,
+                                        )
+                                    }
+                                }
+                            } else null,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    switchItem(
+                        checked = hideEmptyCards,
+                        onCheckedChange = { hideEmptyCards = it },
+                        headlineContent = { Text("隐藏 0 条正则的角色卡") },
+                        supportingContent = { Text("折叠暂无正则的角色卡，保持列表清爽紧凑") },
+                    )
+                }
+            }
+
             item("regexIntro") {
                 CardGroup(modifier = Modifier.padding(horizontal = 8.dp)) {
                     formItem {
@@ -224,20 +300,36 @@ fun TavernRegexPage(vm: SettingVM = koinViewModel()) {
             item("newGroup") {
                 CardGroup(modifier = Modifier.padding(horizontal = 8.dp)) {
                     item(
-                        onClick = { updateGroups { it + RegexGroup(source = RegexGroupSource.CUSTOM) } },
+                        onClick = {
+                            if (searchQuery.isNotBlank()) searchQuery = ""
+                            updateGroups { it + RegexGroup(source = RegexGroupSource.CUSTOM) }
+                        },
                         leadingContent = { CardGroupIcon(HugeIcons.FolderAdd) },
                         headlineContent = { Text(stringResource(R.string.tavern_regex_new_folder)) },
                     )
                 }
             }
 
-            items(settings.regexGroups, key = { it.id }) { group ->
-                val collapsed = group.id in collapsedGroups
+            items(filteredGroups, key = { it.id }) { group ->
+                val groupNameMatches = normalizedQuery.isBlank() ||
+                    group.name.ifBlank { unnamedFolder }.contains(normalizedQuery, ignoreCase = true)
+                val forceExpandedBySearch = normalizedQuery.isNotBlank() && !groupNameMatches
+                val collapsed = if (forceExpandedBySearch) {
+                    false
+                } else {
+                    group.id in collapsedGroups
+                }
+                val visibleGroupRegexes = remember(group.regexes, normalizedQuery, groupNameMatches) {
+                    if (groupNameMatches) group.regexes
+                    else group.regexes.filter { it.name.contains(normalizedQuery, ignoreCase = true) }
+                }
                 CardGroup(modifier = Modifier.padding(horizontal = 8.dp)) {
                     item(
                         onClick = {
-                            collapsedGroups =
-                                if (collapsed) collapsedGroups - group.id else collapsedGroups + group.id
+                            if (!forceExpandedBySearch) {
+                                collapsedGroups =
+                                    if (collapsed) collapsedGroups - group.id else collapsedGroups + group.id
+                            }
                         },
                         leadingContent = { CardGroupIcon(HugeIcons.Folder01) },
                         headlineContent = {
@@ -289,30 +381,46 @@ fun TavernRegexPage(vm: SettingVM = koinViewModel()) {
                         },
                     )
                     if (!collapsed) {
-                        group.regexes.forEachIndexed { index, regex ->
-                            formItem {
-                                AssistantRegexCard(
-                                    regex = regex,
-                                    regexes = group.regexes,
-                                    index = index,
-                                    shape = MaterialTheme.shapes.large,
-                                    expanded = regex.id in expandedRegexes,
-                                    onExpandedChange = { open ->
-                                        expandedRegexes =
-                                            if (open) expandedRegexes + regex.id else expandedRegexes - regex.id
+                        if (group.source == RegexGroupSource.PRESET) {
+                            for (binding in RegexBinding.entries) {
+                                val select = {
+                                    updateGroups { groups ->
+                                        groups.map { if (it.id == group.id) it.copy(binding = binding) else it }
+                                    }
+                                }
+                                item(
+                                    onClick = select,
+                                    headlineContent = {
+                                        Text(when (binding) {
+                                            RegexBinding.PRESET -> "跟随预设：${group.presetKey}"
+                                            RegexBinding.CONVERSATION -> "仅在会话绑定该预设时生效"
+                                            RegexBinding.GLOBAL -> "全局生效（所有助手和会话）"
+                                        })
                                     },
-                                    onUpdate = { newRegexes -> updateGroupRegexes(group.id, newRegexes) },
+                                    supportingContent = {
+                                        if (binding == RegexBinding.CONVERSATION) Text("需要开启会话提示词绑定，并在会话中选择对应模式或世界书。")
+                                    },
+                                    trailingContent = {
+                                        androidx.compose.material3.RadioButton(selected = group.binding == binding, onClick = null)
+                                    },
                                 )
                             }
                         }
                         formItem {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 SectionAddButton(
                                     onClick = {
-                                        updateGroupRegexes(group.id, group.regexes + AssistantRegex(id = Uuid.random()))
+                                        if (forceExpandedBySearch) searchQuery = ""
+                                        updateGroups { groups ->
+                                            groups.map { g ->
+                                                if (g.id == group.id) g.copy(regexes = g.regexes + AssistantRegex(id = Uuid.random()))
+                                                else g
+                                            }
+                                        }
                                     },
                                 )
                                 IconButton(
@@ -326,6 +434,60 @@ fun TavernRegexPage(vm: SettingVM = koinViewModel()) {
                                         contentDescription = stringResource(R.string.assistant_page_regex_import),
                                     )
                                 }
+                                Spacer(modifier = Modifier.weight(1f))
+                                if (visibleGroupRegexes.isNotEmpty()) {
+                                    val targetIds = visibleGroupRegexes.map { it.id }.toSet()
+                                    TextButton(
+                                        onClick = {
+                                            updateGroups { groups ->
+                                                groups.map { g ->
+                                                    if (g.id == group.id) {
+                                                        g.copy(regexes = g.regexes.map { r ->
+                                                            if (!forceExpandedBySearch || r.id in targetIds) r.copy(enabled = true) else r
+                                                        })
+                                                    } else g
+                                                }
+                                            }
+                                        },
+                                    ) {
+                                        Text(if (forceExpandedBySearch) "全开匹配" else "全开")
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            updateGroups { groups ->
+                                                groups.map { g ->
+                                                    if (g.id == group.id) {
+                                                        g.copy(regexes = g.regexes.map { r ->
+                                                            if (!forceExpandedBySearch || r.id in targetIds) r.copy(enabled = false) else r
+                                                        })
+                                                    } else g
+                                                }
+                                            }
+                                        },
+                                    ) {
+                                        Text(if (forceExpandedBySearch) "全关匹配" else "全关")
+                                    }
+                                }
+                            }
+                        }
+                        group.regexes.forEachIndexed { index, regex ->
+                            if (groupNameMatches || regex.name.contains(normalizedQuery, ignoreCase = true)) {
+                                formItem {
+                                    androidx.compose.runtime.key(regex.id) {
+                                        AssistantRegexCard(
+                                            regex = regex,
+                                            regexes = group.regexes,
+                                            index = index,
+                                            shape = MaterialTheme.shapes.large,
+                                            expanded = regex.id in expandedRegexes,
+                                            onExpandedChange = { open ->
+                                                expandedRegexes =
+                                                    if (open) expandedRegexes + regex.id else expandedRegexes - regex.id
+                                            },
+                                            onUpdate = { newRegexes -> updateGroupRegexes(group.id, newRegexes) },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -338,19 +500,44 @@ fun TavernRegexPage(vm: SettingVM = koinViewModel()) {
                         formItem { Text(stringResource(R.string.tavern_regex_empty)) }
                     }
                 }
+            } else if (normalizedQuery.isNotBlank() && filteredGroups.isEmpty() && visibleAssistants.isEmpty() && hiddenEmptyCardCount == 0) {
+                item("regexSearchNoMatch") {
+                    CardGroup(modifier = Modifier.padding(horizontal = 8.dp)) {
+                        formItem {
+                            Text(
+                                text = "未找到包含「$normalizedQuery」的文件夹、角色卡或正则规则",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             }
 
-            items(settings.assistants, key = { it.id }) { card ->
-                val expanded = card.id in expandedCards
+            items(visibleAssistants, key = { it.id }) { card ->
+                val cardNameMatches = normalizedQuery.isBlank() ||
+                    card.name.ifBlank { unnamedAssistant }.contains(normalizedQuery, ignoreCase = true)
+                val forceExpandedBySearch = normalizedQuery.isNotBlank() && !cardNameMatches
+                val expanded = if (forceExpandedBySearch) {
+                    true
+                } else {
+                    card.id in expandedCards
+                }
+                val visibleCardRegexes = remember(card.regexes, normalizedQuery, cardNameMatches) {
+                    if (cardNameMatches) card.regexes
+                    else card.regexes.filter { it.name.contains(normalizedQuery, ignoreCase = true) }
+                }
                 CardGroup(
                     modifier = Modifier.padding(horizontal = 8.dp),
                     title = {
-                        Text(card.name.ifBlank { stringResource(R.string.setting_memory_unnamed_assistant) })
+                        Text(card.name.ifBlank { unnamedAssistant })
                     },
                 ) {
                     item(
                         onClick = {
-                            expandedCards = if (expanded) expandedCards - card.id else expandedCards + card.id
+                            if (!forceExpandedBySearch) {
+                                expandedCards = if (expanded) expandedCards - card.id else expandedCards + card.id
+                            }
                         },
                         headlineContent = { Text(stringResource(R.string.assistant_page_regex_title)) },
                         supportingContent = {
@@ -383,30 +570,23 @@ fun TavernRegexPage(vm: SettingVM = koinViewModel()) {
                         },
                     )
                     if (expanded) {
-                        card.regexes.forEachIndexed { index, regex ->
-                            formItem {
-                                AssistantRegexCard(
-                                    regex = regex,
-                                    regexes = card.regexes,
-                                    index = index,
-                                    shape = MaterialTheme.shapes.large,
-                                    expanded = regex.id in expandedRegexes,
-                                    onExpandedChange = { open ->
-                                        expandedRegexes =
-                                            if (open) expandedRegexes + regex.id else expandedRegexes - regex.id
-                                    },
-                                    onUpdate = { newRegexes -> applyRegexes(card.id, newRegexes) },
-                                )
-                            }
-                        }
                         formItem {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 SectionAddButton(
                                     onClick = {
-                                        applyRegexes(card.id, card.regexes + AssistantRegex(id = Uuid.random()))
+                                        if (forceExpandedBySearch) searchQuery = ""
+                                        vm.updateSettings { current ->
+                                            current.copy(
+                                                assistants = current.assistants.map { a ->
+                                                    if (a.id == card.id) a.copy(regexes = a.regexes + AssistantRegex(id = Uuid.random()))
+                                                    else a
+                                                },
+                                            )
+                                        }
                                     },
                                 )
                                 IconButton(
@@ -420,8 +600,85 @@ fun TavernRegexPage(vm: SettingVM = koinViewModel()) {
                                         contentDescription = stringResource(R.string.assistant_page_regex_import),
                                     )
                                 }
+                                Spacer(modifier = Modifier.weight(1f))
+                                if (visibleCardRegexes.isNotEmpty()) {
+                                    val targetIds = visibleCardRegexes.map { it.id }.toSet()
+                                    TextButton(
+                                        onClick = {
+                                            vm.updateSettings { current ->
+                                                current.copy(
+                                                    assistants = current.assistants.map { a ->
+                                                        if (a.id == card.id) {
+                                                            a.copy(regexes = a.regexes.map { r ->
+                                                                if (!forceExpandedBySearch || r.id in targetIds) r.copy(enabled = true) else r
+                                                            })
+                                                        } else a
+                                                    },
+                                                )
+                                            }
+                                        },
+                                    ) {
+                                        Text(if (forceExpandedBySearch) "全开匹配" else "全开")
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            vm.updateSettings { current ->
+                                                current.copy(
+                                                    assistants = current.assistants.map { a ->
+                                                        if (a.id == card.id) {
+                                                            a.copy(regexes = a.regexes.map { r ->
+                                                                if (!forceExpandedBySearch || r.id in targetIds) r.copy(enabled = false) else r
+                                                            })
+                                                        } else a
+                                                    },
+                                                )
+                                            }
+                                        },
+                                    ) {
+                                        Text(if (forceExpandedBySearch) "全关匹配" else "全关")
+                                    }
+                                }
                             }
                         }
+                        card.regexes.forEachIndexed { index, regex ->
+                            if (cardNameMatches || regex.name.contains(normalizedQuery, ignoreCase = true)) {
+                                formItem {
+                                    androidx.compose.runtime.key(regex.id) {
+                                        AssistantRegexCard(
+                                            regex = regex,
+                                            regexes = card.regexes,
+                                            index = index,
+                                            shape = MaterialTheme.shapes.large,
+                                            expanded = regex.id in expandedRegexes,
+                                            onExpandedChange = { open ->
+                                                expandedRegexes =
+                                                    if (open) expandedRegexes + regex.id else expandedRegexes - regex.id
+                                            },
+                                            onUpdate = { newRegexes -> applyRegexes(card.id, newRegexes) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (hideEmptyCards && hiddenEmptyCardCount > 0) {
+                item("hiddenEmptyCardsHint") {
+                    CardGroup(
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    ) {
+                        item(
+                            onClick = { hideEmptyCards = false },
+                            headlineContent = {
+                                Text(
+                                    text = "已折叠 $hiddenEmptyCardCount 张暂无正则的角色卡 · 点击展开",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            },
+                        )
                     }
                 }
             }
@@ -446,7 +703,12 @@ fun TavernRegexPage(vm: SettingVM = koinViewModel()) {
                     onClick = {
                         val name = renameText.trim()
                         updateGroups { groups ->
-                            groups.map { if (it.id == target.id) it.copy(name = name) else it }
+                            groups.map {
+                                if (it.id == target.id) it.copy(
+                                    name = name,
+                                    presetGroup = if (it.source == RegexGroupSource.PRESET) it.presetKey else null,
+                                ) else it
+                            }
                         }
                         renameTarget = null
                     },
@@ -469,7 +731,7 @@ fun TavernRegexPage(vm: SettingVM = koinViewModel()) {
             confirmText = stringResource(R.string.delete),
             dismissText = stringResource(R.string.cancel),
             onConfirm = {
-                updateGroups { groups -> groups.filterNot { it.id == target.id } }
+                vm.updateSettings { current -> current.deleteRegexGroup(target.id) }
                 deleteTarget = null
             },
             onDismiss = { deleteTarget = null },

@@ -1,11 +1,13 @@
 package me.rerere.rikkahub.data.datastore
 
+import me.rerere.rikkahub.ui.theme.migrateGlassPreset
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkahub.data.model.matchesMaterialization
 import me.rerere.rikkahub.data.model.withMigratedLocalTools
 
 /** 读盘后和每次修改后都要过一遍，保证内存里的设置始终是规整的。 */
 internal fun Settings.normalized(): Settings =
-    withBuiltInDefaults().withoutInvalidReferences().withValuesInRange()
+    migrateGlassPreset().withBuiltInDefaults().withoutInvalidReferences().withValuesInRange()
         .let { it.copy(browserSettings = it.browserSettings.normalized()) }
 
 // 已下架的内置网关：id 命中清单，或 baseUrl 命中历史版本内置过的网关域名
@@ -57,42 +59,46 @@ internal fun Settings.withBuiltInDefaults(): Settings {
     )
 }
 
-// 去重并清理无效引用
+// 去重并清理无效引用。目标列表解码失败时无法断定引用失效，保留到该字段修复后再检查。
 internal fun Settings.withoutInvalidReferences(): Settings {
     val settings = this
     val validMcpServerIds = settings.mcpServers.map { it.id }.toSet()
     val validModeInjectionIds = settings.modeInjections.map { it.id }.toSet()
-    val validLorebookIds = settings.lorebooks.map { it.id }.toSet()
+    val lorebooks = settings.lorebooks.distinctBy { it.id }
+    val booksById = lorebooks.associateBy { it.id }
     val validQuickMessageIds = settings.quickMessages.map { it.id }.toSet()
     val validModelIds by lazy { settings.providers.flatMap { it.models }.mapTo(HashSet()) { it.id } }
     val asrProviders = settings.asrProviders.distinctBy { it.id }
     return settings.copy(
         // 选中助手被删后改选第一个，避免读 assistantId 的地方拿到失效 ID
         assistantId = settings.assistantId
-            .takeIf { id -> settings.assistants.any { it.id == id } }
+            .takeIf { id -> SettingsStore.ASSISTANTS.name in failedFields || settings.assistants.any { it.id == id } }
             ?: settings.assistants.firstOrNull()?.id
             ?: settings.assistantId,
         providers = settings.providers.distinctBy { it.id }.map { provider ->
             provider.copyProvider(models = provider.models.distinctBy { model -> model.id })
         },
         assistants = settings.assistants.distinctBy { it.id }.map { assistant ->
+            // 旧备份没有物化标记，在绑定仍可辨认时补齐，之后不随绑定变化清除。
+            val tav = assistant.tavernData
             assistant.copy(
+                tavernData = if (tav?.embeddedBook != null && !tav.embeddedBookMaterialized &&
+                    assistant.lorebookIds.any { id ->
+                        booksById[id]?.let { tav.embeddedBook.matchesMaterialization(it, settings.assistants) } == true
+                    }
+                ) tav.copy(embeddedBookMaterialized = true) else tav,
                 // 过滤掉不存在的 MCP 服务器 ID
-                mcpServers = assistant.mcpServers.filter { serverId ->
-                    serverId in validMcpServerIds
-                }.toSet(),
+                mcpServers = if (SettingsStore.MCP_SERVERS.name in failedFields) assistant.mcpServers
+                    else assistant.mcpServers.intersect(validMcpServerIds),
                 // 过滤掉不存在的模式注入 ID
-                modeInjectionIds = assistant.modeInjectionIds.filter { id ->
-                    id in validModeInjectionIds
-                }.toSet(),
+                modeInjectionIds = if (SettingsStore.MODE_INJECTIONS.name in failedFields) assistant.modeInjectionIds
+                    else assistant.modeInjectionIds.intersect(validModeInjectionIds),
                 // 过滤掉不存在的 Lorebook ID
-                lorebookIds = assistant.lorebookIds.filter { id ->
-                    id in validLorebookIds
-                }.toSet(),
+                lorebookIds = if (SettingsStore.LOREBOOKS.name in failedFields) assistant.lorebookIds
+                    else assistant.lorebookIds.intersect(booksById.keys),
                 // 过滤掉不存在的快捷消息 ID
-                quickMessageIds = assistant.quickMessageIds.filter { id ->
-                    id in validQuickMessageIds
-                }.toSet(),
+                quickMessageIds = if (SettingsStore.QUICK_MESSAGES.name in failedFields) assistant.quickMessageIds
+                    else assistant.quickMessageIds.intersect(validQuickMessageIds),
                 // 上下文滚动压缩入口已移除，无法再手动关闭，对所有助手统一停用
                 enableRollingContextCompression = false,
                 // 自动压缩已停用：宁可超出模型上限，也不在用户不知情时改写对话历史
@@ -104,18 +110,20 @@ internal fun Settings.withoutInvalidReferences(): Settings {
         ttsProviders = settings.ttsProviders.distinctBy { it.id },
         asrProviders = asrProviders,
         selectedASRProviderId = settings.selectedASRProviderId
-            ?.takeIf { id -> asrProviders.any { provider -> provider.id == id } }
+            ?.takeIf { id -> SettingsStore.ASR_PROVIDERS.name in failedFields || asrProviders.any { it.id == id } }
             ?: asrProviders.firstOrNull()?.id,
-        favoriteModels = settings.favoriteModels.filter { it in validModelIds }.distinct(),
+        favoriteModels = if (SettingsStore.PROVIDERS.name in failedFields) favoriteModels
+            else settings.favoriteModels.filter { it in validModelIds }.distinct(),
         modeInjections = settings.modeInjections.distinctBy { it.id },
-        lorebooks = settings.lorebooks.distinctBy { it.id },
+        lorebooks = lorebooks,
         quickMessages = settings.quickMessages.distinctBy { it.id },
     )
 }
 
 // 把取值收回合法范围，比如删掉搜索服务后选中的下标可能越界
 private fun Settings.withValuesInRange(): Settings = copy(
-    searchServiceSelected = searchServiceSelected.coerceIn(0, (searchServices.size - 1).coerceAtLeast(0)),
+    searchServiceSelected = if (SettingsStore.SEARCH_SERVICES.name in failedFields) searchServiceSelected
+        else searchServiceSelected.coerceIn(0, (searchServices.size - 1).coerceAtLeast(0)),
     defaultTTSPlaybackSpeed = defaultTTSPlaybackSpeed.coerceIn(0.5f, 2.0f),
     // 官方 world_info_budget 是百分比，盘上的旧值可能越界
     worldInfoBudget = worldInfoBudget.coerceIn(0, 100),

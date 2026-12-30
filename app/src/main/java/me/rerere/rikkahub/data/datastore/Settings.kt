@@ -28,6 +28,7 @@ import me.rerere.rikkahub.data.model.Persona
 import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.data.model.RegexGroup
+import me.rerere.rikkahub.data.model.RegexBinding
 import me.rerere.rikkahub.data.model.Tag
 import me.rerere.rikkahub.data.model.ThemeIconSet
 import me.rerere.rikkahub.data.model.ThemeMarkdownStyle
@@ -43,8 +44,8 @@ import kotlin.uuid.Uuid
 data class Settings(
     @Transient
     val init: Boolean = false,
-    val dynamicColor: Boolean = true,
-    val themeId: String = PresetThemes[0].id,
+    val dynamicColor: Boolean = false,
+    val themeId: String = me.rerere.rikkahub.ui.theme.LIQUID_GLASS_THEME_ID,
     val customThemes: List<CustomTheme> = emptyList(),
     val developerMode: Boolean = false,
     val displaySetting: DisplaySetting = DisplaySetting(),
@@ -139,13 +140,14 @@ data class Settings(
     // null = 尚未物化的新格式，继续兼容旧 authorNote + 全局参数
     val authorNoteEntries: List<AuthorNoteEntry>? = null,
     val groupChats: List<GroupChat> = emptyList(),   // 群聊列表
-    val macroGlobalVariables: Map<String, String> = emptyMap(),        // 宏引擎全局变量（跨对话持久）
-    val macroChatVariables: Map<String, Map<String, String>> = emptyMap(), // 宏引擎会话变量（conversationId → 变量）
+    // 旧版字符串变量：仅用于一次性迁移和兼容导出。运行时统一读写 TavernVariableStore。
+    val macroGlobalVariables: Map<String, String> = emptyMap(),
+    val macroChatVariables: Map<String, Map<String, String>> = emptyMap(),
     val webServerEnabled: Boolean = false,
     val webServerPort: Int = 8080,
     val webServerJwtEnabled: Boolean = false,
     val webServerAccessPassword: String = "",
-    val webServerLocalhostOnly: Boolean = false,
+    val webServerLocalhostOnly: Boolean = true,
     val backupReminderConfig: BackupReminderConfig = BackupReminderConfig(),
     val githubToken: String = "",
     val launchCount: Int = 0,
@@ -155,11 +157,17 @@ data class Settings(
     val proactiveMessageSetting: ProactiveMessageSetting = ProactiveMessageSetting(), // AI 主动发消息
     val securitySetting: SecuritySetting = SecuritySetting(),           // 安全设置（工具调用审批策略）
     val browserSettings: BrowserSettings = BrowserSettings(),           // AI 浏览器代理（可见的 WebView）
+    // 只标记本机未解码的字段。内存中的占位值不能用于写回或判定引用已失效。
+    @Transient internal val failedFields: Set<String> = emptySet(),
 ) {
     /** 所有全局正则：各分组按列表顺序拼接。派生视图，不单独持久化。 */
     val globalRegexes: List<AssistantRegex>
-        get() = regexGroups.filter { it.enabled }.flatMap { it.regexes } +
-            me.rerere.rikkahub.plugin.runtime.PluginRegexRegistry.regexes
+        get() = globalRegexesFor(null)
+
+    /** 酒馆的 global 分类不包含已绑定的预设，插件部分按当前角色筛选。 */
+    fun globalRegexesFor(assistantId: Uuid?): List<AssistantRegex> =
+        regexGroups.filter { it.enabled && it.binding == RegexBinding.GLOBAL }.flatMap { it.regexes } +
+            me.rerere.rikkahub.plugin.runtime.PluginRegexRegistry.regexesFor(assistantId)
 
     companion object {
         // 构造一个用于初始化的settings, 但它不能用于保存，防止使用初始值存储
@@ -324,6 +332,9 @@ enum class ChatFontFamily {
     @SerialName("default")
     DEFAULT,
 
+    @SerialName("system")
+    SYSTEM,
+
     @SerialName("serif")
     SERIF,
 
@@ -333,6 +344,9 @@ enum class ChatFontFamily {
     @SerialName("custom")
     CUSTOM,
 }
+
+@Serializable
+enum class GlassStylePreference { FROSTED, CLASSIC }
 
 @Serializable
 enum class BackgroundEffectType {
@@ -382,6 +396,22 @@ enum class DisplayMaterialMode {
     GLASS,
 }
 
+// 酒馆高分美化包融合布局预设：
+// ECHO = Moonlit Echoes 卡片头饰 + Charites 非对称（默认）
+// WHISPER = 极简书卷流（长文 RP 沉浸阅读）
+// RIPPLE = 错落对话气泡（日常闲聊/群聊）
+@Serializable
+enum class TavernLayoutStyle {
+    @SerialName("echo")
+    ECHO,
+
+    @SerialName("whisper")
+    WHISPER,
+
+    @SerialName("ripple")
+    RIPPLE,
+}
+
 @Serializable
 enum class ConversationSortOrder {
     @SerialName("update_time")
@@ -401,6 +431,7 @@ data class DisplaySetting(
     // 关掉时助手消息是平铺的，和用户消息在视觉上区分度低；开着更像
     // 常见的聊天软件，一眼能看出哪句是谁说的。对多数人是更好的默认。
     val showAssistantBubble: Boolean = true,
+    val splitAssistantBubble: Boolean = false,
     // 气泡不透明度 90%：全不透明时大段文字贴在一起有点闷，
     // 稍微透一点背景能在视觉上分层，同时完全不影响可读性。
     val bubbleOpacity: Float = 0.9f,
@@ -436,18 +467,41 @@ data class DisplaySetting(
     val sendOnEnter: Boolean = false,
     val enableAutoScroll: Boolean = true,
     val enableLatexRendering: Boolean = true,
-    val enableQuoteHighlight: Boolean = false,
-    val enableBlurEffect: Boolean = false,
-    val backgroundEffectType: BackgroundEffectType = BackgroundEffectType.BLUR,
+    val enableQuoteHighlight: Boolean = true,
+    val enableBlurEffect: Boolean = true,
+    val backgroundEffectType: BackgroundEffectType = BackgroundEffectType.GLASS,
     // 桌面图标主题：靠 activity-alias 启停切换，默认兔盔
     val appIcon: AppIcon = AppIcon.RABBIT,
     // 输入框模糊/玻璃的不透明度（0.1~1.0），太低会影响正文可读性
-    val inputEffectAlpha: Float = 0.3f,
-    // 界面材质模式（液态玻璃自由开关）
-    val materialMode: DisplayMaterialMode = DisplayMaterialMode.FOLLOW_THEME,
+    val inputEffectAlpha: Float = 0.22f,
+    // 界面材质模式（默认开启 iOS 26 液态玻璃）
+    val materialMode: DisplayMaterialMode = DisplayMaterialMode.GLASS,
     // 界面材质底色不透明度（0~95 百分比），数值越低越透
-    val interfaceSurfaceOpacity: Float = 82f,
+    val interfaceSurfaceOpacity: Float = 66f,
+    // iOS 26 液态玻璃光学参数（磨砂度、折射弯曲、镜面高光、边缘棱镜色散）
+    val glassStyle: GlassStylePreference = GlassStylePreference.FROSTED,
+    val glassFrost: Float = 0.42f,
+    val glassBend: Float = 0.88f,
+    val glassShine: Float = 0.96f,
+    val glassPrism: Boolean = true,
+    // 玻璃和普通材质分别记忆动态取色偏好，关闭时使用所选色板。
+    val liquidGlassFollowWallpaper: Boolean = false,
+    // 酒馆美化融合布局预设（ECHO 卡片头饰 / WHISPER 书卷流 / RIPPLE 错落气泡）
+    val tavernLayoutStyle: TavernLayoutStyle = TavernLayoutStyle.ECHO,
+    // Charites 剧场大头像（56dp 居中浮叠于卡片上沿，仅在首楼/角色切换时启用）
+    val theaterPortraitAvatar: Boolean = false,
+    // Visual Novel 视觉小说沉浸模式（上半屏留白展立绘，底部悬浮单张剧情卡）
+    val visualNovelMode: Boolean = false,
+    // 原生液态玻璃酒馆场景与状态栏（顶部时间地点胶囊 + 底部可折叠状态与心理抽屉，120Hz 原生渲染）
+    val enableNativeTavernHud: Boolean = true,
+    // 自动向酒馆角色卡对话（非 HTML/正则前端卡）注入轻量 <scene>/<status> 提示词协议；默认关闭避免污染普通对话
+    val autoInjectNativeTavernHudPrompt: Boolean = false,
+    // 最新楼层默认展开底部状态与心理抽屉（历史楼层自动折叠保持清爽）
+    val expandLatestTavernHud: Boolean = true,
+    // 自定义原生场景与状态栏提示词（留空则使用内置默认模板）
+    val nativeTavernHudCustomPrompt: String = "",
     val chatFontFamily: ChatFontFamily = ChatFontFamily.DEFAULT,
+    val applyChatFontToGlobalUi: Boolean = false,
     val chatCustomFontPath: String = "",
     val chatCustomFontName: String = "",
     val enableVolumeKeyScroll: Boolean = false,
@@ -474,7 +528,7 @@ data class DisplaySetting(
     // 气泡背景图上是否叠加原气泡颜色遮罩（关 = 纯图片）
     val bubbleImageOverlayEnabled: Boolean = false,
     // 气泡圆角半径（dp）
-    val bubbleCornerRadius: Float = 16f,
+    val bubbleCornerRadius: Float = 22f,
     // 气泡背景图的缩放方式（对齐酒馆 background-size）：
     // "cover" = 裁切铺满；"contain" / 空 = 等比完整显示。
     // 主题常写 width:100% + height:200px + cover
@@ -518,8 +572,8 @@ data class DisplaySetting(
     val hideMessageTimeButton: Boolean = false,
     // 一键隐藏整条功能栏，与上面各项互斥
     val hideAllMessageActionBar: Boolean = false,
-    // 头像改用圆形
-    val circleAvatar: Boolean = false,
+    // 头像改用圆形（贴合 iOS 26 视觉语言）
+    val circleAvatar: Boolean = true,
     // 一键添加符号：开启后输入框下方显示插入按钮
     val enableBracketButton: Boolean = false,
     val bracketButtonSymbol: String = "()",

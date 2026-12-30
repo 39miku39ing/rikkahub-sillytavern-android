@@ -1,5 +1,8 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <resources>
+  <string name="chat_history_incomplete">Einige Nachrichten konnten nicht geladen werden. Zum Schutz des Verlaufs ist das Speichern deaktiviert. Öffne den Chat erneut.</string>
+  <string name="browser_activity_label">KI-Browser</string>
+  <string name="python_native_page_limit">Diese Python-Erweiterung unterstützt keine Speicherseiten von 16 KB und ist auf diesem Gerät deaktiviert. Verwende die Standardbibliothek oder eine reine Python-Alternative.</string>
   <string name="assistant_extensions_page_empty_skills">Keine Skills verfügbar, installiere einen unter Erweiterungen</string>
   <string name="assistant_extensions_page_goto_extensions">Zu den Erweiterungen</string>
   <string name="assistant_extensions_page_goto_prompts">Zu den Prompts</string>
@@ -1749,4 +1752,40 @@
   <string name="history_page_selected_count">%1$d ausgewählt</string>
   <string name="history_page_exit_selection">Auswahl beenden</string>
   <string name="history_page_delete_selected_text">Die %1$d ausgewählten Unterhaltungen werden gelöscht. Dies kann nicht rückgängig gemacht werden.</string>
+  <string name="assistant_importer_charx_missing_card_json">Im Stammverzeichnis des Archivs fehlt die Datei card.json</string>
+  <string name="assistant_importer_charx_missing_card_json_manifest">Im Stammverzeichnis des Archivs fehlt die Datei card.json. Falls es sich um ein Archiv von Backyard AI (BYAF) handelt, wandle es zuerst in eine CHARX-Datei oder eine V3-Charakterkarte um.</string>
+  <string name="assistant_importer_import_tavern_charx">Tavern-Charakterkarte importieren (CHARX)</string>
+  <string name="assistant_importer_url_hint">URL der Charakterkarte einfügen (PNG, WebP, JSON oder CHARX)</string>
+  <string name="chat_page_open_failed">Diese Unterhaltung konnte nicht geladen werden.</string>
+  <string name="chat_page_compress_warning">Eine Zusammenfassung ersetzt ältere Nachrichten in dieser Unterhaltung. Ohne Sicherung kannst du diese Nachrichten nicht wiederherstellen.</string>
+  <string name="chat_page_compress_create_backup">Vor dem Komprimieren die gesamte Unterhaltung in einem eigenen Zweig sichern</string>
+  <string name="chat_page_compress_backup_title">Sicherung vor der Komprimierung</string>
+  <string name="chat_message_output_limit">Die Antwort hat das Ausgabelimit erreicht (%1$s).</string>
+  <string name="chat_message_context_limit">Die Unterhaltung hat das Kontextlimit erreicht (%1$s).</string>
+  <string name="chat_message_filtered">Der Anbieter hat diese Antwort gefiltert (%1$s).</string>
+  <string name="chat_message_incomplete">Die Antwort endete vorzeitig (%1$s).</string>
+  <string name="message_search_failed">Suche fehlgeschlagen. Versuche es mit einem anderen Suchbegriff oder erstelle den Nachrichtenindex neu.</string>
+  <string name="extension_content_disabled">Global deaktiviert</string>
+  <string name="extension_content_embedded">In die Charakterkarte eingebettet · Aktive Einträge: %1$d · Schreibgeschützt</string>
+  <string name="extension_content_character_book">Lorebook des Charakters</string>
+  <string name="plugin_empty_title">Keine Plugins installiert</string>
+  <string name="plugin_empty_hint">Wähle eine ZIP-Datei mit %1$s und dem Startskript aus. Eine JSON-Datei allein lässt sich nicht importieren.</string>
+  <string name="plugin_empty_import">Plugin aus ZIP-Datei importieren</string>
+  <string name="plugin_empty_directory">Installationsort: Gemeinsamer Speicher/%1$s/&lt;Plugin-ID&gt;/</string>
+  <string name="media_creation_invalid_output">Der Anbieter hat eine ungültige Mediendatei zurückgegeben.</string>
+  <string name="media_creation_page_rerun_title">Erneut generieren?</string>
+  <string name="media_creation_page_rerun_cost">Für den gesamten Stapel wird eine neue Anfrage gesendet. Der Anbieter kann dafür erneut Gebühren berechnen. Bereits gespeicherte Dateien bleiben in der vorherigen Version erhalten.</string>
+  <string name="setting_media_page_chat_image_hint">Diese Anbieter werden nur für die Medienerstellung verwendet. Das Standardmodell für die Bilderzeugung im Chat wählst du unter Einstellungen → Modelle &amp; Dienste → Modell → Modell zur Bilderzeugung.</string>
+  <string name="setting_model_page_image_model">Modell zur Bilderzeugung</string>
+  <string name="setting_model_page_image_model_desc">Standardmodell für die Bilderzeugung im Chat, im Paarbereich und auf Tavern-Karten. Die Medienerstellung richtest du separat unter Medien → Anbieter ein.</string>
+  <string name="local_tool_generate_image_desc">Erlaube dem Assistenten, Bilder im Chat zu erzeugen. Wähle das Standardmodell unter Einstellungen → Modelle &amp; Dienste → Modell → Modell zur Bilderzeugung. Für die Medienerstellung werden die Anbieter separat eingerichtet.</string>
+  <string name="onboarding_test">Speichern und Modellliste aktualisieren</string>
+  <string name="onboarding_custom_api_desc">Füge einen Anbieter hinzu. Wenn du während dieser Einrichtung denselben Namen und dieselbe URL erneut eingibst, wird der Eintrag aktualisiert. Bereits vorhandene Anbieter kannst du in den Einstellungen bearbeiten.</string>
+  <string name="theme_name_liquid_glass">Mattes Flüssigglas</string>
+  <string name="theme_name_classic_glass">Klassisches Flüssigglas</string>
+  <string name="theme_glass_frosted_detail">Sanfte Mattierung · Statisches Polarlicht</string>
+  <string name="theme_glass_classic_detail">Klare Lichtbrechung · Helle Kanten</string>
+  <string name="theme_palette_sky">Himmelblau</string>
+  <string name="glass_style_inactive">Der Stil ist gespeichert und wird angewendet, sobald du das Glasmaterial aktivierst.</string>
+  <string name="settings_load_failed">Die Einstellungen konnten nicht geladen werden. Prüfe den Speicherplatz und starte die App neu. Lösche keine App-Daten.</string>
 </resources>

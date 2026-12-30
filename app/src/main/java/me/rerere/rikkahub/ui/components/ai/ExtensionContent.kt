@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemColors
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.ListItemShapes
@@ -43,6 +44,7 @@ import me.rerere.rikkahub.data.skills.SkillMetadata
 import me.rerere.rikkahub.data.model.Lorebook
 import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.QuickMessage
+import me.rerere.rikkahub.data.model.TavernEmbeddedBook
 
 @Composable
 fun ModeInjectionsContent(
@@ -62,6 +64,7 @@ fun ModeInjectionsContent(
     ) { injection, shapes ->
         ExtensionListItem(
             title = injection.name.ifBlank { stringResource(R.string.extension_content_unnamed) },
+            globallyEnabled = injection.enabled,
             checked = selectedIds.contains(injection.id),
             onCheckedChange = { checked -> onToggle(injection.id, checked) },
             shapes = shapes,
@@ -79,16 +82,31 @@ fun LorebooksContent(
     contentPadding: PaddingValues = PaddingValues(0.dp),
     colors: ListItemColors = ListItemDefaults.segmentedColors(),
     onManage: (() -> Unit)? = null,
+    embeddedBook: TavernEmbeddedBook? = null,
 ) {
     ExtensionList(
         items = lorebooks,
+        header = embeddedBook?.let { book ->
+            @Composable {
+                ListItem(
+                    headlineContent = { Text(book.name.ifBlank { stringResource(R.string.extension_content_unnamed_lorebook) }) },
+                    supportingContent = {
+                        Text(stringResource(R.string.extension_content_embedded, book.entries.count { !it.disable }))
+                    },
+                )
+            }
+        },
         modifier = modifier,
         contentPadding = contentPadding,
         onManage = onManage,
     ) { lorebook, shapes ->
         ExtensionListItem(
             title = lorebook.name.ifBlank { stringResource(R.string.extension_content_unnamed_lorebook) },
-            description = lorebook.description,
+            globallyEnabled = lorebook.enabled,
+            description = if (lorebook.isCharacterBook) {
+                listOf(stringResource(R.string.extension_content_character_book), lorebook.description)
+                    .filter { it.isNotBlank() }.joinToString(" · ")
+            } else lorebook.description,
             checked = selectedIds.contains(lorebook.id),
             onCheckedChange = { checked -> onToggle(lorebook.id, checked) },
             shapes = shapes,
@@ -116,9 +134,9 @@ fun SkillsContent(
     ) { skill, shapes ->
         ExtensionListItem(
             title = skill.name,
-            description = skill.description,
-            checked = enabledSkills.contains(skill.name),
-            onCheckedChange = { checked -> onToggle(skill.name, checked) },
+            description = if (skill.publicKey != null) "/Rikkahub/skills · ${skill.description}" else skill.description,
+            checked = enabledSkills.contains(skill.enableKey),
+            onCheckedChange = { checked -> onToggle(skill.enableKey, checked) },
             shapes = shapes,
             colors = colors,
         )
@@ -162,6 +180,7 @@ private fun <T> ExtensionList(
     contentPadding: PaddingValues,
     onManage: (() -> Unit)?,
     key: ((T) -> Any)? = null,
+    header: (@Composable () -> Unit)? = null,
     itemContent: @Composable (item: T, shapes: ListItemShapes) -> Unit,
 ) {
     val itemKey: ((Int, T) -> Any)? = key?.let { keyOf -> { _, item -> keyOf(item) } }
@@ -170,6 +189,7 @@ private fun <T> ExtensionList(
         contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
     ) {
+        if (header != null) item { header() }
         itemsIndexed(items = items, key = itemKey) { index, item ->
             itemContent(item, ListItemDefaults.segmentedShapes(index = index, count = items.size))
         }
@@ -189,18 +209,26 @@ private fun ExtensionListItem(
     shapes: ListItemShapes,
     colors: ListItemColors,
     description: String = "",
+    globallyEnabled: Boolean = true,
     // 技能等的描述可能很长，完整内容在管理页看
     descriptionMaxLines: Int = 3,
 ) {
+    // 开关表示绑定关系。全局关闭时允许解除已有绑定，不能新增绑定。
+    val canToggle = globallyEnabled || checked
+    val detail = if (globallyEnabled) description else {
+        listOf(stringResource(R.string.extension_content_disabled), description)
+            .filter { it.isNotBlank() }.joinToString(" · ")
+    }
     SegmentedListItem(
+        enabled = canToggle,
         checked = checked,
         onCheckedChange = onCheckedChange,
         shapes = shapes,
         colors = colors,
-        supportingContent = if (description.isNotBlank()) {
+        supportingContent = if (detail.isNotBlank()) {
             {
                 Text(
-                    text = description,
+                    text = detail,
                     maxLines = descriptionMaxLines,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -208,7 +236,7 @@ private fun ExtensionListItem(
         } else null,
         trailingContent = {
             // 整行都能点击切换，开关只用来显示状态
-            Switch(checked = checked, onCheckedChange = null)
+            Switch(checked = checked, onCheckedChange = null, enabled = canToggle)
         },
     ) {
         Text(title)

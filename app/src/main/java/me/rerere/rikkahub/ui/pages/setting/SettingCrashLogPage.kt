@@ -1,7 +1,6 @@
 package me.rerere.rikkahub.ui.pages.setting
 
 import android.content.Context
-import android.content.Intent
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,7 +27,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,9 +37,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
+import me.rerere.rikkahub.utils.launchFileAction
+import me.rerere.rikkahub.utils.shareFile
 import java.io.File
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.CrashHandler
 import me.rerere.rikkahub.utils.l10n
 
@@ -71,11 +71,10 @@ fun SettingCrashLogPage(
                         }
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                ),
+                colors = CustomColors.topBarColors,
             )
         },
+        containerColor = CustomColors.topBarColors.containerColor,
     ) { innerPadding ->
         if (logs.isEmpty()) {
             Column(
@@ -181,15 +180,7 @@ private fun CrashLogDetailDialog(
 }
 
 private fun shareCrashLog(context: Context, file: File) {
-    runCatching {
-        val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, l10n("分享崩溃日志", "Share crash log")))
-    }
+    context.launchFileAction { context.shareFile(file, "text/plain", l10n("分享崩溃日志", "Share crash log")) }
 }
 
 // 文件名形如 java-1730000000000.log，还原成可读时间

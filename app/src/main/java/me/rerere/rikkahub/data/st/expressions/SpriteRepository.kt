@@ -6,8 +6,8 @@ import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.model.TavernAsset
+import me.rerere.rikkahub.ui.pages.assistant.detail.TavernCardAssetOffloader
 import java.io.File
-import java.util.Base64
 import kotlin.uuid.Uuid
 
 object SpriteRepository {
@@ -242,22 +242,10 @@ object SpriteRepository {
     }.getOrNull()
 
     fun decodeDataUri(uri: String): Pair<ByteArray, String?>? {
-        if (!uri.startsWith("data:", ignoreCase = true)) return null
-        val comma = uri.indexOf(',')
-        if (comma <= 0) return null
-        val meta = uri.substring(5, comma)
-        if (!meta.contains("base64", ignoreCase = true)) return null
-        val mime = meta.substringBefore(';').trim().lowercase()
-        val ext = when (mime) {
-            "image/png" -> "png"
-            "image/jpeg", "image/jpg" -> "jpg"
-            "image/webp" -> "webp"
-            "image/gif" -> "gif"
-            else -> null
-        }
-        val payload = uri.substring(comma + 1).filterNot { it.isWhitespace() }
-        val bytes = runCatching { Base64.getDecoder().decode(payload) }.getOrNull() ?: return null
-        if (bytes.isEmpty()) return null
-        return bytes to ext
+        // 旧卡可能仍内嵌大资源。先按导入时的上限分块解码，避免复制整段 Base64。
+        val decoded = TavernCardAssetOffloader.decodeBoundedDataUri(uri) ?: return null
+        // 解码器已校验头部长度；沿用旧卡声明的 MIME，未知格式由调用方回退到资产扩展名。
+        val mime = uri.substring(5, uri.indexOf(',')).substringBefore(';').trim()
+        return decoded.bytes to resolveExtension("", mime)
     }
 }

@@ -1,14 +1,19 @@
 package me.rerere.rikkahub.data.db.fts
 
-import android.util.Log
+import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.utils.replaceLoneSurrogates
 import java.time.Instant
+import kotlin.uuid.Uuid
 
 data class MessageSearchResult(
     val nodeId: String,
@@ -17,15 +22,60 @@ data class MessageSearchResult(
     val title: String,
     val updateAt: Instant,
     val snippet: String,
+    val rank: Double = 0.0,
 )
 
-enum class MessageSearchSort(val orderBy: String) {
-    RELEVANCE("rank, update_at DESC"),
-    NEWEST_FIRST("update_at DESC, rank"),
-    OLDEST_FIRST("update_at ASC, rank"),
+private const val RESULT_LIMIT = 50
+
+// 每词取前 N 条再合并，SQL 与合并时的排序（包括同分时的顺序）必须一致。FTS5 的 rank 越小越相关。
+enum class MessageSearchSort(order: String, comparator: Comparator<MessageSearchResult>) {
+    RELEVANCE("rank, updated DESC", compareBy<MessageSearchResult> { it.rank }.thenByDescending { it.updateAt }),
+    NEWEST_FIRST("updated DESC, rank", compareByDescending<MessageSearchResult> { it.updateAt }.thenBy { it.rank }),
+    OLDEST_FIRST("updated ASC, rank", compareBy<MessageSearchResult> { it.updateAt }.thenBy { it.rank });
+
+    val orderBy = "$order, conversation_id, message_id"
+    internal val ordering = comparator.thenBy { it.conversationId }.thenBy { it.messageId }
 }
 
-private const val TAG = "MessageFtsManager"
+internal suspend fun searchWithTokenFallback(
+    keyword: String,
+    sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
+    query: (String) -> List<MessageSearchResult>,
+): List<MessageSearchResult> {
+    if (keyword.isBlank()) return emptyList()
+    var failure: Exception? = null
+    var succeeded = false
+    suspend fun attempt(text: String): List<MessageSearchResult> {
+        currentCoroutineContext().ensureActive()
+        return try {
+            query(text).also { succeeded = true }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (failure == null) failure = e
+            emptyList()
+        }
+    }
+    // 分叉会话会沿用原消息 ID；同一条消息命中多个词时保留排序最靠前的片段。
+    val matches = mutableMapOf<Pair<String, String>, MessageSearchResult>()
+    suspend fun collect(text: String) {
+        for (hit in attempt(text)) {
+            val key = hit.conversationId to hit.messageId
+            val previous = matches[key]
+            if (previous == null || sort.ordering.compare(hit, previous) < 0) matches[key] = hit
+        }
+    }
+    collect(keyword)
+    if (matches.isEmpty()) {
+        val tokens = Regex("""\s+""").splitToSequence(keyword)
+            .filter { it != keyword && it.any(Char::isLetterOrDigit) }
+            .distinct().take(50)
+        for (token in tokens) collect(token)
+    }
+    if (!succeeded) throw checkNotNull(failure)
+    return matches.values.sortedWith(sort.ordering).take(RESULT_LIMIT)
+}
 
 class MessageFtsManager(private val database: AppDatabase) {
 
@@ -33,23 +83,42 @@ class MessageFtsManager(private val database: AppDatabase) {
 
     suspend fun indexConversation(conversation: Conversation) = withContext(Dispatchers.IO) {
         val conversationId = conversation.id.toString()
-        db.execSQL("DELETE FROM message_fts WHERE conversation_id = ?", arrayOf(conversationId))
-        conversation.messageNodes.forEach { node ->
-            node.messages.forEach { message ->
-                val text = message.extractFtsText()
-                if (text.isNotBlank()) {
-                    db.execSQL(
-                        "INSERT INTO message_fts(text, node_id, message_id, conversation_id, title, update_at) VALUES (?, ?, ?, ?, ?, ?)",
-                        arrayOf(
-                            text,
-                            node.id.toString(),
-                            message.id.toString(),
-                            conversationId,
-                            conversation.title,
-                            conversation.updateAt.toEpochMilli().toString(),
-                        )
-                    )
-                }
+        val database = db
+        database.beginTransactionNonExclusive()
+        try {
+            database.execSQL("DELETE FROM message_fts WHERE conversation_id = ?", arrayOf(conversationId))
+            conversation.messageNodes.forEach { node ->
+                ensureActive()
+                insertNode(database, conversation, node)
+            }
+            ensureActive()
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    /** Use the caller's Room transaction and connection; never dispatch a nested FTS write. */
+    internal fun replaceNodeInTransaction(db: SupportSQLiteDatabase, conversation: Conversation, node: MessageNode) {
+        check(db.inTransaction())
+        db.execSQL(
+            "DELETE FROM message_fts WHERE conversation_id = ? AND node_id = ?",
+            arrayOf(conversation.id.toString(), node.id.toString()),
+        )
+        insertNode(db, conversation, node)
+    }
+
+    private fun insertNode(db: SupportSQLiteDatabase, conversation: Conversation, node: MessageNode) {
+        node.messages.forEach { message ->
+            val text = message.extractFtsText()
+            if (text.isNotBlank()) {
+                db.execSQL(
+                    "INSERT INTO message_fts(text, node_id, message_id, conversation_id, title, update_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    arrayOf(
+                        text, node.id.toString(), message.id.toString(), conversation.id.toString(),
+                        conversation.title, conversation.updateAt.toEpochMilli().toString(),
+                    ),
+                )
             }
         }
     }
@@ -62,8 +131,8 @@ class MessageFtsManager(private val database: AppDatabase) {
         db.execSQL("DELETE FROM message_fts WHERE conversation_id = ?", arrayOf(conversationId))
     }
 
-    suspend fun deleteAll() = withContext(Dispatchers.IO) {
-        db.execSQL("DELETE FROM message_fts")
+    suspend fun deleteOrphans() = withContext(Dispatchers.IO) {
+        db.execSQL("DELETE FROM message_fts WHERE conversation_id NOT IN (SELECT id FROM conversationentity)")
     }
 
     suspend fun search(
@@ -72,28 +141,8 @@ class MessageFtsManager(private val database: AppDatabase) {
         // 只搜这些助手的对话，null 表示不限
         assistantIds: Collection<String>? = null,
     ): List<MessageSearchResult> = withContext(Dispatchers.IO) {
-        val results = queryOnce(keyword, sort, assistantIds)
-        if (results.isNotEmpty() || keyword.isBlank()) return@withContext results
-
-        // FTS5 隐式 AND：整句多关键词（如"最近 天气 情况"）会 0 命中。
-        // 兜底：按空白拆词逐个检索再合并（按相关度去重），应用内搜索与 conversation_search 都受益。
-        // 纯标点/符号 token 必须跳过：jieba 分不出词时 MATCH 空串会抛 SQLiteException
-        val tokens = keyword.split(Regex("\\s+"))
-            .map { it.trim() }
-            .filter { it.isNotBlank() && it != keyword && hasWordCharacter(it) }
-        if (tokens.size <= 1) return@withContext results
-        return@withContext runCatching {
-            tokens.flatMap { token -> queryOnce(token, sort, assistantIds) }
-                .distinctBy { it.messageId }
-                .take(50)
-        }.getOrElse { error ->
-            Log.w(TAG, "per-token FTS fallback failed", error)
-            results
-        }
+        searchWithTokenFallback(keyword, sort) { queryOnce(it, sort, assistantIds) }
     }
-
-    private fun hasWordCharacter(token: String): Boolean =
-        token.any { it.isLetterOrDigit() || it.code in 0x4E00..0x9FFF || it.code in 0x3040..0x30FF }
 
     private fun queryOnce(
         keyword: String,
@@ -113,29 +162,36 @@ class MessageFtsManager(private val database: AppDatabase) {
         } else {
             ""
         }
+        // 外部备份可能自带旧索引。在进入 CursorWindow 前限制展示字段，避免单行过大。
         val cursor = db.query(
             """
-            SELECT node_id, message_id, conversation_id, title, update_at,
-                   simple_snippet(message_fts, 0, '[', ']', '...', 30) AS snippet
+            SELECT substr(node_id, 1, 37), substr(message_id, 1, 37), substr(conversation_id, 1, 37),
+                   substr(title, 1, 512), CAST(update_at AS INTEGER) AS updated,
+                   substr(simple_snippet(message_fts, 0, '[', ']', '...', 30), 1, 10000) AS snippet, rank
             FROM message_fts
             WHERE text MATCH jieba_query(?)
             $assistantFilter
             ORDER BY ${sort.orderBy}
-            LIMIT 50
+            LIMIT $RESULT_LIMIT
             """.trimIndent(),
             arrayOf(keyword, *assistantIds.orEmpty().toTypedArray())
         )
-        Log.i(TAG, "search: $keyword")
         cursor.use {
             while (it.moveToNext()) {
+                val nodeId = it.getString(0) ?: continue
+                val messageId = it.getString(1) ?: continue
+                if (Uuid.parseOrNull(messageId) == null) continue
+                val conversationId = it.getString(2) ?: continue
+                if (Uuid.parseOrNull(nodeId) == null || Uuid.parseOrNull(conversationId) == null) continue
                 results.add(
                     MessageSearchResult(
-                        nodeId = it.getString(0),
-                        messageId = it.getString(1),
-                        conversationId = it.getString(2),
-                        title = it.getString(3),
+                        nodeId = nodeId,
+                        messageId = messageId,
+                        conversationId = conversationId,
+                        title = it.getString(3).orEmpty(),
                         updateAt = Instant.ofEpochMilli(it.getLong(4)),
-                        snippet = it.getString(5),
+                        snippet = it.getString(5).orEmpty(),
+                        rank = it.getDouble(6),
                     )
                 )
             }

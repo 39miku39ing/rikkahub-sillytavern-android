@@ -22,7 +22,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -59,6 +59,9 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.ui.components.ai.useCropLauncher
 import me.rerere.rikkahub.ui.hooks.rememberAvatarShape
+import me.rerere.rikkahub.ui.theme.LiquidGlassMediaBadge
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import org.koin.compose.koinInject
 
 @Composable
@@ -68,25 +71,47 @@ fun TextAvatar(
     loading: Boolean = false,
     color: Color = MaterialTheme.colorScheme.secondaryContainer
 ) {
-    Box(
-        modifier = modifier
-            .then(Modifier.size(32.dp))
-            .clip(shape = rememberAvatarShape(loading))
-            .background(color),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = text.take(1).uppercase(),
-            color = LocalContentColor.current,
-            maxLines = 1,
-            overflow = TextOverflow.Clip,
-            autoSize = TextAutoSize.StepBased(
-                minFontSize = 8.sp,
-                maxFontSize = 32.sp,
-                stepSize = 1.sp
-            ),
-            lineHeight = 0.8.em
-        )
+    val isGlass = LocalMaterialMode.current.isGlass
+    val shape = rememberAvatarShape(loading)
+    if (isGlass) {
+        LiquidGlassMediaBadge(
+            modifier = modifier.then(Modifier.size(32.dp)),
+            shape = shape,
+        ) {
+            Text(
+                text = text.take(1).uppercase(),
+                color = LocalContentColor.current,
+                maxLines = 1,
+                overflow = TextOverflow.Clip,
+                autoSize = TextAutoSize.StepBased(
+                    minFontSize = 8.sp,
+                    maxFontSize = 24.sp,
+                    stepSize = 1.sp
+                ),
+                lineHeight = 0.8.em
+            )
+        }
+    } else {
+        Box(
+            modifier = modifier
+                .then(Modifier.size(32.dp))
+                .clip(shape = shape)
+                .background(color),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = text.take(1).uppercase(),
+                color = LocalContentColor.current,
+                maxLines = 1,
+                overflow = TextOverflow.Clip,
+                autoSize = TextAutoSize.StepBased(
+                    minFontSize = 8.sp,
+                    maxFontSize = 32.sp,
+                    stepSize = 1.sp
+                ),
+                lineHeight = 0.8.em
+            )
+        }
     }
 }
 
@@ -275,7 +300,7 @@ fun UIAvatar(
     }
 
     if (showEmojiPicker) {
-        ModalBottomSheet(
+        LiquidGlassModalBottomSheet(
             onDismissRequest = {
                 showEmojiPicker = false
             },

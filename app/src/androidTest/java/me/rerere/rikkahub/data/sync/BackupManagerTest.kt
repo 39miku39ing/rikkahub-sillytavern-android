@@ -57,6 +57,14 @@ class BackupManagerTest {
     }
 
     @Test fun oldArchiveIgnoresShmAndLeavesLiveDatabaseUntouchedUntilStartup() = runBlocking {
+        restoreWalOnlyCommit("rikka_hub-wal", "rikka_hub-shm")
+    }
+
+    @Test fun databaseExtensionWalRestoresCommitMissingFromMainFile() = runBlocking {
+        restoreWalOnlyCommit("rikka_hub.db-wal", "rikka_hub.db-shm")
+    }
+
+    private suspend fun restoreWalOnlyCommit(wal: String, shm: String) {
         val source = File(directory, "source")
         val archive = File(directory, "legacy.zip")
         withRoom(source) { room ->
@@ -67,8 +75,10 @@ class BackupManagerTest {
             db.execSQL("INSERT INTO backup_probe VALUES ('archived')")
             ZipOutputStream(archive.outputStream()).use { zip ->
                 addFile(zip, DatabaseBackup.ARCHIVE_DATABASE, source)
-                addFile(zip, DatabaseBackup.WAL, File(source.path + "-wal"))
-                zip.putNextEntry(ZipEntry(DatabaseBackup.SHM))
+                val sidecar = File(source.path + "-wal")
+                assertTrue(sidecar.length() > 0)
+                addFile(zip, wal, sidecar)
+                zip.putNextEntry(ZipEntry(shm))
                 zip.write("deliberately invalid SHM".toByteArray())
                 zip.closeEntry()
             }
@@ -83,7 +93,64 @@ class BackupManagerTest {
         BackupManager.applyPendingRestore(context, JsonInstant)
         liveDatabase = AppDatabaseFactory.create(context)
         assertEquals("archived", probe(liveDatabase))
-        ZipFile(archive).use { assertTrue(it.getEntry(DatabaseBackup.SHM) != null) }
+        ZipFile(archive).use { assertTrue(it.getEntry(shm) != null) }
+    }
+
+    @Test fun competingWalNamesAreRejectedBeforePublicationInEitherOrder() = runBlocking {
+        val snapshot = File(directory, "snapshot")
+        DatabaseBackup.createSnapshot(liveDatabase.openHelper.writableDatabase, snapshot)
+        val names = listOf("rikka_hub-wal", "rikka_hub.db-wal")
+        for (order in listOf(names, names.reversed())) {
+            val archive = File(directory, "dual.zip")
+            ZipOutputStream(archive.outputStream()).use { zip ->
+                addFile(zip, DatabaseBackup.ARCHIVE_DATABASE, snapshot)
+                for (name in order) {
+                    zip.putNextEntry(ZipEntry(name))
+                    zip.closeEntry()
+                }
+            }
+            val failure = runCatching {
+                manager.stageRestore(archive, includeDatabase = true, includeFiles = false)
+            }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException && failure.message.orEmpty().contains("WAL"))
+            assertFalse(File(context.noBackupFilesDir, "backup-restore/pending").exists())
+            assertEquals("live", probe(liveDatabase))
+        }
+    }
+
+    @Test fun settingsOnlyBackupRequiresRecognizedDataBeforePublication() = runBlocking {
+        val archive = File(directory, "settings.zip")
+        val pending = File(context.noBackupFilesDir, "backup-restore/pending")
+        suspend fun stage(value: String) {
+            ZipOutputStream(archive.outputStream()).use { zip ->
+                zip.putNextEntry(ZipEntry("settings.json"))
+                zip.write(value.toByteArray())
+                zip.closeEntry()
+            }
+            manager.stageRestore(archive, includeDatabase = false, includeFiles = false)
+        }
+        for (value in listOf("{}", """{"settingsVersion":6}""", """{"launchCount":7,"init":false,"unknown":true}""")) {
+            val failure = runCatching { stage(value) }.exceptionOrNull()
+            assertTrue(value, failure is IllegalArgumentException)
+            assertFalse(value, pending.exists())
+        }
+        stage("""{"themeId":"legacy"}""")
+        val fields = JsonInstant.parseToJsonElement(pending.resolve("settings.json").readText()).jsonObject
+        assertEquals("legacy", fields["themeId"]?.jsonPrimitive?.content)
+    }
+
+    @Test fun nestedCharacterAssetsRoundTripWithoutDatabase() = runBlocking {
+        val paths = listOf("sprites/assistant/happy.png", "charx_assets/assistant/backgrounds/night.webp", "workspaces/project/src/笔记.txt")
+        for (path in paths) {
+            val file = File(context.filesDir, path)
+            file.parentFile!!.mkdirs()
+            file.writeText(path)
+        }
+        val archive = manager.createBackup(includeDatabase = false, includeFiles = true)
+        for (path in paths) assertTrue(File(context.filesDir, path).delete())
+        manager.stageRestore(archive, includeDatabase = false, includeFiles = true)
+        assertTrue(isolatedRestore().apply { /* Do not install settings into the test app. */ })
+        for (path in paths) assertEquals(path, File(context.filesDir, path).readText())
     }
 
     @Test fun newArchiveContainsStandaloneDatabaseAndNoWalOrShm() = runBlocking {
@@ -109,6 +176,50 @@ class BackupManagerTest {
         assertEquals(archived, launchCountOf(staged))
     }
 
+    @Test fun nativeSettingsBackupCarriesVariablesWithoutAttachmentsAndRejectsMissingOrDamagedCopies() = runBlocking {
+        val archive = manager.createBackup(includeDatabase = false, includeFiles = false)
+        val (settings, variables) = ZipFile(archive).use { zip ->
+            zip.getInputStream(zip.getEntry("settings.json")).readBytes() to
+                zip.getInputStream(zip.getEntry("st_runtime/vars.json")).readBytes()
+        }
+        val live = context.filesDir.resolve("st_runtime/vars.json")
+        live.parentFile!!.mkdirs()
+        live.writeText("previous device")
+        val pending = context.noBackupFilesDir.resolve("backup-restore/pending")
+        for (replacement in listOf(null, variables + ' '.code.toByte())) {
+            val damaged = directory.resolve("damaged.zip")
+            ZipOutputStream(damaged.outputStream()).use { zip ->
+                zip.putNextEntry(ZipEntry("settings.json"))
+                zip.write(settings)
+                zip.closeEntry()
+                if (replacement != null) {
+                    zip.putNextEntry(ZipEntry("st_runtime/vars.json"))
+                    zip.write(replacement)
+                    zip.closeEntry()
+                }
+            }
+            val failure = runCatching {
+                manager.stageRestore(damaged, includeDatabase = false, includeFiles = false)
+            }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException)
+            assertFalse(pending.exists())
+            assertEquals("previous device", live.readText())
+        }
+        manager.stageRestore(archive, includeDatabase = false, includeFiles = false)
+        assertEquals("previous device", live.readText())
+        assertTrue(isolatedRestore().apply { /* Do not install settings into the test app. */ })
+        assertTrue(variables.contentEquals(live.readBytes()))
+    }
+
+    @Test fun upstreamCompatibleBackupExcludesLocalVariableState() = runBlocking {
+        val archive = manager.createBackup(includeDatabase = false, includeFiles = false, upstreamCompatible = true)
+        ZipFile(archive).use { zip ->
+            assertEquals(null, zip.getEntry("st_runtime/vars.json"))
+            val settings = zip.getInputStream(zip.getEntry("settings.json")).readBytes().decodeToString()
+            assertFalse(TavernVariableBackup.DIGEST_KEY in JsonInstant.parseToJsonElement(settings).jsonObject)
+        }
+    }
+
     @Test fun archiveWithoutLaunchCountRestoresItAsZero() = runBlocking {
         val current = manager.createBackup(includeDatabase = false, includeFiles = false)
         val settingsJson = ZipFile(current).use { zip ->
@@ -117,7 +228,8 @@ class BackupManagerTest {
         val archive = File(directory, "no-launch-count.zip")
         ZipOutputStream(archive.outputStream()).use { zip ->
             zip.putNextEntry(ZipEntry("settings.json"))
-            zip.write(JsonObject(JsonInstant.parseToJsonElement(settingsJson).jsonObject - "launchCount").toString().toByteArray())
+            val legacy = JsonInstant.parseToJsonElement(settingsJson).jsonObject - "launchCount" - TavernVariableBackup.DIGEST_KEY
+            zip.write(JsonObject(legacy).toString().toByteArray())
             zip.closeEntry()
         }
         manager.stageRestore(archive, includeDatabase = false, includeFiles = false)
@@ -144,9 +256,7 @@ class BackupManagerTest {
         session.deleteRecursively()
         manager.stageRestore(archive, includeDatabase = false, includeFiles = true)
         assertFalse(session.exists())
-        // Applying the staged settings would write to the real settings store of the app under test.
-        assertTrue(File(context.noBackupFilesDir, "backup-restore/pending/settings.json").delete())
-        assertTrue(BackupManager.applyPendingRestore(context, JsonInstant))
+        assertTrue(isolatedRestore().apply { /* Do not install settings into the test app. */ })
         assertEquals("image", File(session, "record/out_0.png").readText())
         assertEquals("asset", File(session, "draft/asset.jpg").readText())
         assertFalse(File(session, "record/out_1.mp4.part").exists())
@@ -169,6 +279,12 @@ class BackupManagerTest {
         assertFalse(File(context.noBackupFilesDir, "backup-restore/pending").exists())
         assertEquals("live", probe(liveDatabase))
     }
+
+    private fun isolatedRestore() = PendingRestore(
+        root = File(context.noBackupFilesDir, "backup-restore"),
+        databaseFile = context.getDatabasePath("rikka_hub"),
+        filesDir = context.filesDir,
+    )
 
     private fun probe(database: AppDatabase): String = database.openHelper.readableDatabase
         .query("SELECT text FROM backup_probe").use { check(it.moveToFirst()); it.getString(0) }

@@ -13,6 +13,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import me.rerere.rikkahub.ui.theme.LiquidGlassSymbol
 
 /**
  * 主题图标：优先使用酒馆主题里为该按钮指定的图片，否则回退到内置矢量图标。
@@ -36,9 +37,9 @@ fun ThemedIcon(
     tint: Color? = null,
     scale: Float? = null,
     baseSize: Dp = 20.dp,
+    tintProvider: (() -> Color)? = null,
 ) {
     val size = scale?.let { baseSize * it } ?: baseSize
-    val iconTint = tint ?: LocalContentColor.current
 
     if (!imageUrl.isNullOrBlank()) {
         AsyncImage(
@@ -47,12 +48,25 @@ fun ThemedIcon(
             contentScale = ContentScale.Fit,
             modifier = modifier.size(size),
         )
-    } else {
+    } else if (tintProvider != null) {
         Box(
             modifier = modifier.size(size),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
+            LiquidGlassSymbol(
+                imageVector = imageVector,
+                contentDescription = contentDescription,
+                tintProvider = tintProvider,
+                modifier = Modifier.size(size),
+            )
+        }
+    } else {
+        val iconTint = tint ?: LocalContentColor.current
+        Box(
+            modifier = modifier.size(size),
+            contentAlignment = Alignment.Center,
+        ) {
+            LiquidGlassSymbol(
                 imageVector = imageVector,
                 contentDescription = contentDescription,
                 tint = iconTint,

@@ -1,6 +1,9 @@
 package me.rerere.rikkahub.data.repository
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withLock
 import me.rerere.rikkahub.data.db.entity.MemoryFileEntity
 import me.rerere.rikkahub.data.model.MemoryFile
 import me.rerere.rikkahub.data.model.groupByDirectory
@@ -13,6 +16,19 @@ class MemoryRepositoryTest {
     private val dao = FakeMemoryDAO()
     private val repository = MemoryRepository(dao)
     private val assistant = "assistant"
+
+    @Test fun allInstancesAndBulkOperationsShareTheImportLock() = runBlocking {
+        val other = MemoryRepository(dao)
+        val jobs = MemoryRepository.writeLock.withLock {
+            listOf(
+                launch(start = CoroutineStart.UNDISPATCHED) { repository.writeFile(assistant, "/a.md", "a") },
+                launch(start = CoroutineStart.UNDISPATCHED) { other.deleteFile(assistant, "/a.md") },
+                launch(start = CoroutineStart.UNDISPATCHED) { other.copyFiles(assistant, "copy") },
+                launch(start = CoroutineStart.UNDISPATCHED) { repository.deleteFilesOfAssistant(assistant) },
+            ).also { waiting -> assertTrue(waiting.all { it.isActive }) }
+        }
+        jobs.forEach { it.join() }
+    }
 
     private suspend fun create(path: String, content: String): MemoryFile {
         val result = repository.writeFile(assistant, path, content, MemoryRepository.NEW_FILE_VERSION)

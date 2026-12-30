@@ -44,7 +44,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.DropdownMenu
@@ -56,7 +55,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
@@ -129,6 +127,10 @@ import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.pages.setting.components.label
 import me.rerere.rikkahub.ui.pages.setting.components.typeName
+import me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.iosLiquidGlass
+import me.rerere.rikkahub.ui.theme.isGlass
 import java.io.File
 import kotlin.uuid.Uuid
 
@@ -184,7 +186,7 @@ internal fun MediaCreationComposer(
     val showAddButton = capabilities != null && capabilities.acceptsAssets && !hasFrameSlots
 
     // 和聊天页的输入框一样，是一个悬浮在页面底部的圆角容器
-    Surface(
+    MediaBottomSurface(
         modifier = modifier
             .windowInsetsPadding(
                 WindowInsets.ime.union(WindowInsets.navigationBars).only(WindowInsetsSides.Bottom)
@@ -192,9 +194,6 @@ internal fun MediaCreationComposer(
             .padding(horizontal = 8.dp)
             .padding(bottom = 8.dp)
             .fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = MaterialTheme.shapes.largeIncreased,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -649,7 +648,9 @@ private fun EmptyAssetTile(label: String, onClick: () -> Unit) {
         onClick = onClick,
         modifier = Modifier.size(AssetTileSize),
         shape = AssetTileShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        color = MaterialTheme.colorScheme.surfaceContainerHighest.let {
+            if (LocalMaterialMode.current.isGlass) it.copy(alpha = 0.36f) else it
+        },
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
         Column(
@@ -1200,6 +1201,20 @@ private fun ToggleParam(
 }
 
 @Composable
+internal fun MediaBottomSurface(modifier: Modifier, content: @Composable () -> Unit) {
+    val glass = LocalMaterialMode.current.isGlass
+    val shape = MaterialTheme.shapes.largeIncreased
+    val rounded = shape as? RoundedCornerShape ?: RoundedCornerShape(20.dp)
+    Surface(
+        modifier = if (glass) modifier.iosLiquidGlass(shape = rounded) else modifier,
+        color = if (glass) Color.Transparent else MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = if (glass) rounded else shape,
+        border = if (glass) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        content = content,
+    )
+}
+
+@Composable
 private fun ComposerSheet(
     onDismiss: () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
@@ -1208,10 +1223,9 @@ private fun ComposerSheet(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
     )
-    ModalBottomSheet(
+    LiquidGlassModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        dragHandle = { BottomSheetDefaults.DragHandle() },
     ) {
         Column(
             modifier = Modifier

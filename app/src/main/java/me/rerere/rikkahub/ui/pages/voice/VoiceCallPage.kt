@@ -99,9 +99,9 @@ fun VoiceCallPage(
     val conversationKey = conversationId.toString()
 
     val activeConversationId by VoiceCallService.activeConversationId
-        .collectAsStateWithLifecycle(initialValue = VoiceCallService.activeConversationId.value)
+        .collectAsStateWithLifecycle()
     val activeSurface by VoiceCallService.activeCallSurface
-        .collectAsStateWithLifecycle(initialValue = VoiceCallService.activeCallSurface.value)
+        .collectAsStateWithLifecycle()
     val isActiveVoiceCall = activeConversationId == conversationKey && activeSurface == VoiceCallSurface.Voice
     val anotherCallActive = activeConversationId != null && !isActiveVoiceCall
 
@@ -181,7 +181,7 @@ fun VoiceCallPage(
         label = "voiceCallAccent",
     )
 
-    BackHandler { onBack() }
+    BackHandler(enabled = me.rerere.rikkahub.ui.theme.LocalSceneTopActive.current) { onBack() }
 
     Box(
         modifier = Modifier

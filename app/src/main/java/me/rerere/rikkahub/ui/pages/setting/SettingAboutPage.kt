@@ -45,6 +45,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -81,6 +82,7 @@ import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.SoundEffectPlayer
+import me.rerere.rikkahub.utils.l10n
 import me.rerere.rikkahub.utils.openUrl
 import me.rerere.rikkahub.utils.plus
 import me.rerere.ui.easteregg.EmojiBurstHost
@@ -94,6 +96,7 @@ private const val UPSTREAM_REPO_URL = "https://github.com/rikkahub/rikkahub"
 fun SettingAboutPage() {
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val context = LocalContext.current
+    val resources = LocalResources.current
     val navController = LocalNavController.current
     val soundOptions = remember { listOf(R.raw.bingbingbing, R.raw.gangguan) }
     val soundEffectPlayer = remember(context) { SoundEffectPlayer(context) }
@@ -219,6 +222,7 @@ fun SettingAboutPage() {
                 }
 
                 item {
+                    val build = AboutBuildInfo(BuildConfig.BUILD_TYPE, context.packageName)
                     val containerColor = MaterialTheme.colorScheme.primaryContainer
                     val contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                     CardGroup {
@@ -232,6 +236,25 @@ fun SettingAboutPage() {
                                 Text(stringResource(R.string.about_page_custom_build, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE))
                             },
                             headlineContent = { Text(stringResource(R.string.about_page_version)) },
+                        )
+                        item(
+                            leadingContent = { CardGroupIcon(HugeIcons.Package, containerColor = containerColor, contentColor = contentColor) },
+                            headlineContent = {
+                                Text(if (build.isGlassBuild) l10n("华灯玻璃版", "Huadeng Liquid Glass") else l10n("构建信息", "Build information"))
+                            },
+                            supportingContent = {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(build.details)
+                                    if (build.isGlassBuild) {
+                                        Text(
+                                            l10n(
+                                                "debug 和 glassRelease 包名相同，无法共存。签名一致且 versionCode 不降低时，可相互覆盖安装，保留应用数据。",
+                                                "debug and glassRelease share a package name and cannot coexist. Either can replace the other and keep app data if signatures match and versionCode does not decrease.",
+                                            )
+                                        )
+                                    }
+                                }
+                            },
                         )
                         item(
                             leadingContent = { CardGroupIcon(HugeIcons.SmartPhone01, containerColor = containerColor, contentColor = contentColor) },
@@ -294,14 +317,14 @@ fun SettingAboutPage() {
                         )
                         item(
                             onClick = {
-                                val shareText = context.getString(R.string.setting_page_share_text)
+                                val shareText = resources.getString(R.string.setting_page_share_text)
                                 val intent = Intent(Intent.ACTION_SEND)
                                 intent.type = "text/plain"
                                 intent.putExtra(Intent.EXTRA_TEXT, shareText)
                                 try {
-                                    context.startActivity(Intent.createChooser(intent, context.getString(R.string.setting_page_share)))
+                                    context.startActivity(Intent.createChooser(intent, resources.getString(R.string.setting_page_share)))
                                 } catch (e: ActivityNotFoundException) {
-                                    Toast.makeText(context, context.getString(R.string.setting_page_no_share_app), Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, resources.getString(R.string.setting_page_no_share_app), Toast.LENGTH_SHORT).show()
                                 }
                             },
                             leadingContent = { CardGroupIcon(HugeIcons.Share04, containerColor = containerColor, contentColor = contentColor) },

@@ -2,8 +2,10 @@ package me.rerere.rikkahub.data.ai.transformers
 
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.skills.SkillFrontmatterParser
 import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.data.skills.SkillMetadata
+import me.rerere.rikkahub.data.skills.readContent
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 
@@ -40,7 +42,7 @@ object SkillAutoTriggerTransformer : InputMessageTransformer, KoinComponent {
         if (enabledNames.isEmpty()) return messages
 
         val allSkills = skillManager.listSkills()
-        val enabledSkills = allSkills.filter { it.name in enabledNames }
+        val enabledSkills = allSkills.filter { it.publicKey == null && it.name in enabledNames }
         if (enabledSkills.isEmpty()) return messages
 
         val turnKey = "${ctx.assistant.id}:${ctx.conversationId ?: "no-conversation"}"
@@ -91,12 +93,18 @@ object SkillAutoTriggerTransformer : InputMessageTransformer, KoinComponent {
             return messages
         }
 
+        // 冻结结果不能在技能被删除后按名称回退到公共目录。
+        fun readMatchedBody(skill: SkillMetadata): String? {
+            if (enabledSkills.none { it.skillDir == skill.skillDir && it.name == skill.name }) return null
+            return skill.readContent()?.let(SkillFrontmatterParser::extractBody)
+        }
+
         // 构建注入
         val result = mutableListOf<UIMessage>()
 
         // Before system
         beforeSystem.forEach { skill ->
-            val body = skillManager.readSkillBody(skill.name) ?: return@forEach
+            val body = readMatchedBody(skill) ?: return@forEach
             result.add(UIMessage.system("[Skill: ${skill.name}]\n$body"))
         }
 
@@ -107,7 +115,7 @@ object SkillAutoTriggerTransformer : InputMessageTransformer, KoinComponent {
 
         // After system
         afterSystem.forEach { skill ->
-            val body = skillManager.readSkillBody(skill.name) ?: return@forEach
+            val body = readMatchedBody(skill) ?: return@forEach
             result.add(UIMessage.system("[Skill: ${skill.name}]\n$body"))
         }
 
@@ -123,7 +131,7 @@ object SkillAutoTriggerTransformer : InputMessageTransformer, KoinComponent {
             val anchoredIdx = anchorId?.let { id -> result.indexOfFirst { it.id.toString() == id } }
             var insertIdx = (anchoredIdx?.takeIf { it >= 0 } ?: (result.size - 1)).coerceAtLeast(0)
             inChat.forEach { skill ->
-                val body = skillManager.readSkillBody(skill.name) ?: return@forEach
+                val body = readMatchedBody(skill) ?: return@forEach
                 result.add(insertIdx, UIMessage.user("[Skill: ${skill.name}]\n$body"))
                 insertIdx++
             }

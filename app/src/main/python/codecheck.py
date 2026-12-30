@@ -500,12 +500,14 @@ def check_structured(code, language, filename='<code>'):
             try:
                 from lxml import etree
             except ImportError:
-                return None
+                # Large-page devices cannot load the bundled libxml2.
+                from xml.etree import ElementTree as etree
             try:
                 etree.fromstring(code.encode('utf-8') if isinstance(code, str) else code)
-            except etree.XMLSyntaxError as e:
-                line = getattr(e, 'lineno', 0) or 0
-                col = getattr(e, 'offset', 0) or 0
+            except etree.ParseError as e:
+                pos = getattr(e, 'position', None)
+                line = getattr(e, 'lineno', 0) or (pos[0] if pos else 0)
+                col = getattr(e, 'offset', 0) or (pos[1] if pos else 0)
                 # lxml 的 message 很长，取第一行
                 msg = str(e).split('\n')[0][:200]
                 return {

@@ -44,6 +44,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
+import me.rerere.rikkahub.ui.components.richtext.HAZE_Z_MESSAGE
+import me.rerere.rikkahub.ui.components.richtext.TrackUnsafeHazeHost
+import me.rerere.rikkahub.ui.components.richtext.isCurrentScopeWebViewActive
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.conflate
@@ -178,6 +181,9 @@ internal fun ChatListPreview(
     // 搜索框浮在列表上方固定不动；列表顶部留白放进 contentPadding，内容能滚到搜索框和透明标题栏下面并渐隐
     val searchBarTop = innerPadding.calculateTopPadding() + 8.dp
     val listTop = searchBarTop + PreviewSearchBarHeight + 12.dp
+    val scopeWebViewActive = isCurrentScopeWebViewActive()
+    val previewHazeAttached = !scopeWebViewActive
+    TrackUnsafeHazeHost(attached = previewHazeAttached)
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
@@ -188,8 +194,11 @@ internal fun ChatListPreview(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxSize()
-                .topFadingEdge(listTop)
-                .hazeSource(state = hazeState),
+                .then(if (previewHazeAttached) Modifier.topFadingEdge(listTop) else Modifier)
+                .then(
+                    if (previewHazeAttached) Modifier.hazeSource(state = hazeState, zIndex = HAZE_Z_MESSAGE)
+                    else Modifier
+                ),
         ) {
             if (loaded && filtered.isEmpty()) {
                 item(key = PreviewEmptyKey) {

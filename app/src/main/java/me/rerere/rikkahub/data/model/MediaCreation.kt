@@ -3,6 +3,7 @@ package me.rerere.rikkahub.data.model
 import kotlinx.serialization.Serializable
 import me.rerere.mediagen.model.ImageRole
 import me.rerere.mediagen.model.MediaGenerationInput
+import me.rerere.mediagen.model.MediaGenerationOutput
 import me.rerere.mediagen.model.MediaGenerationRequest
 import me.rerere.mediagen.model.MediaKind
 import me.rerere.mediagen.provider.MediaGenerationCapabilities
@@ -85,6 +86,8 @@ data class MediaCreationOutput(
     val posterPath: String? = null,
     /** 接口随视频返回的尾帧图。 */
     val lastFramePath: String? = null,
+    /** 批次中从零开始的原始序号，允许中间某一项稍后才下载完成。 */
+    val sourceIndex: Int? = null,
 ) {
     val isVideo: Boolean
         get() = mimeType.startsWith("video/")
@@ -136,7 +139,12 @@ data class MediaCreationRecord(
     val outputs: List<MediaCreationOutput> = emptyList(),
     val createAt: Instant = Instant.now(),
     val updateAt: Instant = Instant.now(),
-)
+    /** 仅保存尚未落盘的结果来源，内联字节不参与序列化。 */
+    val pendingOutputs: Map<Int, MediaGenerationOutput> = emptyMap(),
+) {
+    val canResume: Boolean
+        get() = taskId != null || pendingOutputs.values.any { !it.url.isNullOrBlank() }
+}
 
 /**
  * 时间线上的一项：同一个位置上的若干个版本，界面只显示选中的那一个 [record]。

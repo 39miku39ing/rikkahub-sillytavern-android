@@ -7,13 +7,24 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.TextRange
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.model.localFileUrls
 import kotlin.uuid.Uuid
 
-class ChatInputState {
+class ChatInputState(
+    private val referencedElsewhere: (String) -> Boolean = { false },
+) {
+    // 普通打字和追加附件属于同一草稿；清空或载入历史消息后，旧导入结果失效。
+    internal var draftVersion = 0L
+        private set
+
     val textContent = TextFieldState()
     var messageContent by mutableStateOf(listOf<UIMessagePart>())
     var editingMessage by mutableStateOf<Uuid?>(null)
+    var editingAssistant by mutableStateOf(false)
+        private set
 
     /** 编辑中的消息允许改思考内容时不为 null，见 [setContents] */
     var editingReasoning by mutableStateOf<TextFieldState?>(null)
@@ -22,15 +33,46 @@ class ChatInputState {
     private var editingAttachmentUrls: Set<String> = emptySet()
 
     fun clearInput() {
+        draftVersion++
         textContent.setTextAndPlaceCursorAtEnd("")
         messageContent = emptyList()
         editingMessage = null
+        editingAssistant = false
         editingReasoning = null
         editingParts = null
         editingAttachmentUrls = emptySet()
     }
 
     fun isEditing() = editingMessage != null
+
+    internal fun hasDraft() = isEditing() || textContent.text.isNotEmpty() || messageContent.isNotEmpty()
+
+    // 旧编辑尚未返回时，用户可以取消并开始另一份编辑。两次提交都可能落盘。
+    private val savingAttachments = mutableMapOf<Long, Set<String>>()
+
+    /** A delayed acknowledgement belongs only to the draft that was submitted. */
+    internal suspend fun saveEdit(save: suspend (Uuid, List<UIMessagePart>) -> Uuid?): Boolean {
+        val id = editingMessage ?: return false
+        val version = draftVersion
+        if (version in savingAttachments) return false
+        val submitted = getContents()
+        val submittedUrls = submitted.localFileUrls()
+        savingAttachments[version] = submittedUrls
+        try {
+            val savedId = save(id, submitted) ?: return false
+            if (draftVersion != version || editingMessage != id) return false
+            if (getContents() != submitted) {
+                // Further typing edits the newly created branch on the next attempt.
+                editingMessage = savedId
+                editingAttachmentUrls = editingAttachmentUrls + submittedUrls
+                return false
+            }
+            clearInput()
+            return true
+        } finally {
+            savingAttachments.remove(version)
+        }
+    }
 
     fun setMessageText(text: String) {
         textContent.setTextAndPlaceCursorAtEnd(text)
@@ -59,7 +101,15 @@ class ChatInputState {
         }
     }
 
+    fun beginEdit(message: UIMessage) {
+        setContents(message.parts)
+        editingMessage = message.id
+        editingAssistant = message.role == MessageRole.ASSISTANT
+    }
+
     fun setContents(contents: List<UIMessagePart>) {
+        editingAssistant = false
+        draftVersion++
         val lastTextIndex = contents.indexOfLast { it is UIMessagePart.Text }
         val text = if (lastTextIndex >= 0) {
             (contents[lastTextIndex] as UIMessagePart.Text).text
@@ -71,7 +121,7 @@ class ChatInputState {
         editingReasoning = reasoning?.let { TextFieldState(it.reasoning) }
         messageContent = contents.filter { it !is UIMessagePart.Text && (reasoning == null || it !is UIMessagePart.Reasoning) }
         editingParts = contents
-        editingAttachmentUrls = contents.mapNotNull { it.attachmentUrlOrNull() }.toSet()
+        editingAttachmentUrls = contents.localFileUrls()
     }
 
     fun getContents(): List<UIMessagePart> {
@@ -166,9 +216,13 @@ class ChatInputState {
      */
     fun shouldDeleteFileOnRemove(part: UIMessagePart): Boolean {
         val url = part.attachmentUrlOrNull() ?: return false
-        if (!url.startsWith("file:")) return false
-        return !isEditing() || url !in editingAttachmentUrls
+        if (!url.startsWith("file://")) return false
+        return !retainsAttachment(url, removing = part) && !referencedElsewhere(url)
     }
+
+    internal fun retainsAttachment(url: String, removing: UIMessagePart? = null): Boolean =
+        url in editingAttachmentUrls || savingAttachments.values.any { url in it } ||
+            messageContent.any { it != removing && it.referencesAttachment(url) }
 
     /**
      * 只有一段思考加正文的消息才允许改思考内容。
@@ -179,14 +233,18 @@ class ChatInputState {
         val reasoning = filterIsInstance<UIMessagePart.Reasoning>().singleOrNull() ?: return null
         return reasoning.takeIf { it.metadata.isNullOrEmpty() }
     }
+}
 
-    private fun UIMessagePart.attachmentUrlOrNull(): String? {
-        return when (this) {
-            is UIMessagePart.Image -> this.url
-            is UIMessagePart.Video -> this.url
-            is UIMessagePart.Audio -> this.url
-            is UIMessagePart.Document -> this.url
-            else -> null
-        }
-    }
+// 查长会话时遇到第一个引用即可停止，避免在主线程为每条消息创建文件集合。
+internal fun UIMessagePart.referencesAttachment(url: String): Boolean = when (this) {
+    is UIMessagePart.Tool -> output.any { it.referencesAttachment(url) }
+    else -> attachmentUrlOrNull() == url
+}
+
+private fun UIMessagePart.attachmentUrlOrNull(): String? = when (this) {
+    is UIMessagePart.Image -> url
+    is UIMessagePart.Video -> url
+    is UIMessagePart.Audio -> url
+    is UIMessagePart.Document -> url
+    else -> null
 }

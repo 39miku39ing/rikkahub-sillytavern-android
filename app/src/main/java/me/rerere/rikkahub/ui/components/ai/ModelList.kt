@@ -1,22 +1,29 @@
 package me.rerere.rikkahub.ui.components.ai
 
 import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -50,7 +57,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -92,6 +102,7 @@ import me.rerere.rikkahub.ui.components.ui.TagType
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.hooks.rememberSharedPreferenceString
 import me.rerere.rikkahub.ui.theme.extendColors
+import me.rerere.rikkahub.ui.theme.isGlass
 import me.rerere.rikkahub.utils.toDp
 import me.rerere.ui.icons.HeartIcon
 import org.koin.compose.koinInject
@@ -300,25 +311,38 @@ internal fun ModelSelectorButton(
             onClick = {
                 state.open()
             },
+            modifier = modifier,
         ) {
-            if (model != null) {
-                AutoAIIcon(
-                    modifier = Modifier.size(36.dp),
-                    name = model.modelId,
-                    color = Color.Transparent
-                )
-            } else {
-                ThemedIcon(
-                    imageVector = HugeIcons.Brain02,
-                    contentDescription = stringResource(R.string.setting_model_page_chat_model),
-                    // 模型选择有主题专属映射：主题对模型下拉/设置预设的改写
-                    // 优先于菜单按钮，两者都缺时回退到菜单按钮的图标
-                    imageUrl = themeIcons.effectiveModelImageUrl,
-                    tint = themeIcons.effectiveModelTint?.let { Color(it) },
-                    scale = themeIcons.effectiveModelScale,
-                )
-            }
+            ModelSelectorOnlyIconContent(
+                modelId = model?.modelId,
+                themeIcons = themeIcons,
+                contentDescription = stringResource(R.string.setting_model_page_chat_model),
+            )
         }
+    }
+}
+
+/** 纯视觉模型选择图标内容（不含点击与状态，供紧凑态退场镜像与真实按钮共享，确保 100% 视觉等价）。 */
+@Composable
+internal fun ModelSelectorOnlyIconContent(
+    modelId: String?,
+    themeIcons: me.rerere.rikkahub.data.model.ThemeIconSet,
+    contentDescription: String?,
+) {
+    if (modelId != null) {
+        AutoAIIcon(
+            modifier = Modifier.size(36.dp),
+            name = modelId,
+            color = Color.Transparent,
+        )
+    } else {
+        ThemedIcon(
+            imageVector = HugeIcons.Brain02,
+            contentDescription = contentDescription,
+            imageUrl = themeIcons.effectiveModelImageUrl,
+            tint = themeIcons.effectiveModelTint?.let { Color(it) },
+            scale = themeIcons.effectiveModelScale,
+        )
     }
 }
 
@@ -383,6 +407,7 @@ fun ModelListSheet(
     if (!state.visible) return
 
     val coroutineScope = rememberCoroutineScope()
+    val isGlass = me.rerere.rikkahub.ui.theme.LocalMaterialMode.current.isGlass
     val sheetState = rememberBottomSheetState(
         initialValue = SheetValue.Hidden,
         enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)
@@ -390,12 +415,14 @@ fun ModelListSheet(
 
     fun dismiss() {
         coroutineScope.launch {
-            sheetState.hide()
+            if (!isGlass) {
+                runCatching { sheetState.hide() }
+            }
             state.close()
         }
     }
 
-    ModalBottomSheet(
+    me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet(
         onDismissRequest = {
             state.close()
         },
@@ -405,7 +432,8 @@ fun ModelListSheet(
             modifier = Modifier
                 .padding(8.dp)
                 .fillMaxHeight(0.8f)
-                .imePadding(),
+                // 液态玻璃同 Window 浮层外层已应用 imePadding()，内层仅在原生 ModalBottomSheet 时保留，避免双重键盘留白
+                .then(if (isGlass) Modifier else Modifier.imePadding()),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             // 兜底放开了类型过滤，列表里会混进聊天模型——不说明的话用户不知道自己在选什么。
@@ -519,13 +547,14 @@ private fun ColumnScope.ModelList(
 
         // 在providers中查找
         for (provider in providers) {
+            val headerPos = position
             position += 1 // provider header
             val models = typeFilteredModelsByProvider[provider.id].orEmpty()
             val modelIndex = models.indexOfFirst { it.id == currentModel }
             val collapsed = isCollapsed(provider)
             if (modelIndex >= 0) {
-                // 折叠时定位到供应商标题
-                if (collapsed) return@remember position - 1
+                // 折叠或位于该供应商首项时定位到供应商标题，避免 stickyHeader 压切首张模型卡片顶部
+                if (collapsed || modelIndex == 0) return@remember headerPos
                 position += modelIndex
                 return@remember position
             }
@@ -568,8 +597,15 @@ private fun ColumnScope.ModelList(
         }.toMap()
     }
 
+    val isGlassList = me.rerere.rikkahub.ui.theme.LocalMaterialMode.current.isGlass
+    val darkList = me.rerere.rikkahub.ui.theme.LocalDarkMode.current
     Surface(
         shape = RoundedCornerShape(50),
+        color = if (isGlassList) {
+            if (darkList) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp),
@@ -604,13 +640,16 @@ private fun ColumnScope.ModelList(
         )
     }
 
-    LazyColumn(
-        state = lazyListState,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(8.dp),
+    Box(
         modifier = Modifier
             .weight(1f)
             .fillMaxWidth(),
+    ) {
+    LazyColumn(
+        state = lazyListState,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 8.dp, bottom = if (isGlassList) 28.dp else 8.dp),
+        modifier = Modifier.fillMaxSize(),
     ) {
         if (providers.isEmpty()) {
             item {
@@ -700,51 +739,88 @@ private fun ColumnScope.ModelList(
 
         providers.fastForEach { providerSetting ->
             val collapsed = isCollapsed(providerSetting)
-            stickyHeader(key = "header:${providerSetting.id}") {
-                Row(
+            val providerModels = visibleModelsByProvider[providerSetting.id].orEmpty()
+            // 计算当前供应商下有区分度的能力标签（消除全列表每项都贴 4 个一模一样标签的噪点）
+            val distinguishingTags = if (providerModels.size <= 1) {
+                emptySet()
+            } else {
+                buildSet {
+                    val hasVision = providerModels.count { Modality.IMAGE in it.inputModalities }
+                    if (hasVision in 1 until providerModels.size) add("视觉")
+                    val hasReasoning = providerModels.count { ModelAbility.REASONING in it.abilities }
+                    if (hasReasoning in 1 until providerModels.size) add("推理")
+                    val hasTool = providerModels.count { ModelAbility.TOOL in it.abilities }
+                    if (hasTool in 1 until providerModels.size) add("工具")
+                    val hasNonChat = providerModels.any { it.type != ModelType.CHAT }
+                    if (hasNonChat) add("TYPE")
+                }
+            }
+            val headerContent: @Composable androidx.compose.foundation.lazy.LazyItemScope.() -> Unit = {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(MaterialTheme.shapes.small)
-                        .clickable { toggleCollapsed(providerSetting) }
-                        .padding(horizontal = 8.dp)
-                        .padding(bottom = 4.dp, top = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        .padding(top = if (isGlassList) 4.dp else 0.dp)
                 ) {
-                    Icon(
-                        imageVector = if (collapsed) HugeIcons.ArrowRight01 else HugeIcons.ArrowDown01,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { toggleCollapsed(providerSetting) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (collapsed) HugeIcons.ArrowRight01 else HugeIcons.ArrowDown01,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
 
-                    Text(
-                        text = providerSetting.name,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                        Text(
+                            text = providerSetting.name,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary,
+                        )
 
-                    Spacer(modifier = Modifier.weight(1f))
+                        Spacer(modifier = Modifier.weight(1f))
 
-                    ProviderQuotaText(
-                        providerSetting = providerSetting,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                        ProviderQuotaText(
+                            providerSetting = providerSetting,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (isGlassList) {
+                        androidx.compose.material3.HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = if (darkList) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f),
+                        )
+                    }
                 }
+            }
+            if (isGlassList) {
+                // 玻璃弹窗内使用普通分组头（底部已有服务商快捷栏），彻底杜绝 stickyHeader 压切首张模型卡片顶部
+                item(key = "header:${providerSetting.id}") { headerContent() }
+            } else {
+                stickyHeader(key = "header:${providerSetting.id}") { headerContent() }
             }
 
             items(
-                items = visibleModelsByProvider[providerSetting.id].orEmpty(),
+                items = providerModels,
                 key = { it.id }
             ) { model ->
+                val isFirstInProvider = providerModels.firstOrNull()?.id == model.id
                 val favorite = settings.value.favoriteModels.contains(model.id)
                 ModelItem(
                     model = model,
                     onSelect = onSelect,
-                    modifier = Modifier.animateItem(),
+                    modifier = Modifier
+                        .then(if (isGlassList && isFirstInProvider) Modifier.padding(top = 4.dp) else Modifier)
+                        .animateItem(),
                     providerSetting = providerSetting,
                     select = currentModel == model.id,
+                    distinguishingTags = distinguishingTags,
                     onDismiss = {
                         onDismiss()
                     },
@@ -771,14 +847,20 @@ private fun ColumnScope.ModelList(
                                 Icon(
                                     HeartIcon,
                                     contentDescription = null,
-                                    modifier = Modifier.size(20.dp),
-                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(19.dp),
+                                    tint = if (isGlassList) Color(0xFFFF2D55) else MaterialTheme.colorScheme.primary,
                                 )
                             } else {
                                 Icon(
                                     imageVector = HugeIcons.Favourite,
                                     contentDescription = null,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(19.dp),
+                                    tint = if (isGlassList) {
+                                        if (darkList) Color(0xFFEBEBF5).copy(alpha = 0.35f)
+                                        else Color(0xFF3C3C43).copy(alpha = 0.35f)
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                 )
                             }
                         }
@@ -786,6 +868,22 @@ private fun ColumnScope.ModelList(
                 )
             }
         }
+    }
+    // 底部 24dp 自然淡出遮罩，让列表滚到服务商胶囊上方时平滑衔接
+    if (isGlassList && providers.isNotEmpty()) {
+        val fadeColor = if (darkList) Color(0xFF1C1C1E) else Color.White
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(24.dp)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, fadeColor.copy(alpha = 0.72f))
+                    )
+                ),
+        )
+    }
     }
 
     // 供应商Badge行
@@ -812,30 +910,56 @@ private fun ColumnScope.ModelList(
             }
     }
     if (providers.isNotEmpty()) {
-        LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 8.dp),
-            state = providerBadgeListState
-        ) {
-            items(providers) { provider ->
-                AssistChip(
-                    onClick = {
-                        val position = providerPositions[provider.id] ?: 0
-                        coroutineScope.launch {
-                            lazyListState.animateScrollToItem(position)
-                        }
-                    },
-                    label = {
-                        Text(provider.name)
-                    },
-                    leadingIcon = {
-                        AutoAIIcon(name = provider.name, modifier = Modifier.size(16.dp))
-                    },
+        Box(modifier = Modifier.fillMaxWidth()) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(start = 8.dp, end = if (isGlassList) 28.dp else 8.dp),
+                state = providerBadgeListState
+            ) {
+                items(providers) { provider ->
+                    AssistChip(
+                        onClick = {
+                            val position = providerPositions[provider.id] ?: 0
+                            coroutineScope.launch {
+                                lazyListState.animateScrollToItem(position)
+                            }
+                        },
+                        label = {
+                            Text(provider.name)
+                        },
+                        leadingIcon = {
+                            AutoAIIcon(name = provider.name, modifier = Modifier.size(16.dp))
+                        },
+                    )
+                }
+            }
+            // 右侧 24dp 水平渐隐遮罩，消除末尾供应商胶囊被硬截断感
+            if (isGlassList) {
+                val edgeFadeColor = if (darkList) Color(0xFF2C2C2E) else Color.White
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .width(24.dp)
+                        .height(44.dp)
+                        .background(
+                            Brush.horizontalGradient(
+                                colors = listOf(Color.Transparent, edgeFadeColor.copy(alpha = 0.85f))
+                            )
+                        ),
                 )
             }
         }
     }
+}
+
+private val FREE_TAG_REGEX = Regex("""\s*[（(]([^()（）]*免费[^()（）]*)[)）]\s*$""")
+
+private fun splitFreeBadgeFromName(rawName: String): Pair<String, String?> {
+    val m = FREE_TAG_REGEX.find(rawName) ?: return rawName to null
+    val cleaned = rawName.removeRange(m.range).trim()
+    val badge = m.groupValues[1].trim()
+    return (cleaned.ifBlank { rawName }) to badge.takeIf { it.isNotBlank() }
 }
 
 @Composable
@@ -846,83 +970,182 @@ private fun ModelItem(
     onSelect: (Model) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    distinguishingTags: Set<String> = emptySet(),
     tail: @Composable RowScope.() -> Unit = {},
     dragHandle: @Composable (RowScope.() -> Unit)? = null
 ) {
     val navController = LocalNavController.current
     val interactionSource = remember { MutableInteractionSource() }
+    val isGlass = me.rerere.rikkahub.ui.theme.LocalMaterialMode.current.isGlass
+    val dark = me.rerere.rikkahub.ui.theme.LocalDarkMode.current
+    val (cleanTitle, freeBadgeText) = remember(model.displayName, isGlass) {
+        if (isGlass) splitFreeBadgeFromName(model.displayName) else model.displayName to null
+    }
     Card(
         modifier = modifier,
-        colors = CardDefaults.cardColors(
-            containerColor = if (select) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-            contentColor = if (select) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-        )
+        shape = RoundedCornerShape(if (isGlass) 16.dp else 18.dp),
+        colors = if (isGlass) {
+            CardDefaults.cardColors(
+                // Opus 5.5 Round 3：选中态底色降至 #007AFF α 0.06，配合 60% 高度圆头主色条更轻盈高级
+                containerColor = when {
+                    select -> MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.12f else 0.06f)
+                    dark -> Color(0xFF2C2C2E).copy(alpha = 0.82f)
+                    else -> Color.White.copy(alpha = 0.86f)
+                },
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            )
+        } else {
+            CardDefaults.cardColors(
+                containerColor = if (select) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                contentColor = if (select) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+            )
+        }
     ) {
         Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 12.dp, horizontal = 16.dp)
+                .heightIn(min = if (isGlass) 60.dp else 0.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            // 选中态左侧 3dp × 34dp 圆头主色指示条（固定高度避免 IntrinsicSize.Min 裁切两行标题）
+            if (isGlass && select) {
+                Box(
+                    modifier = Modifier
+                        .padding(start = 4.dp)
+                        .width(3.dp)
+                        .height(34.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primary),
+                )
+            }
             Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .combinedClickable(
-                        enabled = true,
-                        onLongClick = {
-                            onDismiss()
-                            navController.navigate(
-                                Screen.SettingProviderDetail(
-                                    providerSetting.id.toString()
-                                )
-                            )
-                        },
-                        onClick = { onSelect(model) },
-                        interactionSource = interactionSource,
-                        indication = LocalIndication.current
-                    ),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(vertical = 10.dp, horizontal = 14.dp)
             ) {
-                Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    shape = MaterialTheme.shapes.small,
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .combinedClickable(
+                            enabled = true,
+                            onLongClick = {
+                                onDismiss()
+                                navController.navigate(
+                                    Screen.SettingProviderDetail(
+                                        providerSetting.id.toString()
+                                    )
+                                )
+                            },
+                            onClick = { onSelect(model) },
+                            interactionSource = interactionSource,
+                            indication = LocalIndication.current
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    AutoAIIcon(
-                        name = model.modelId,
-                        modifier = Modifier
-                            .padding(4.dp)
-                            .size(32.dp)
-                    )
-                }
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = model.displayName,
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-
-                    FlowRow(
-                        modifier = Modifier
-                            .fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        ModelTypeTag(model = model)
-
-                        ModelModalityTag(model = model)
-
-                        ModelAbilityTag(model = model)
+                    if (isGlass) {
+                        AutoAIIcon(
+                            name = model.modelId,
+                            modifier = Modifier.size(34.dp),
+                        )
+                    } else {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = MaterialTheme.shapes.small,
+                        ) {
+                            AutoAIIcon(
+                                name = model.modelId,
+                                modifier = Modifier
+                                    .padding(4.dp)
+                                    .size(32.dp)
+                            )
+                        }
                     }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = cleanTitle,
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+
+                        if (isGlass) {
+                            // 只显示有区分度的能力标签（最多 2 个）+ 绿字"(免费)"胶囊，既保留完整模型名又避免 4 标签噪点
+                            val glassLabels = remember(model, distinguishingTags) {
+                                buildList {
+                                    if ("TYPE" in distinguishingTags && model.type != ModelType.CHAT) {
+                                        when (model.type) {
+                                            ModelType.EMBEDDING -> add("嵌入")
+                                            ModelType.IMAGE -> add("生图")
+                                            ModelType.CHAT -> Unit
+                                        }
+                                    }
+                                    if ("视觉" in distinguishingTags && Modality.IMAGE in model.inputModalities) add("视觉")
+                                    if ("推理" in distinguishingTags && ModelAbility.REASONING in model.abilities) add("推理")
+                                    if ("工具" in distinguishingTags && ModelAbility.TOOL in model.abilities) add("工具")
+                                }.distinct().take(2)
+                            }
+                            if (freeBadgeText != null || glassLabels.isNotEmpty()) {
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    if (freeBadgeText != null) {
+                                        val greenText = if (dark) Color(0xFF30D158) else Color(0xFF248A3D)
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(Color(0xFF34C759).copy(alpha = if (dark) 0.18f else 0.12f))
+                                                .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                                        ) {
+                                            Text(
+                                                text = freeBadgeText,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = greenText,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                    }
+                                    glassLabels.fastForEach { label ->
+                                        Tag(type = TagType.DEFAULT) {
+                                            Text(
+                                                text = label,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            FlowRow(
+                                modifier = Modifier
+                                    .fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                ModelTypeTag(model = model)
+
+                                ModelModalityTag(model = model)
+
+                                ModelAbilityTag(model = model)
+                            }
+                        }
+                    }
+                    tail()
                 }
-                tail()
+                dragHandle?.let { it() }
             }
-            dragHandle?.let { it() }
         }
     }
 }

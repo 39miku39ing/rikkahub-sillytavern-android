@@ -9,8 +9,6 @@ import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.decodeFromJsonElement
-import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -20,14 +18,20 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsPatcher
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.plugin.settings.isAppearancePath
 
 /**
- * 设置控制工具：一个工具覆盖全部应用内设置，按 groups → fields → get/set 逐级懒加载。
+ * 设置控制工具：按 groups → fields → get/set 逐级懒加载。
  */
 
 private const val PREVIEW_CHARS = 60
 private const val GET_CHARS = 400
+
+// 宏变量由 TavernVariableStore 管理。旧字段仅供迁移，修改其他设置时须保留完整数据。
+private val LEGACY_MACRO_KEYS = setOf("macroGlobalVariables", "macroChatVariables")
+
+private fun visibleSettings(settings: Settings): JsonObject =
+    JsonObject(SettingsPatcher.encode(settings) - LEGACY_MACRO_KEYS)
 
 private data class SettingsGroup(val id: String, val label: String, val hint: String, val keys: List<String>)
 
@@ -82,14 +86,14 @@ private val SETTINGS_GROUPS = listOf(
     SettingsGroup(
         "prompt",
         "提示词注入与世界书",
-        "模式注入、世界书、全局正则组、世界书预算、作者注释、宏变量、向量检索",
+        "模式注入、世界书、全局正则组、世界书预算、作者注释、向量检索",
         listOf(
             "modeInjections", "lorebooks", "regexGroups", "worldInfoBudget", "worldInfoBudgetCap",
             "worldInfoMinActivations", "worldInfoMinActivationsDepthMax", "worldInfoRecursive",
             "worldInfoMaxRecursionSteps", "worldInfoDepth", "worldInfoCharacterStrategy", "worldInfoOverflowAlert",
             "worldInfoUseGroupScoring", "vectorStorageEnabled", "vectorStorageModelId", "vectorStorageThreshold",
             "vectorStorageScanDepth", "authorNote", "authorNoteEnabled", "authorNotePosition", "authorNoteDepth",
-            "authorNoteRole", "authorNoteInterval", "authorNoteEntries", "macroGlobalVariables", "macroChatVariables"
+            "authorNoteRole", "authorNoteInterval", "authorNoteEntries"
         )
     ),
     SettingsGroup(
@@ -136,12 +140,31 @@ private val SETTINGS_GROUPS = listOf(
     ),
 )
 
+private fun JsonObject.action() = (get("action") as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase() ?: "groups"
+
+internal fun settingsNeedsApproval(args: JsonElement): Boolean = when ((args as? JsonObject)?.action()) {
+    "groups", "fields", "get", "search" -> false
+    else -> true
+}
+
+private fun writableTokens(path: String): List<String> = SettingsPatcher.tokens(path).also { tokens ->
+    require(tokens.first() !in LEGACY_MACRO_KEYS) { "Macro variables are managed by TavernVariableStore" }
+    // 禁止替换整个助手或列表，防止省略字段时重新生成 id 或重置共享记忆开关。
+    require(tokens.first() != "assistantId") { "assistantId is read-only" }
+    if (tokens.first() == "assistants") {
+        require(tokens.size >= 3 && tokens[1].startsWith("[") && tokens[2] !in setOf("id", "useGlobalMemory")) {
+            "Only individual assistant fields may be edited; id and useGlobalMemory are read-only"
+        }
+    }
+}
+
 fun buildSettingsControlTool(
     settingsStore: SettingsStore,
     patchRecorder: me.rerere.rikkahub.plugin.settings.PluginSettingsService? = null,
     onPatchCreated: (suspend () -> Unit)? = null,
 ): Tool = Tool(
     name = "settings_control",
+    needsApproval = ::settingsNeedsApproval,
     description = "读取或修改本应用自身的设置（主题、外观、模型、供应商、助手、提示词、搜索、MCP、备份等）。" +
         "懒加载用法：先 action=groups 看分组 → action=fields&group=<id> 看字段 → action=get/set 读写具体路径。" +
         "路径形如 themeId、displaySetting.fontSize、providers[0].name、assistants[id=xxx].temperature。",
@@ -190,7 +213,7 @@ fun buildSettingsControlTool(
     },
     execute = { args ->
         val obj = args.jsonObject
-        val action = obj["action"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase() ?: "groups"
+        val action = obj.action()
         val outcome = runCatching { handleSettingsAction(action, obj, settingsStore, patchRecorder) }
         outcome.getOrNull()?.let { if (it.patchCreated) onPatchCreated?.invoke() }
         val text = outcome.fold({ it.json }, { error ->
@@ -227,7 +250,7 @@ private suspend fun handleSettingsAction(
 }
 
 private fun groupsJson(settings: Settings): String {
-    val tree = encode(settings)
+    val tree = visibleSettings(settings)
     val known = SETTINGS_GROUPS.flatMap { it.keys }.toSet()
     val other = tree.keys.filter { it !in known && it != "init" }
     return buildJsonObject {
@@ -254,7 +277,7 @@ private fun groupsJson(settings: Settings): String {
 }
 
 private fun fieldsJson(settings: Settings, groupId: String?): String {
-    val tree = encode(settings)
+    val tree = visibleSettings(settings)
     val keys = if (groupId.isNullOrBlank() || groupId == "other") {
         val known = SETTINGS_GROUPS.flatMap { it.keys }.toSet()
         tree.keys.filter { it !in known && it != "init" }
@@ -284,7 +307,7 @@ private fun fieldsJson(settings: Settings, groupId: String?): String {
 }
 
 private fun getJson(settings: Settings, path: String): String {
-    val value = SettingsPatcher.read(encode(settings), path)
+    val value = SettingsPatcher.read(visibleSettings(settings), path)
     return buildJsonObject {
         put("ok", true)
         put("path", path)
@@ -299,10 +322,10 @@ private suspend fun setJson(
     path: String,
     raw: String,
 ): SettingsResult {
-    val tokens = SettingsPatcher.tokens(path)
+    val tokens = writableTokens(path)
     var applied: JsonElement = JsonNull
     store.update { current ->
-        val tree = encode(current)
+        val tree = SettingsPatcher.encode(current)
         val next = SettingsPatcher.write(
             tree,
             path,
@@ -318,6 +341,7 @@ private suspend fun setJson(
             put("path", path)
             put("applied", deepPreview(applied, GET_CHARS))
             put("patch", "system-tweaks")
+            put("requiresRestart", !isAppearancePath(path))
         }.toString(),
         created
     )
@@ -329,12 +353,13 @@ private suspend fun addJson(
     path: String,
     raw: String,
 ): SettingsResult {
+    val tokens = writableTokens(path)
     val element = SettingsPatcher.coerce(null, raw)
     var size = 0
     var next: JsonArray = JsonArray(emptyList())
     store.update { current ->
-        val tree = encode(current)
-        val array = SettingsPatcher.read(tree, path) as? JsonArray ?: error("$path is not an array")
+        val tree = SettingsPatcher.encode(current)
+        val array = SettingsPatcher.readTokens(tree, tokens) as? JsonArray ?: error("$path is not an array")
         next = JsonArray(array + element)
         size = next.size
         SettingsPatcher.decode(SettingsPatcher.write(tree, path, next) as JsonObject)
@@ -346,6 +371,7 @@ private suspend fun addJson(
             put("path", path)
             put("size", size)
             put("added", deepPreview(element, GET_CHARS))
+            put("requiresRestart", !isAppearancePath(path))
         }.toString(),
         created
     )
@@ -358,11 +384,12 @@ private suspend fun removeJson(
     match: String?,
     index: Int?,
 ): SettingsResult {
+    val tokens = writableTokens(path)
     var removed: JsonElement = JsonNull
     var next: JsonArray = JsonArray(emptyList())
     store.update { current ->
-        val tree = encode(current)
-        val array = SettingsPatcher.read(tree, path) as? JsonArray ?: error("$path is not an array")
+        val tree = SettingsPatcher.encode(current)
+        val array = SettingsPatcher.readTokens(tree, tokens) as? JsonArray ?: error("$path is not an array")
         val idx = when {
             index != null -> index
             !match.isNullOrBlank() -> SettingsPatcher.indexOf(array, match)
@@ -379,6 +406,7 @@ private suspend fun removeJson(
             put("ok", true)
             put("path", path)
             put("removed", preview(removed))
+            put("requiresRestart", !isAppearancePath(path))
         }.toString(),
         created
     )
@@ -404,19 +432,13 @@ private fun searchJson(settings: Settings, query: String): String {
             else -> Unit
         }
     }
-    visit(encode(settings), "", 0)
+    visit(visibleSettings(settings), "", 0)
     return buildJsonObject {
         put("ok", true)
         put("query", query)
         put("hits", JsonArray(hits))
     }.toString()
 }
-
-private fun encode(settings: Settings): JsonObject =
-    JsonInstant.encodeToJsonElement(Settings.serializer(), settings).jsonObject
-
-private fun decode(tree: JsonObject): Settings =
-    JsonInstant.decodeFromJsonElement(Settings.serializer(), tree)
 
 private fun typeName(element: JsonElement): String = when (element) {
     is JsonNull -> "null"

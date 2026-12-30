@@ -1,8 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import android.content.Context
-import com.chaquo.python.Python
-import com.chaquo.python.android.AndroidPlatform
 import kotlinx.serialization.json.*
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
@@ -54,18 +52,10 @@ fun createCalculatorTool(context: Context): Tool = Tool(
 
         val executor = Executors.newSingleThreadExecutor()
         try {
-            // Python must be started on main thread (Chaquopy requirement)
-            if (!Python.isStarted()) {
-                kotlinx.coroutines.runBlocking {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        Python.start(AndroidPlatform(context))
-                    }
-                }
-            }
+            val py = pythonForTools(context)
 
             val future = executor.submit<String> {
                 try {
-                    val py = Python.getInstance()
                     val calcModule = py.getModule("calculator")
                     val resultJson = calcModule.callAttr("calculate", expression, precision, mode).toString()
                     resultJson
@@ -107,6 +97,8 @@ fun createCalculatorTool(context: Context): Tool = Tool(
                 }
             }
             listOf(UIMessagePart.Text(response.toString()))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: java.util.concurrent.TimeoutException) {
             error("Calculation timed out after 30 seconds")
         } catch (e: Exception) {

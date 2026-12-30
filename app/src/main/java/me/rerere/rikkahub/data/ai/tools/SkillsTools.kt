@@ -8,6 +8,7 @@ import me.rerere.rikkahub.data.skills.SkillFrontmatterParser
 import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.data.skills.SkillMetadata
 import me.rerere.rikkahub.data.skills.SkillPaths
+import me.rerere.rikkahub.data.skills.readContent
 
 /**
  * Skill 工具 — Claude Code 风格
@@ -21,7 +22,7 @@ fun createSkillTools(
     allSkills: List<SkillMetadata>,
     skillManager: SkillManager? = null,
 ): List<Tool> {
-    val available = allSkills.filter { it.name in enabledSkills }
+    val available = allSkills.filter { it.enableKey in enabledSkills }
     if (available.isEmpty()) return emptyList()
 
     val byCategory = available.groupBy { it.category ?: "其他" }
@@ -83,12 +84,14 @@ fun createSkillTools(
                 // 模型可能照抄系统提示中转义后的名称，两种形式都接受
                 val skill = available.firstOrNull { it.name == name || it.name.escapeXml() == name }
                     ?: error("Skill '$name' not found")
-                if (skill.name !in enabledSkills) error("'${skill.name}' not available")
+                if (skill.enableKey !in enabledSkills) error("'${skill.name}' not available")
+                if (skillManager != null && skillManager.findSkill(skill.name)?.enableKey != skill.enableKey) {
+                    error("Skill '${skill.name}' changed or is unavailable")
+                }
 
                 val filePath = obj["file_path"]?.jsonPrimitive?.content
                 val content = if (filePath.isNullOrBlank()) {
-                    val body = skillManager?.readSkillBody(name)
-                        ?: skill.skillFile.takeIf { it.exists() }?.let { SkillFrontmatterParser.extractBody(it.readText()) }
+                    val body = skill.readContent()?.let(SkillFrontmatterParser::extractBody)
                         ?: error("Skill '$name' not found")
                     buildString {
                         appendLine(body)
@@ -101,8 +104,8 @@ fun createSkillTools(
                         }
                     }
                 } else {
-                    val target = skillManager?.resolveSkillFile(name, filePath)
-                        ?: SkillPaths.resolveSkillFile(skill.skillDir, filePath)
+                    if (skill.publicKey != null) error("Public skills only expose SKILL.md")
+                    val target = SkillPaths.resolveSkillFile(skill.skillDir, filePath)
                         ?: error("Path outside skill directory")
                     if (!target.exists()) error("File '$filePath' not found")
                     target.readText()

@@ -155,6 +155,8 @@ data class Assistant(
     val crossWindowMemoryCompressionThresholdChars: Int = 12000,
     // 压缩时保留的最近原文条数
     val crossWindowMemoryTailEntries: Int = 16,
+    /** Local import time; the author's creation date on a Tavern card has a different meaning. */
+    val cardImportedAtMillis: Long? = null,
 ) {
     /** 总开关关闭时整张卡的正则都不生效 */
     val effectiveRegexes: List<AssistantRegex>
@@ -217,7 +219,17 @@ data class RegexGroup(
     // 分组总开关：关闭后组内正则全部跳过，子项开关保留原状
     val enabled: Boolean = true,
     val regexes: List<AssistantRegex> = emptyList(),
+    // 保留导入时的标识，文件夹改名不影响绑定。旧数据用文件夹名匹配。
+    val presetGroup: String? = null,
+    val binding: RegexBinding = if (source == RegexGroupSource.CUSTOM || (presetGroup == null && name == "SillyTavern settings")) {
+        RegexBinding.GLOBAL
+    } else RegexBinding.PRESET,
 )
+
+@Serializable
+enum class RegexBinding { PRESET, CONVERSATION, GLOBAL }
+
+val RegexGroup.presetKey: String get() = presetGroup ?: name
 
 // 流式输出时每个chunk都会调用replaceRegexes
 // 否则长回复期间会重复编译上万次；编译失败也缓存，避免反复构造异常
@@ -668,8 +680,8 @@ sealed class PromptInjection {
         val sticky: Int = 0,                         // 激活后持续保留N轮（0=不粘）
         val cooldown: Int = 0,                          // 冷却轮数（0=无冷却）
         val delay: Int = 0,                             // 延迟激活轮数（0=立即，酒馆 extensions.delay）
-        val excludeRecursion: Boolean = false,          // 内容不参与递归扫描（酒馆 extensions.exclude_recursion）
-        val preventRecursion: Boolean = false,          // 禁止被递归触发（酒馆 extensions.prevent_recursion）
+        val excludeRecursion: Boolean = false,          // 禁止被递归触发（酒馆 extensions.exclude_recursion）
+        val preventRecursion: Boolean = false,          // 内容不参与递归扫描（酒馆 extensions.prevent_recursion）
         // 官方 extensions.delay_until_recursion：true
         @Serializable(with = DelayUntilRecursionSerializer::class)
         val delayUntilRecursion: Int = 0,
@@ -746,6 +758,7 @@ data class Lorebook(
     val entries: List<PromptInjection.RegexInjection> = emptyList(),
     // 是否来自角色卡内嵌世界书（官方 world_info_character_str
     val isCharacterBook: Boolean = false,
+    val presetGroup: String? = null,
 )
 
 /**
@@ -773,38 +786,17 @@ fun PromptInjection.RegexInjection.isTriggered(
     // 官方：constant 条目无需关键词即可激活（概率已参与）
     if (constantActive) return true
 
-    // 没有关键词 → 不触发
-    if (keywords.isEmpty() && secondaryKeys.isEmpty()) return false
-
-    if (selective) {
-        // 官方 checkWorldInfo：必须先命中任意主关键词，否则直接跳过
-        // （NOT_ANY / NOT_ALL 也必须以主关键词命中为前提
-        if (keywords.isEmpty()) return false
-        val anyPrimary = keywords.any { keyMatches(it, context, useRegex, caseSensitive, matchWholeWords) }
-        if (!anyPrimary) return false
-
-        // 官方：无二级关键词时，命中主关键词即激活（selectiveLogic 不再参与
-        if (secondaryKeys.isEmpty()) return true
-
-        val anySecondary = secondaryKeys.any { keyMatches(it, context, useRegex, caseSensitive, matchWholeWords) }
-        val allSecondary = secondaryKeys.all { keyMatches(it, context, useRegex, caseSensitive, matchWholeWords) }
-
-        return when (selectiveLogic) {
-            // 官方 AND_ANY：主关键词命中 + 任一二级关键词命中
-            SelectiveLogic.AND_ANY -> anySecondary
-            // 官方 AND_ALL：主关键词命中 + 全部二级关键词命中
-            SelectiveLogic.AND_ALL -> allSecondary
-            // 官方 NOT_ANY：主关键词命中 + 没有任何二级关键词命中
-            SelectiveLogic.NOT_ANY -> !anySecondary
-            // 官方 NOT_ALL：主关键词命中 + 二级关键词非全部命中
-            SelectiveLogic.NOT_ALL -> !allSecondary
-            // 本地遗留扩展（官方无此模式）：主关键词已命中即可
-            SelectiveLogic.OR_ANY -> true
-        }
-    } else {
-        // 非选择性模式：只检查主关键词
-        if (keywords.isEmpty()) return false
-        return keywords.any { keyMatches(it, context, useRegex, caseSensitive, matchWholeWords) }
+    fun matches(key: String) = keyMatches(key, context, useRegex, caseSensitive, matchWholeWords)
+    if (keywords.none(::matches)) return false
+    if (!selective) return true
+    val filters = secondaryKeys.filterNot { it.isBlank() }
+    if (filters.isEmpty()) return true
+    return when (selectiveLogic) {
+        SelectiveLogic.AND_ANY -> filters.any(::matches)
+        SelectiveLogic.AND_ALL -> filters.all(::matches)
+        SelectiveLogic.NOT_ANY -> filters.none(::matches)
+        SelectiveLogic.NOT_ALL -> !filters.all(::matches)
+        SelectiveLogic.OR_ANY -> true // 本地遗留模式
     }
 }
 
@@ -816,7 +808,7 @@ fun PromptInjection.RegexInjection.matchedKeyScore(context: String): Int {
     val secondaryMatches = secondaryKeys.count { keyMatches(it, context, useRegex, caseSensitive, matchWholeWords) }
     return when (selectiveLogic) {
         SelectiveLogic.AND_ANY -> primaryMatches + secondaryMatches
-        SelectiveLogic.AND_ALL -> if (secondaryKeys.isEmpty() || secondaryMatches == secondaryKeys.size) {
+        SelectiveLogic.AND_ALL -> if (secondaryMatches == secondaryKeys.count { it.isNotBlank() }) {
             primaryMatches + secondaryMatches
         } else {
             primaryMatches
@@ -828,13 +820,15 @@ fun PromptInjection.RegexInjection.matchedKeyScore(context: String): Int {
 
 /** 单个关键词匹配 */
 private fun keyMatches(
-    key: String,
+    rawKey: String,
     context: String,
     useRegex: Boolean,
     caseSensitive: Boolean,
     matchWholeWords: Boolean,
 ): Boolean {
-    // 官方 matchKeys：先按 parseRegexFromString 识别 
+    val key = rawKey.trim()
+    if (key.isEmpty()) return false
+    // 官方 matchKeys：先按 parseRegexFromString 识别
     val officialRegex = parseRegexFromString(key)
     if (officialRegex != null) {
         return officialRegex.containsMatchIn(context)

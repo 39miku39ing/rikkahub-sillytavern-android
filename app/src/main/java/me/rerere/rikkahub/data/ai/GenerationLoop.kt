@@ -4,15 +4,16 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.onEach
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.Serializable
@@ -32,16 +33,17 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.StreamChunkHandler
+import me.rerere.ai.ui.checkToolCompletion
+import me.rerere.ai.ui.effectiveFinishReason
 import me.rerere.ai.ui.handleTextGenerationResult
 import me.rerere.ai.ui.fixProxyPromotedReply
+import me.rerere.ai.ui.finishWarning
 import me.rerere.ai.ui.limitContext
 import me.rerere.ai.ui.pruneOldTransientContent
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.MessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.OutputMessageTransformer
-import me.rerere.rikkahub.data.ai.transformers.RegexOutputTransformer
-import me.rerere.rikkahub.data.ai.transformers.applyStreamingRegexTail
 import me.rerere.rikkahub.data.ai.transformers.findSafeInsertIndex
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.ai.transformers.onGenerationFinish
@@ -51,7 +53,9 @@ import me.rerere.rikkahub.data.ai.tools.buildMemoryTools
 import me.rerere.rikkahub.data.ai.tools.truncateForToolResult
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.SecuritySetting
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.data.datastore.resolveEffectivePersona
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.ai.prompts.buildMemoryPrompt
 import me.rerere.rikkahub.data.model.MemoryFile
@@ -108,7 +112,8 @@ private class StreamChunkHandlingException(cause: Throwable) : RuntimeException(
 @Serializable
 sealed interface GenerationChunk {
     data class Messages(
-        val messages: List<UIMessage>
+        val messages: List<UIMessage>,
+        val checkpoint: Boolean = false,
     ) : GenerationChunk
 }
 
@@ -139,9 +144,10 @@ class GenerationLoop(
         workspaceCwd: String? = null,
         generationType: me.rerere.rikkahub.data.model.GenerationType = me.rerere.rikkahub.data.model.GenerationType.NORMAL,
         maxTokensOverride: Int? = null,
-        // 后台生成（主动消息）：没有界面等用户回答，HITL 工具不挂起而是直接判为拒绝
+        // 后台生成没有审批界面，所有需要确认的调用均直接拒绝。
         headless: Boolean = false,
-    ): Flow<GenerationChunk> = flow {
+        onMessages: (suspend (GenerationChunk.Messages) -> Unit)? = null,
+    ): Flow<GenerationChunk> = flow<GenerationChunk.Messages> {
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val providerImpl = providerManager.getProviderByType(provider)
 
@@ -179,9 +185,7 @@ class GenerationLoop(
         context: android.content.Context,
         conversationRepo: me.rerere.rikkahub.data.repository.ConversationRepository,
     ): List<UIMessage> {
-        val activePersona = settings.personas
-            .find { it.id == settings.activePersonaId }
-            ?.takeIf { it.enabled && (it.lockedCharacterIds.isEmpty() || assistant.id in it.lockedCharacterIds) }
+        val activePersona = settings.resolveEffectivePersona(assistant.id)
         val personaDesc = activePersona?.description?.takeIf { it.isNotBlank() } ?: ""
         // 官方：人设只在 IN_PROMPT 位置通过 {{persona}} 嵌入系统提示词，其余位置由独立消息注入
         val personaDescForPrompt = if (activePersona?.position == me.rerere.rikkahub.data.model.PersonaInjectionPosition.IN_PROMPT) {
@@ -189,7 +193,7 @@ class GenerationLoop(
         } else {
             ""
         }
-        val userName = settings.displaySetting.userNickname.ifBlank { "User" }
+        val userName = activePersona?.name?.takeIf { it.isNotBlank() } ?: settings.displaySetting.userNickname.ifBlank { "User" }
 
         // 官方 Chat Completion 结构：默认模板的角色卡拆成独立消息（主提示 + 角色卡字段）
         // 默认模板（空 或 与内置默认完全一致）才按官方拆分；contextTemplate 无 UI 入口，
@@ -205,7 +209,7 @@ class GenerationLoop(
         // 否则酒馆模式一开、依赖插件注入的功能就会失效。
         val tavernMode = settings.huadengSettings.enableTavernMode
         val pluginSystemPromptText = run {
-            val pluginPrompts = pluginToolProvider.getPluginSystemPrompts()
+            val pluginPrompts = pluginToolProvider.getPluginSystemPrompts(assistant.id)
             if (pluginPrompts.isEmpty()) "" else pluginPrompts.joinToString("\n\n")
         }
         if (pluginSystemPromptText.isNotBlank()) {
@@ -242,9 +246,12 @@ class GenerationLoop(
             if (hasCalculator) add("Math → calculator${if (hasPython) " (NOT execute_python)" else ""}")
             if (hasTool("web_search", "search_", "scrape_")) add("Web → web_search / web_fetch")
             if (hasTool("memory_tool", "memory_")) add("Memory → memory_tool")
-            // 工具懒加载：其余工具按组放在 load_tools 后面，只在这里点一下组名
-            val lazyGroups = me.rerere.rikkahub.data.ai.tools.LazyToolGroups.availableGroups().keys
-            if (lazyGroups.isNotEmpty()) {
+            // 工具懒加载：仅声明当前助手可用工具里实际存在的懒加载分组
+            val availableGroups = me.rerere.rikkahub.data.ai.tools.LazyToolGroups.availableGroups()
+            val lazyGroups = availableGroups.filterValues { groupTools ->
+                groupTools.any { it in toolNames }
+            }.keys
+            if (!tavernMode && conversationId != null && toolNames.isNotEmpty() && lazyGroups.isNotEmpty()) {
                 add("More tools → load_tools (${lazyGroups.joinToString("/")})")
             }
         }
@@ -307,22 +314,11 @@ class GenerationLoop(
     }
 
     // ── 预构建：tools + systemPrompt（循环不变，移到外面）──
-    val toolsInternal = buildList {
-        Log.i(TAG, "generateInternal: build tools($assistant)")
-        // 酒馆模式：本层是全部生成路径的公共叠加点，必须兜底裁剪。
-        // 不保留工具时整组清空；保留时只留酒馆基础工具面（插件 + 文件/搜索/抓取/计算器 + 记忆），
-        // 技能、MCP、工作空间等 App 工作流工具不进请求。
-        addAll(tools)
-        if (settings.huadengSettings.enableTavernMode) {
-            if (settings.huadengSettings.tavernModeKeepTools) {
-                retainAll { it.name.isTavernBaseTool() }
-            } else {
-                clear()
-            }
-        }
-        // 本轮最终注册的工具名：排查「记忆工具为何不见了」这类问题时，这一行就是答案
-        Log.i(TAG, "tools(${if (settings.huadengSettings.enableTavernMode) "tavern" else "normal"}): ${if (isEmpty()) "(none)" else joinToString(", ") { it.name }}")
-    }
+    val generationTools = GenerationTools(
+        tools, conversationId,
+        tavernMode = settings.huadengSettings.enableTavernMode,
+        keepTools = settings.huadengSettings.tavernModeKeepTools,
+    )
     fun trackStatus(list: List<Tool>): List<Tool> = list.map { tool ->
         if (tool.name == "ask_user") tool else tool.copy(
             execute = { args ->
@@ -338,8 +334,9 @@ class GenerationLoop(
             }
         )
     }
+    Log.i(TAG, "Allowed tools: ${generationTools.allowed.joinToString { it.name }}")
     // ── 预构建：system 消息列表（循环不变，移到外面）──
-    val prebuiltSystemMessages = buildCachedSystemPrompt(assistant, settings, messages, memories ?: emptyList(), conversationSystemPrompt, tools, model, context, conversationRepo)
+    val prebuiltSystemMessages = buildCachedSystemPrompt(assistant, settings, messages, memories ?: emptyList(), conversationSystemPrompt, generationTools.allowed, model, context, conversationRepo)
 
     // Recent Chats 每轮只构建一次（agentic 循环每步复用）：底层查询会反序列化 10 个会话的
     // 全部消息节点，每步重查是纯浪费；内容精度只到日期，单轮内复用完全安全
@@ -378,29 +375,16 @@ class GenerationLoop(
         emptyList()
     }
 
-    // 流式期间正则改由 applyStreamingRegexTail 只跑正在生成的最后一条，避免整段历史逐 chunk 重算
-    val streamingTransformers = outputTransformers.filterNot { it is RegexOutputTransformer }
-
+    // 恢复历史调用时，须在新请求清空上一轮结束原因之前检查，包括尚未审批的调用。
+    messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.checkToolCompletion()
     for (stepIndex in 0 until maxSteps) {
             Log.i(TAG, "streamText: start step #$stepIndex (${model.id})")
-            // 工具声明、审批定义与执行查找必须来自同一份本轮有效列表。
-            // 酒馆模式关闭保留工具时直接为空，不能由懒加载逻辑再合成 load_tools。
-            val stepToolDefs = if (
-                settings.huadengSettings.enableTavernMode &&
-                !settings.huadengSettings.tavernModeKeepTools
-            ) {
-                emptyList()
-            } else {
-                lazyToolsFor(conversationId, toolsInternal)
-            }
-            val stepTools = trackStatus(stepToolDefs)
+            val stepTools = trackStatus(generationTools.forStep())
 
             // Check if we have tool calls ready to continue after user interaction.
             val pendingTools = messages.lastOrNull()?.getTools()?.filter {
                 it.canResumeExecution
             } ?: emptyList()
-
-            val toolsToProcess: List<UIMessagePart.Tool>
 
             // Skip generation if we have approved/denied tool calls to handle
             if (pendingTools.isEmpty()) {
@@ -408,9 +392,15 @@ class GenerationLoop(
                     assistant = assistant,
                     settings = settings,
                     messages = messages,
-                    onUpdateMessages = {
-                        messages = it.transforms(
+                    onUpdateMessages = { updatedList ->
+                        // 流式期间仅末尾一条正在生成的消息发生变化，只对最后一条跑输出/视觉转换，
+                        // 避免长对话每帧对全部历史消息重复执行多轮正则与扫描。
+                        val prefix = if (updatedList.size > 1) updatedList.dropLast(1) else emptyList()
+                        val tailOnly = updatedList.lastOrNull()?.let { listOf(it) }.orEmpty()
+                        val transformedTail = tailOnly.transforms(
                             transformers = outputTransformers,
+                            conversationModeInjectionIds = conversationModeInjectionIds,
+                            conversationLorebookIds = conversationLorebookIds,
                             context = context,
                             model = model,
                             assistant = assistant,
@@ -418,23 +408,19 @@ class GenerationLoop(
                             conversationId = conversationId,
                             workspaceCwd = workspaceCwd,
                         )
-                        emit(
-                            GenerationChunk.Messages(
-                                messages.visualTransforms(
-                                    transformers = streamingTransformers,
-                                    context = context,
-                                    model = model,
-                                    assistant = assistant,
-                                    settings = settings,
-                                    conversationId = conversationId,
-                                    workspaceCwd = workspaceCwd,
-                                ).applyStreamingRegexTail(
-                                    assistant = assistant,
-                                    conversationId = conversationId,
-                                    globalRegexes = settings.globalRegexes,
-                                )
-                            )
+                        messages = prefix + transformedTail
+                        val visualTail = transformedTail.visualTransforms(
+                            transformers = outputTransformers,
+                            context = context,
+                            model = model,
+                            assistant = assistant,
+                            settings = settings,
+                            conversationId = conversationId,
+                            workspaceCwd = workspaceCwd,
+                            conversationModeInjectionIds = conversationModeInjectionIds,
+                            conversationLorebookIds = conversationLorebookIds,
                         )
+                        emit(GenerationChunk.Messages(prefix + visualTail))
                     },
                     transformers = inputTransformers,
                     model = model,
@@ -457,6 +443,8 @@ class GenerationLoop(
                 )
                 messages = messages.visualTransforms(
                     transformers = outputTransformers,
+                    conversationModeInjectionIds = conversationModeInjectionIds,
+                    conversationLorebookIds = conversationLorebookIds,
                     context = context,
                     model = model,
                     assistant = assistant,
@@ -466,6 +454,8 @@ class GenerationLoop(
                 )
                 messages = messages.onGenerationFinish(
                     transformers = outputTransformers,
+                    conversationModeInjectionIds = conversationModeInjectionIds,
+                    conversationLorebookIds = conversationLorebookIds,
                     context = context,
                     model = model,
                     assistant = assistant,
@@ -477,14 +467,12 @@ class GenerationLoop(
                     finishedAt = Clock.System.now()
                         .toLocalDateTime(TimeZone.currentSystemDefault())
                 )
-                emit(GenerationChunk.Messages(messages))
-
                 var toolCalls = messages.last().getTools().filter { !it.isExecuted }
                 // 兜底：部分模型/中转站不走 function calling，而在文本里输出 DSML 格式的工具调用
                 // 仅在没有真实 tool call 时触发，对正常模型零开销
-                if (toolCalls.isEmpty()) {
+                if (toolCalls.isEmpty() && messages.last().finishReason.finishWarning() == null) {
                     val textContent = messages.last().parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
-                    val dsmlCalls = parseDsmlToolCalls(textContent, stepToolDefs.mapTo(HashSet()) { it.name })
+                    val dsmlCalls = parseDsmlToolCalls(textContent, stepTools.mapTo(HashSet()) { it.name })
                     if (dsmlCalls.isNotEmpty()) {
                         Log.w(TAG, "Parsed ${dsmlCalls.size} DSML tool calls from text output")
                         // 把文本中的 DSML 标记替换为干净的说明，保留其余正文
@@ -500,6 +488,8 @@ class GenerationLoop(
                     }
                 }
                 if (toolCalls.isEmpty()) {
+                    val reply = messages.last().copy(generationInterrupted = false)
+                    emit(GenerationChunk.Messages(messages.dropLast(1) + reply))
                     break
                 }
 
@@ -540,57 +530,23 @@ class GenerationLoop(
                 }
 
                 // Check for tools that need approval
-                var hasPendingApproval = false
                 val updatedTools = uniqueTools.map { tool ->
-                    val toolDef = stepToolDefs.find { it.name == tool.toolName }
-                    when {
-                        // 后台生成没有界面可以回答：HITL 工具直接拒掉并回一条理由，
-                        // 让模型自己继续，而不是把整轮挂死。
-                        // 注意必须放在 mustWaitForUser 之前，否则会先被判成 Pending 卡住。
-                        headless && tool.toolName in HITL_TOOL_NAMES -> tool.copy(
-                            approvalState = ToolApprovalState.Denied(
-                                "当前为后台自动生成，用户不在线，无法回答问题。" +
-                                    "请直接根据已有信息继续，不要等待用户确认。"
-                            )
-                        )
-                        // HITL 工具（ask_user）必须等用户回答：优先于"自动批准"判定，
-                        // 否则自动批准会把它当普通工具放行，问答流被打断
-                        mustWaitForUser(tool.toolName, tool.approvalState) -> {
-                            hasPendingApproval = true
-                            tool.copy(approvalState = ToolApprovalState.Pending)
-                        }
-                        // 安全设置：自动批准所有工具调用（绕过单工具审批判定）
-                        settings.securitySetting.autoApproveAllTools &&
-                            tool.approvalState is ToolApprovalState.Auto -> tool
-                        // Tool needs approval and state is Auto -> set to Pending
-                        // 安全设置：强制确认所有工具调用（无视单工具的 needsApproval）
-                        (toolDef?.needsApproval(tool.inputAsJson()) == true || settings.securitySetting.forceConfirmToolCalls) &&
-                            tool.approvalState is ToolApprovalState.Auto -> {
-                            hasPendingApproval = true
-                            tool.copy(approvalState = ToolApprovalState.Pending)
-                        }
-                        // State is Pending -> keep waiting
-                        tool.approvalState is ToolApprovalState.Pending -> {
-                            hasPendingApproval = true
-                            tool
-                        }
-
-                        else -> tool
-                    }
+                    val toolDef = stepTools.find { it.name == tool.toolName }
+                    tool.resolveGenerationApproval(toolDef, settings.securitySetting, headless)
                 }
+                val hasPendingApproval = updatedTools.any { it.isPending }
 
-                // If any tools were updated to Pending, update the message and break
-                if (updatedTools != uniqueTools) {
+                // Persist the same normalized calls that will actually run (including split IDs).
+                if (updatedTools != toolCalls) {
                     val lastMessage = messages.last()
-                    val updatedParts = lastMessage.parts.map { part ->
-                        if (part is UIMessagePart.Tool) {
-                            updatedTools.find { it.toolCallId == part.toolCallId } ?: part
-                        } else {
-                            part
-                        }
+                    val updatedParts = lastMessage.parts.filterNot { part ->
+                        part is UIMessagePart.Tool && !part.isExecuted
                     }
-                    messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
-                    emit(GenerationChunk.Messages(messages))
+                    messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts + updatedTools)
+                }
+                if (hasPendingApproval) {
+                    messages = messages.dropLast(1) + messages.last().copy(generationInterrupted = false)
+                    emit(GenerationChunk.Messages(messages, checkpoint = true))
                 }
 
                 // 3. Guardrail: same tool called N+ times in one batch → break
@@ -599,6 +555,7 @@ class GenerationLoop(
                     val looped = toolNameCount.entries.find { it.value >= assistant.toolRecurringLimit }
                     if (looped != null) {
                         Log.w(TAG, "Guardrail: ${looped.key} called ${looped.value} times in one batch, breaking")
+                        emit(GenerationChunk.Messages(messages))
                         break
                     }
                 }
@@ -609,18 +566,18 @@ class GenerationLoop(
                     break
                 }
 
-                toolsToProcess = updatedTools
             } else {
                 // Resuming after user interaction - use the resumable tools directly.
                 Log.i(TAG, "generateText: resuming with ${pendingTools.size} resumable tools")
-                toolsToProcess = messages.last().getTools().filter { it.canResumeExecution }
             }
 
             // Handle tools (execute approved tools, handle denied tools)
-            val executedTools = arrayListOf<UIMessagePart.Tool>()
-            val isParallel = assistant.enableParallelToolExecution && toolsToProcess.size > 1
+            if (onMessages != null) {
+                messages = messages.dropLast(1) + messages.last().copy(generationInterrupted = true)
+                emit(GenerationChunk.Messages(messages, checkpoint = true))
+            }
             // 工具结果进入历史后每轮重复计费：超长输出截断并落盘（shell 可用时模型可自行读取全文）
-            val hasShellAccess = toolsInternal.any { it.name == "execute_command" }
+            val hasShellAccess = stepTools.any { it.name == "execute_command" }
             fun truncateToolResult(result: Result<UIMessagePart.Tool>): Result<UIMessagePart.Tool> =
                 if (settings.huadengSettings.enableToolResultTruncation) {
                     result.map { it.copy(output = maybeTruncateToolOutput(it, it.output, hasShellAccess)) }
@@ -628,64 +585,46 @@ class GenerationLoop(
                     result
                 }
 
-            if (isParallel) {
-                // 并行执行所有工具
-                coroutineScope {
-                    val deferreds = toolsToProcess.map { tool ->
-                        async {
-                            tool to runCatching {
-                                kotlinx.coroutines.withTimeout(assistant.toolExecTimeout * 1000L) {
-                                    executeToolCall(tool, stepToolDefs, json)
-                                }
-                            }
-                        }
-                    }
-                    deferreds.forEach { deferred ->
-                        val (tool, result) = deferred.await()
-                        addToolResult(executedTools, tool, truncateToolResult(result), json)
-                    }
-                }
-            } else {
-                // 顺序执行（原版行为）
-                toolsToProcess.forEach { tool ->
-                    val result = runCatching {
+            // 审批判定仅查当前 stepTools；执行阶段也只在已获用户显式 Approved（如重启恢复）时才回退完整允许集，
+            // 确保未通过 load_tools 加载的懒加载工具无法在 Auto 状态下绕过 needsApproval 校验。
+            val approvedFallbackTools by lazy {
+                trackStatus(generationTools.allowed)
+            }
+            fun toolsForExecution(tool: UIMessagePart.Tool): List<Tool> =
+                generationTools.executionToolsFor(stepTools, tool.approvalState, approvedFallbackTools)
+            val prefix = messages.dropLast(1)
+            messages.last().executeGenerationTools(
+                parallel = assistant.enableParallelToolExecution,
+                resumeOnly = pendingTools.isNotEmpty(),
+                execute = { tool ->
+                    runCatching {
                         kotlinx.coroutines.withTimeout(assistant.toolExecTimeout * 1000L) {
-                            executeToolCall(tool, stepToolDefs, json)
+                            executeToolCall(tool, toolsForExecution(tool), json)
                         }
                     }
-                    addToolResult(executedTools, tool, truncateToolResult(result), json)
-                }
-            }
-
-            if (executedTools.isEmpty()) {
-                // No results to add (all tools were pending)
-                break
-            }
-
-            // Update last message with executed tools (NOT create TOOL message)
-            val lastMessage = messages.last()
-            val updatedParts = lastMessage.parts.map { part ->
-                if (part is UIMessagePart.Tool) {
-                    executedTools.find { it.toolCallId == part.toolCallId } ?: part
-                } else part
-            }
-            messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
-            emit(
-                GenerationChunk.Messages(
+                },
+                resolve = { tool, result -> resolveToolResult(tool, truncateToolResult(result), json) },
+            ) { reply ->
+                messages = prefix + reply
+                emit(GenerationChunk.Messages(
                     messages.transforms(
                         transformers = outputTransformers,
+                        conversationModeInjectionIds = conversationModeInjectionIds,
+                        conversationLorebookIds = conversationLorebookIds,
                         context = context,
                         model = model,
                         assistant = assistant,
                         settings = settings,
                         conversationId = conversationId,
                         workspaceCwd = workspaceCwd,
-                    )
-                )
-            )
+                    ),
+                    checkpoint = true,
+                ))
+            }
         }
 
-    }.flowOn(Dispatchers.IO)
+    // flowOn may buffer emissions. Await persistence upstream before any tool or next request starts.
+    }.onEach { chunk -> onMessages?.invoke(chunk) }.flowOn(Dispatchers.IO)
 
     private suspend fun generateInternal(
         assistant: Assistant,
@@ -712,11 +651,13 @@ class GenerationLoop(
         ragRecall: List<MemoryChunk> = emptyList(),
     ) {
         val limitedChat = messages.limitContext(assistant.contextMessageLimit)
+        val persona = settings.resolveEffectivePersona(assistant.id)
+        val personaUserName = persona?.name?.takeIf { it.isNotBlank() } ?: settings.displaySetting.userNickname.ifBlank { "User" }
         // 酒馆模式：请求中只保留原版酒馆的上下文构成（角色卡/世界书/示例消息/作者注释）
         val tavernMode = settings.huadengSettings.enableTavernMode
         // 收集插件系统提示词（suspend 调用，需在 coroutine 上下文中）
         val pluginSystemPromptText = run {
-            val pluginPrompts = pluginToolProvider.getPluginSystemPrompts()
+            val pluginPrompts = pluginToolProvider.getPluginSystemPrompts(assistant.id)
             if (pluginPrompts.isEmpty()) "" else pluginPrompts.joinToString("\n\n")
         }
         val internalMessages = buildList {
@@ -729,19 +670,16 @@ class GenerationLoop(
                         if (assistant.allowConversationSystemPrompt && !conversationSystemPrompt.isNullOrBlank()) {
                             conversationSystemPrompt
                         } else {
-                            val fallbackPersona = settings.personas
-                                .find { it.id == settings.activePersonaId }
-                                ?.takeIf { it.enabled && (it.lockedCharacterIds.isEmpty() || assistant.id in it.lockedCharacterIds) }
-                            val fallbackPersonaDesc = fallbackPersona?.description?.takeIf { it.isNotBlank() } ?: ""
+                            val fallbackPersonaDesc = persona?.description?.takeIf { it.isNotBlank() } ?: ""
                             val fallbackPersonaForPrompt =
-                                if (fallbackPersona?.position == me.rerere.rikkahub.data.model.PersonaInjectionPosition.IN_PROMPT) {
+                                if (persona?.position == me.rerere.rikkahub.data.model.PersonaInjectionPosition.IN_PROMPT) {
                                     fallbackPersonaDesc
                                 } else {
                                     ""
                                 }
                             if (assistant.tavernData != null) {
                                 assistant.assembleContext(
-                                    userName = settings.displaySetting.userNickname.ifBlank { "User" },
+                                    userName = personaUserName,
                                     personaDesc = fallbackPersonaForPrompt,
                                 )
                             } else {
@@ -823,7 +761,7 @@ class GenerationLoop(
             if (assistant.tavernData != null) {
                 addAll(
                     assistant.buildExampleMessages(
-                        userName = settings.displaySetting.userNickname.ifBlank { "User" }
+                        userName = personaUserName
                     )
                 )
             }
@@ -936,12 +874,9 @@ class GenerationLoop(
                 }
             }
         }.let { base ->
-            val persona = settings.personas.find { it.id == settings.activePersonaId }
             // 酒馆模式：用户 Persona 属于用户明确设定的人物信息，保留；
             // 但它不应带 WorkflowInjection 之类的附加块（在 Persona 描述里，此处无法拆分，整体保留）
-            if (persona != null && persona.enabled && persona.description.isNotBlank() &&
-                (persona.lockedCharacterIds.isEmpty() || assistant.id in persona.lockedCharacterIds)
-            ) {
+            if (persona != null && persona.description.isNotBlank()) {
                 val personaText = "[User Persona]\n${persona.description}"
                 when (persona.position) {
                     me.rerere.rikkahub.data.model.PersonaInjectionPosition.IN_PROMPT -> {
@@ -1031,6 +966,7 @@ class GenerationLoop(
             generationType = generationType,
             chatUserMessageCount = messages.count { it.role == MessageRole.USER },
             chatMessageCount = limitedChat.size,
+            generationHistory = messages,
         )
 
         // 系统提示词转义：将所有消息中的 < > 转为 HTML 实体，绕过中转站 WAF 拦截
@@ -1115,8 +1051,8 @@ class GenerationLoop(
                 // 本步只统计自己的用量：先清掉继承的累计值，结束后再与之前步骤相加
                 val stepBase = responseBaseMessages.lastOrNull()
                     ?.takeIf { it.role == MessageRole.ASSISTANT }
-                val streamBaseMessages = if (stepBase?.usage != null) {
-                    responseBaseMessages.dropLast(1) + stepBase.copy(usage = null)
+                val streamBaseMessages = if (stepBase != null && (stepBase.usage != null || stepBase.finishReason != null)) {
+                    responseBaseMessages.dropLast(1) + stepBase.copy(usage = null, finishReason = null)
                 } else {
                     responseBaseMessages
                 }
@@ -1126,6 +1062,23 @@ class GenerationLoop(
                     var attemptMessages = streamBaseMessages
                     val stepMark = TimeSource.Monotonic.markNow()
                     var firstChunkMark: TimeMark? = null
+                    val basePartsCount = stepBase?.parts?.size ?: 0
+                    val openTools = mutableSetOf<String>()
+                    var hasToolCalls = false
+                    var lastEmitMark: TimeMark? = null
+                    var pendingPreview: List<UIMessage>? = null
+                    fun buildPreview(source: List<UIMessage>): List<UIMessage> =
+                        if (hasToolCalls && source.isNotEmpty()) {
+                            val last = source.last()
+                            val safeLast = last.copy(
+                                parts = last.parts.filterIndexed { index, part ->
+                                    index < basePartsCount || part !is UIMessagePart.Tool || part.isExecuted
+                                }
+                            )
+                            source.dropLast(1) + safeLast
+                        } else {
+                            source
+                        }
                     // 防空回复：重试时对请求副本的末条用户消息做微扰（历史消息不动）
                     val requestMessages =
                         if (emptyRetryCount > 0) escapedMessages.perturbForEmptyRetry(emptyRetryCount)
@@ -1140,16 +1093,55 @@ class GenerationLoop(
                                 if (retryCount > 0 || emptyRetryCount > 0) {
                                     processingStatus.value = null
                                 }
+                                var forceEmit = false
+                                when (chunk) {
+                                    is me.rerere.ai.ui.StreamChunk.ToolCallStart -> {
+                                        hasToolCalls = true
+                                        openTools.add(chunk.id)
+                                        forceEmit = true
+                                    }
+                                    is me.rerere.ai.ui.StreamChunk.ToolCallEnd -> {
+                                        openTools.remove(chunk.id)
+                                        forceEmit = true
+                                    }
+                                    is me.rerere.ai.ui.StreamChunk.ToolCallOutput -> {
+                                        openTools.remove(chunk.id)
+                                        forceEmit = true
+                                    }
+                                    is me.rerere.ai.ui.StreamChunk.Finish -> forceEmit = true
+                                    else -> Unit
+                                }
                                 attemptMessages = streamChunkHandler.handle(attemptMessages, chunk)
-                                if (firstChunkMark == null) firstChunkMark = TimeSource.Monotonic.markNow()
-                                onUpdateMessages(attemptMessages)
+                                if (firstChunkMark == null) {
+                                    firstChunkMark = TimeSource.Monotonic.markNow()
+                                    forceEmit = true
+                                }
+                                val previewMessages = buildPreview(attemptMessages)
+                                val elapsedMs = lastEmitMark?.elapsedNow()?.inWholeMilliseconds ?: Long.MAX_VALUE
+                                if (forceEmit || elapsedMs >= 36L) {
+                                    pendingPreview = null
+                                    lastEmitMark = TimeSource.Monotonic.markNow()
+                                    onUpdateMessages(previewMessages)
+                                } else {
+                                    pendingPreview = previewMessages
+                                }
                             } catch (error: CancellationException) {
+                                // 停止生成时保留最后被节流缓存的片段，避免丢字
+                                pendingPreview?.let { buffered ->
+                                    pendingPreview = null
+                                    runCatching { onUpdateMessages(buffered) }
+                                }
                                 throw error
                             } catch (error: Throwable) {
                                 // 下游消息转换或 UI 更新失败不属于网络故障，不能重放模型请求。
                                 throw StreamChunkHandlingException(error)
                             }
                         }
+                        pendingPreview?.let { buffered ->
+                            pendingPreview = null
+                            onUpdateMessages(buffered)
+                        }
+                        attemptMessages.last().checkToolCompletion(basePartsCount, openTools = openTools)
                         val stepTime = (firstChunkMark ?: stepMark).elapsedNow()
                         messages = attemptMessages.let {
                             it.dropLast(1) + it.last().withStepStats(stepBase, stepTime)
@@ -1157,7 +1149,7 @@ class GenerationLoop(
                         // 中转站兼容：流结束后评估整条回复，正文为空而推理有实质内容时
                         // 把推理提升为正文（中转站把回复塞进 reasoning_content 的病态情形）
                         if (params.enableProxyFix) {
-                            messages = messages.fixProxyPromotedReply()
+                            messages = messages.fixProxyPromotedReply(stripBodyPrefix = false)
                         }
                         // 防空回复：无文本、无工具调用的空回复自动微扰重试（Gemini 常见）
                         if (settings.huadengSettings.enableAntiEmptyResponse &&
@@ -1215,8 +1207,13 @@ class GenerationLoop(
                         )
                     }
                     val generationTime = stepMark.elapsedNow()
+                    // 合并历史前只检查本次返回的工具调用。
+                    result.message.checkToolCompletion(reason = result.effectiveFinishReason)
                     messages = generationBaseMessages.handleTextGenerationResult(result = result, model = model)
                         .let { it.dropLast(1) + it.last().withStepStats(generationBase, generationTime) }
+                    if (params.enableProxyFix) {
+                        messages = messages.fixProxyPromotedReply()
+                    }
                     if (settings.huadengSettings.enableAntiEmptyResponse &&
                         emptyRetryCount < MAX_EMPTY_RESPONSE_RETRIES &&
                         messages.lastOrNull().isBlankAssistantReply()
@@ -1323,7 +1320,8 @@ class GenerationLoop(
         val fullText = textParts.joinToString("\n") { it.text }
         val preview = fullText.take(TOOL_OUTPUT_PREVIEW_CHARS)
 
-        val fileName = "${toolCallId}.txt"
+        // 同一协议 ID 在后续步骤可复用，历史结果中已返回的文件不能被覆盖。
+        val fileName = "${Uuid.random()}.txt"
         val outputDir = File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
         File(outputDir, fileName).writeText(fullText)
 
@@ -1344,15 +1342,46 @@ class GenerationLoop(
 
 }
 
-/**
- * 执行单个工具调用（提取逻辑以避免并行/串行分支重复）
- */
+/** 酒馆直接提供基础工具，不使用其他会话注册的全局懒加载目录。 */
+internal class GenerationTools(
+    tools: List<Tool>,
+    private val conversationId: Uuid?,
+    private val tavernMode: Boolean,
+    keepTools: Boolean,
+) {
+    val allowed: List<Tool> = tools.toMutableList().apply {
+        if (tavernMode) {
+            if (keepTools) {
+                retainAll { it.name.isTavernBaseTool() }
+            } else {
+                clear()
+            }
+        }
+    }
+
+    // 每步从完整工具集重新筛选，上一轮 load_tools 加载的组才能出现。
+    fun forStep(): List<Tool> =
+        if (tavernMode || allowed.isEmpty()) allowed else lazyToolsFor(conversationId, allowed)
+
+    // 仅在工具已被用户显式 Approved（如应用重启清空内存懒加载状态后恢复）时才允许回退到 allowed；
+    // Auto 状态的新调用严格与审批判定一样只查 stepTools，防止未加载工具绕过 needsApproval。
+    fun executionToolsFor(
+        stepTools: List<Tool>,
+        approvalState: ToolApprovalState,
+        trackedAllowed: List<Tool> = allowed,
+    ): List<Tool> = if (approvalState is ToolApprovalState.Approved) {
+        (stepTools + trackedAllowed).distinctBy { it.name }
+    } else {
+        stepTools
+    }
+}
+
 /** 懒加载工具：按会话累计已加载的组，未加载的组不进请求 */
 private val lazyLoadToolCache = java.util.concurrent.ConcurrentHashMap<String, Tool>()
 
 private fun lazyToolsFor(conversationId: Uuid?, tools: List<Tool>): List<Tool> {
     val key = conversationId?.toString() ?: return tools
-    if (me.rerere.rikkahub.data.ai.tools.LazyToolGroups.availableGroups().isEmpty()) return tools
+    if (tools.none { me.rerere.rikkahub.data.ai.tools.LazyToolGroups.groupOf(it.name) != null }) return tools
     val base = me.rerere.rikkahub.data.ai.tools.LazyToolGroups.effective(key, tools)
     if (base.any { it.name == "load_tools" }) return base
     return base + lazyLoadToolCache.getOrPut(key) {
@@ -1360,7 +1389,62 @@ private fun lazyToolsFor(conversationId: Uuid?, tools: List<Tool>): List<Tool> {
     }
 }
 
-private suspend fun executeToolCall(
+internal fun UIMessagePart.Tool.resolveGenerationApproval(
+    definition: Tool?,
+    security: SecuritySetting,
+    headless: Boolean,
+): UIMessagePart.Tool {
+    if (isExecuted) return this
+    val needsConfirmation = when (approvalState) {
+        ToolApprovalState.Pending -> true
+        ToolApprovalState.Auto -> {
+            val args = inputAsJson()
+            mustWaitForUser(toolName, approvalState, args) ||
+                (!security.autoApproveAllTools &&
+                    (security.forceConfirmToolCalls || definition?.needsApproval?.invoke(args) == true))
+        }
+        else -> false
+    }
+    if (!needsConfirmation) return this
+    return copy(approvalState = if (headless) {
+        ToolApprovalState.Denied("当前为后台自动生成，无法获得用户确认。请直接根据已有信息继续，不要等待用户确认。")
+    } else {
+        ToolApprovalState.Pending
+    })
+}
+
+internal suspend fun UIMessage.executeGenerationTools(
+    parallel: Boolean,
+    resumeOnly: Boolean,
+    execute: suspend (UIMessagePart.Tool) -> Result<UIMessagePart.Tool>,
+    resolve: (UIMessagePart.Tool, Result<UIMessagePart.Tool>) -> UIMessagePart.Tool,
+    checkpoint: suspend (UIMessage) -> Unit,
+) {
+    checkToolCompletion()
+    val calls = parts.mapIndexedNotNull { index, part ->
+        if (part is UIMessagePart.Tool && !part.isExecuted && !part.isPending &&
+            (!resumeOnly || part.canResumeExecution)
+        ) index to part else null
+    }
+    var reply = this
+    suspend fun record(index: Int, result: Result<UIMessagePart.Tool>) {
+        currentCoroutineContext().ensureActive()
+        // Some providers reuse call IDs. Only replace the original part at this index.
+        val completed = resolve(parts[index] as UIMessagePart.Tool, result)
+        reply = reply.copy(parts = reply.parts.toMutableList().apply { this[index] = completed })
+        checkpoint(reply)
+    }
+    if (parallel && calls.size > 1) {
+        // Only the collector merges results and emits checkpoints, in completion order.
+        channelFlow<Pair<Int, Result<UIMessagePart.Tool>>> {
+            for ((index, tool) in calls) launch { send(index to execute(tool)) }
+        }.collect { (index, result) -> record(index, result) }
+    } else {
+        for ((index, tool) in calls) record(index, execute(tool))
+    }
+}
+
+internal suspend fun executeToolCall(
     tool: UIMessagePart.Tool,
     toolsInternal: List<Tool>,
     json: kotlinx.serialization.json.Json,
@@ -1401,6 +1485,8 @@ private suspend fun executeToolCall(
             }.getOrElse {
                 error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}")
             }
+            // 恢复旧会话时可能跳过新调用的审批分支。
+            check(!mustWaitForUser(tool.toolName, tool.approvalState, args)) { "User approval required" }
             Log.i(TAG, "generateText: executing tool ${toolDef.name} with args: $args")
 
             val result = toolDef.execute(args)
@@ -1410,39 +1496,16 @@ private suspend fun executeToolCall(
     }
 }
 
-/**
- * 将工具执行结果添加到列表中（处理成功和失败两种情况）
- */
-private fun addToolResult(
-    executedTools: ArrayList<UIMessagePart.Tool>,
+private fun resolveToolResult(
     tool: UIMessagePart.Tool,
     result: Result<UIMessagePart.Tool>,
     json: kotlinx.serialization.json.Json,
-) {
-    result.onSuccess { executedTools.add(it) }
-        .onFailure {
-            it.printStackTrace()
-            executedTools.add(
-                tool.copy(
-                    output = listOf(
-                        UIMessagePart.Text(
-                            json.encodeToString(
-                                buildJsonObject {
-                                    put(
-                                        "error",
-                                        JsonPrimitive(buildString {
-                                            // 只给模型类型+消息：堆栈对模型无用还浪费 token、泄漏内部路径
-                                            //（完整堆栈已通过 printStackTrace 进日志）
-                                            append("[${it.javaClass.name}] ${it.message}")
-                                        })
-                                    )
-                                }
-                            )
-                        )
-                    )
-                )
-            )
-        }
+): UIMessagePart.Tool = result.getOrElse { failure ->
+    failure.printStackTrace()
+    val error = buildJsonObject {
+        put("error", "[${failure.javaClass.name}] ${failure.message}")
+    }
+    tool.copy(output = listOf(UIMessagePart.Text(json.encodeToString(error))))
 }
 
 /**
@@ -1558,6 +1621,7 @@ private fun buildUserContext(
  */
 private fun UIMessage?.isBlankAssistantReply(): Boolean {
     if (this == null || role != MessageRole.ASSISTANT) return false
+    if (finishReason.finishWarning() != null) return false
     return parts.none { part ->
         part is UIMessagePart.Tool || (part is UIMessagePart.Text && part.text.isNotBlank())
     }

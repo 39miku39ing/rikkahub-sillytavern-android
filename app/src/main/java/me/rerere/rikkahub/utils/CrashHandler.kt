@@ -64,7 +64,7 @@ object CrashHandler {
                 // trace 是二进制 protobuf tombstone：按文本读会把非 UTF-8 字节全变成
                 // U+FFFD 永久损坏。这里读原始字节，提取内嵌可读字符串做摘要 + base64 存原文
                 val traceBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    runCatching { info.traceInputStream?.readBytes() }.getOrNull()
+                    runCatching { info.traceInputStream?.use { it.readBytes() } }.getOrNull()
                 } else null
                 writeCrashFile(
                     appContext,

@@ -2,7 +2,6 @@ package me.rerere.rikkahub.ui.pages.chat
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.net.Uri
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Book02
 import me.rerere.hugeicons.stroke.Book04
@@ -30,7 +29,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet as ModalBottomSheet
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
@@ -56,7 +55,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import me.rerere.rikkahub.utils.OpenFileResult
+import me.rerere.rikkahub.utils.launchFileAction
+import me.rerere.rikkahub.utils.shareFile
 import androidx.compose.runtime.mutableStateListOf
 import androidx.navigation3.runtime.NavKey
 import me.rerere.rikkahub.ui.context.Navigator
@@ -157,11 +160,13 @@ fun ChatExportSheet(
                     stringResource(id = R.string.chat_page_export_success, "Markdown")
                 OutlinedCard(
                     onClick = {
-                        exportToMarkdown(context, conversation, selectedMessages, exportOptions)
-                        toaster.show(
-                            markdownSuccessMessage,
-                            type = ToastType.Success
-                        )
+                        context.launchFileAction {
+                            val result = withContext(Dispatchers.IO) {
+                                exportToMarkdown(context, conversation, selectedMessages, exportOptions)
+                            }
+                            if (result == OpenFileResult.Launched) toaster.show(markdownSuccessMessage, type = ToastType.Success)
+                            result
+                        }
                         onDismissRequest()
                     },
                     modifier = Modifier.fillMaxWidth()
@@ -237,6 +242,7 @@ fun ChatExportSheet(
                                                 type = ToastType.Success
                                             )
                                         }.onFailure {
+                                            if (it is kotlinx.coroutines.CancellationException) throw it
                                             it.printStackTrace()
                                             toaster.show(
                                                 message = "Failed to export image: ${it.message}",
@@ -257,12 +263,12 @@ fun ChatExportSheet(
     }
 }
 
-private fun exportToMarkdown(
+private suspend fun exportToMarkdown(
     context: Context,
     conversation: Conversation,
     messages: List<UIMessage>,
     options: ExportOptions,
-) {
+): OpenFileResult {
     val filename = "chat-export-${LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"))}.md"
 
     val sb = buildAnnotatedString {
@@ -371,30 +377,9 @@ private fun exportToMarkdown(
         }
     }
 
-    try {
-        val dir = context.appTempFolder
-        val file = dir.resolve(filename)
-        if (!file.exists()) {
-            file.createNewFile()
-        } else {
-            file.delete()
-            file.createNewFile()
-        }
-        FileOutputStream(file).use {
-            it.write(sb.toString().toByteArray())
-        }
-
-        // Share the file
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            file
-        )
-        shareFile(context, uri, "text/markdown")
-
-    } catch (e: Exception) {
-        e.printStackTrace()
-    }
+    val file = context.appTempFolder.resolve(filename)
+    file.writeText(sb.toString())
+    return context.shareFile(file, "text/markdown", context.getString(R.string.chat_page_export_share_via))
 }
 
 private suspend fun exportToImage(
@@ -443,12 +428,9 @@ private suspend fun exportToImage(
         context.exportImage(activity, bitmap, filename)
 
         // Share the file
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            file
-        )
-        shareFile(context, uri, "image/png")
+        context.launchFileAction {
+            context.shareFile(file, "image/png", context.getString(R.string.chat_page_export_share_via))
+        }
     } finally {
         bitmap.recycle()
     }
@@ -777,19 +759,5 @@ private fun ChainOfThoughtScope.ExportedToolStep(
         },
         contentVisible = false,
         content = null,
-    )
-}
-
-private fun shareFile(context: Context, uri: Uri, mimeType: String) {
-    val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-        type = mimeType
-        putExtra(android.content.Intent.EXTRA_STREAM, uri)
-        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    context.startActivity(
-        android.content.Intent.createChooser(
-            intent,
-            context.getString(R.string.chat_page_export_share_via)
-        )
     )
 }

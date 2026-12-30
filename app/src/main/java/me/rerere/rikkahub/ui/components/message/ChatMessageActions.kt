@@ -72,6 +72,9 @@ import me.rerere.rikkahub.utils.removeBracketedContent
 import me.rerere.rikkahub.utils.toLocalString
 import me.rerere.rikkahub.utils.toMessageTimeString
 import me.rerere.ui.components.RikkaConfirmDialog
+import androidx.compose.ui.graphics.Color
+import me.rerere.rikkahub.ui.theme.LiquidGlassSymbol
+import me.rerere.rikkahub.ui.theme.isGlass
 import java.util.Locale
 
 @Composable
@@ -279,7 +282,7 @@ internal fun ChatMessageActionButton(
                 contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
             ),
         ) {
-            Icon(
+            LiquidGlassSymbol(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 modifier = Modifier.size(ActionIconSize),
@@ -306,23 +309,24 @@ fun ChatMessageActionsSheet(
     onSelectAndCopy: () -> Unit,
     isFavorite: Boolean = false,
     onToggleFavorite: (() -> Unit)? = null,
-    onWebViewPreview: () -> Unit,
+    onWebViewPreview: (() -> Unit)?,
     onMultiSelect: (() -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
-    ModalBottomSheet(
+    me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet(
         onDismissRequest = onDismissRequest,
         sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
     ) {
-        // WebView Preview (only show if message has text content)
-        val hasTextContent = message.parts.filterIsInstance<UIMessagePart.Text>()
-            .any { it.text.isNotBlank() }
+        // 用户主动预览 Markdown，代码样例、泛型及占位符均可含未配对的尖括号。
+        val hasTextContent = remember(message.parts) {
+            message.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() }
+        }
         val actions = buildList {
             if (onMultiSelect != null) {
                 add(MessageSheetAction(HugeIcons.CheckmarkSquare02, stringResource(R.string.chat_message_multi_select), onClick = onMultiSelect))
             }
             add(MessageSheetAction(HugeIcons.TextSelection, stringResource(R.string.select_and_copy), onClick = onSelectAndCopy))
-            if (hasTextContent) {
+            if (hasTextContent && onWebViewPreview != null) {
                 add(MessageSheetAction(HugeIcons.WebDesign01, stringResource(R.string.render_with_webview), onClick = onWebViewPreview))
             }
             add(MessageSheetAction(HugeIcons.Edit01, stringResource(R.string.edit), onClick = onEdit))
@@ -370,10 +374,21 @@ fun ChatMessageActionsSheet(
                             ListItemDefaults.segmentedColors()
                         },
                         leadingContent = {
-                            Icon(
-                                imageVector = action.icon,
-                                contentDescription = null,
-                            )
+                            if (me.rerere.rikkahub.ui.theme.LocalMaterialMode.current.isGlass) {
+                                me.rerere.rikkahub.ui.theme.LiquidGlassIconBadge(
+                                    icon = action.icon,
+                                    accentColor = if (action.destructive) MaterialTheme.colorScheme.error else Color.Unspecified,
+                                    tintStrength = if (action.destructive) 0.60f else 0f,
+                                    size = 30.dp,
+                                    iconSize = 16.dp,
+                                    cornerRadius = 9.dp,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = action.icon,
+                                    contentDescription = null,
+                                )
+                            }
                         },
                     ) {
                         Text(action.label)

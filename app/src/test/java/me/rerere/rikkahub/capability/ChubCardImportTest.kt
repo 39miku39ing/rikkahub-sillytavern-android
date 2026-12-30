@@ -11,6 +11,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
+internal fun loadChubCardFixture(): JsonObject {
+    val path = "capability/fictional-chub-v2.json"
+    val stream = checkNotNull(ChubCardImportTest::class.java.classLoader?.getResourceAsStream(path)) {
+        "缺少测试资源：$path"
+    }
+    return stream.bufferedReader(Charsets.UTF_8).use { Json.parseToJsonElement(it.readText()).jsonObject }
+}
+
 /**
  * Chub（charhub.io）导出的角色卡。
  *
@@ -21,19 +29,6 @@ import java.io.File
  * 这份测试确认解析路径能走通，以及那两处专有字段不会把解析带崩。
  */
 class ChubCardImportTest {
-
-    private val card: File? by lazy {
-        var dir: File? = File(System.getProperty("user.dir") ?: ".")
-        var found: File? = null
-        repeat(4) {
-            if (found == null && dir != null) {
-                val f = File(dir, "111.json")
-                if (f.exists()) found = f
-                dir = dir.parentFile
-            }
-        }
-        found
-    }
 
     private fun read(rel: String): String {
         val cwd = File(System.getProperty("user.dir") ?: ".")
@@ -48,8 +43,7 @@ class ChubCardImportTest {
     private val importer get() =
         read("src/main/java/me/rerere/rikkahub/ui/pages/assistant/detail/AssistantImporter.kt")
 
-    private fun root(): JsonObject =
-        Json.parseToJsonElement(card!!.readText()).jsonObject
+    private fun root(): JsonObject = loadChubCardFixture()
 
     @Test
     fun `it is a standard v2 card`() {
@@ -128,7 +122,7 @@ class ChubCardImportTest {
         // 这份卡没有角色书（JSON null，不是缺字段）
         assertTrue(
             "character_book 为 null",
-            data["character_book"] == null || data["character_book"] is JsonNull,
+            data["character_book"] is JsonNull,
         )
     }
 }

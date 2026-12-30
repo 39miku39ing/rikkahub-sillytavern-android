@@ -39,6 +39,8 @@ data class TavernCharacterData(
     val depthPromptRole: String = "system",          // depth_prompt.role（官方默认 system）
     // 内嵌世界书
     val embeddedBook: TavernEmbeddedBook? = null,
+    // 物化后原文只供卡片编辑、导出；解绑或删除外置书也不恢复注入。
+    val embeddedBookMaterialized: Boolean = false,
 )
 
 @Serializable

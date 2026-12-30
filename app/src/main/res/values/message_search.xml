@@ -1,0 +1,3 @@
+<resources>
+    <string name="message_search_failed">Search failed. Try another keyword or rebuild the message index.</string>
+</resources>

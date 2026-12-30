@@ -19,6 +19,14 @@ class ProactiveMessageSettingTest {
     private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
     @Test
+    fun `changing assistant or following current clears the pin but reselecting preserves it`() {
+        val pinned = ProactiveMessageSetting(enabled = true, assistantId = "a", conversationId = "chat")
+        assertEquals(pinned, pinned.selectAssistant("a"))
+        assertEquals(pinned.copy(assistantId = "b", conversationId = ""), pinned.selectAssistant("b"))
+        assertEquals(pinned.copy(assistantId = "", conversationId = ""), pinned.selectAssistant(""))
+    }
+
+    @Test
     fun `zero or negative intervals are clamped to at least one`() {
         val s = ProactiveMessageSetting(minIntervalMinutes = 0, maxIntervalMinutes = -5).normalized()
         assertEquals(ProactiveMessageSetting.MIN_INTERVAL_MINUTES, s.minIntervalMinutes)

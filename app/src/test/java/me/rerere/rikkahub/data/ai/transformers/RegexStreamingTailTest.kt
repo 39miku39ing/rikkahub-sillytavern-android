@@ -12,7 +12,7 @@ import kotlin.uuid.Uuid
 
 /**
  * 流式期间正则只应用在正在生成的最后一条消息上：
- * 历史消息在 step 结束时已被写回正则结果，逐 chunk 全量重跑既卡顿又会二次替换。
+ * 已完成的历史楼层由展示层单独处理，预览不应再次替换它们。
  */
 class RegexStreamingTailTest {
 

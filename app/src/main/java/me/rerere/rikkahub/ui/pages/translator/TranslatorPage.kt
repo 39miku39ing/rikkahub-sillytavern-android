@@ -1,10 +1,12 @@
 package me.rerere.rikkahub.ui.pages.translator
 
+import me.rerere.rikkahub.ui.theme.pageCardGlass
 import android.content.ClipData
 import android.content.Intent
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -87,6 +89,8 @@ import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import me.rerere.rikkahub.utils.getText
 import org.koin.androidx.compose.koinViewModel
 import java.util.Locale
@@ -117,8 +121,10 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
     }
 
     Scaffold(
+        containerColor = CustomColors.topBarColors.containerColor,
         topBar = {
             TopAppBar(
+                colors = CustomColors.topBarColors,
                 title = {
                     Text(stringResource(R.string.translator_page_title))
                 },
@@ -254,16 +260,28 @@ private fun ModelMissingTip(modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun TranslationPanel(color: Color, content: @Composable () -> Unit) {
+    val glass = LocalMaterialMode.current.isGlass
+    val shape = MaterialTheme.shapes.extraLarge
+    val panel = if (glass && shape is RoundedCornerShape) {
+        Modifier.pageCardGlass(shape, color)
+    } else Modifier
+    Surface(
+        shape = shape,
+        color = if (glass) Color.Transparent else color,
+        contentColor = if (glass) MaterialTheme.colorScheme.onSurface else androidx.compose.material3.contentColorFor(color),
+        modifier = Modifier.fillMaxWidth().then(panel),
+        content = content,
+    )
+}
+
+@Composable
 private fun InputCard(
     text: String,
     onTextChange: (String) -> Unit,
     onPaste: () -> Unit,
 ) {
-    Surface(
-        shape = MaterialTheme.shapes.extraLarge,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+    TranslationPanel(MaterialTheme.colorScheme.surfaceContainerHigh) {
         Column(modifier = Modifier.animateContentSize()) {
             TextField(
                 value = text,
@@ -325,11 +343,7 @@ private fun ResultCard(
         if (hasResult) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
     )
 
-    Surface(
-        shape = MaterialTheme.shapes.extraLarge,
-        color = containerColor,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+    TranslationPanel(containerColor) {
         Column(
             modifier = Modifier
                 .animateContentSize()

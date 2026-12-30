@@ -10,6 +10,10 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.utils.FileSource
+import me.rerere.rikkahub.utils.classifyFileSource
+import me.rerere.rikkahub.utils.errorMessage
+import me.rerere.rikkahub.utils.openLocalOrRemoteFile
 
 /** 按包名启动应用（PackageManager，包可见性由 manifest 中 queries 声明保障） */
 internal fun buildLaunchAppTool(context: Context): Tool = Tool(
@@ -71,11 +75,11 @@ internal fun buildOpenUrlTool(context: Context): Tool = Tool(
         if (url.isNullOrBlank()) {
             return@Tool listOf(UIMessagePart.Text(deviceError("url is required").toString()))
         }
-        try {
-            val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
+        if (classifyFileSource(url) != FileSource.WEB) {
+            return@Tool listOf(UIMessagePart.Text(deviceError("Only HTTP(S) URLs are supported").toString()))
+        }
+        val error = context.openLocalOrRemoteFile(url).errorMessage()
+        if (error == null) {
             listOf(UIMessagePart.Text(
                 buildJsonObject {
                     put("success", true)
@@ -83,8 +87,8 @@ internal fun buildOpenUrlTool(context: Context): Tool = Tool(
                     put("message", "Opened URL: $url")
                 }.toString()
             ))
-        } catch (e: Exception) {
-            listOf(UIMessagePart.Text(deviceError(e.message ?: "Failed to open URL").toString()))
+        } else {
+            listOf(UIMessagePart.Text(deviceError(error).toString()))
         }
     }
 )

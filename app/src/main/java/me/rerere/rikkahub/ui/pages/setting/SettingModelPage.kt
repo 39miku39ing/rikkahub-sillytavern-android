@@ -48,6 +48,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.DEFAULT_AUTO_MODEL_ID
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.addSearchService
 import me.rerere.rikkahub.ui.components.ai.ModelField
 import me.rerere.rikkahub.ui.components.ai.ModelListSheet
 import me.rerere.rikkahub.ui.components.ai.ModelListState
@@ -104,7 +105,7 @@ fun SettingModelPage(vm: SettingVM = koinViewModel()) {
                         }
 
                         ModelSettingTab.SEARCH -> AddSearchProviderButton { options ->
-                            vm.updateSettings { it.copy(searchServices = listOf(options) + it.searchServices) }
+                            vm.updateSettings { it.addSearchService(options) }
                         }
 
                         ModelSettingTab.SPEECH -> {

@@ -8,6 +8,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import me.rerere.rikkahub.ui.theme.GlassPageCard as Card
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -20,6 +21,7 @@ import me.rerere.rikkahub.data.model.GroupChat
 import me.rerere.rikkahub.data.model.GroupActivationStrategy
 import me.rerere.rikkahub.data.model.GroupGenerationMode
 import me.rerere.rikkahub.data.repository.ConversationRepository
+import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.components.ai.ExtensionEmptyState
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
@@ -40,6 +42,7 @@ import kotlin.uuid.Uuid
 fun GroupChatListPage() {
     val settingsStore: SettingsStore = koinInject()
     val conversationRepository: ConversationRepository = koinInject()
+    val chatService: ChatService = koinInject()
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -281,7 +284,7 @@ fun GroupChatListPage() {
                         scope.launch {
                             target.conversationId?.let { conversationId ->
                                 conversationRepository.getConversationById(conversationId)?.let {
-                                    conversationRepository.deleteConversation(it)
+                                    if (!chatService.deleteConversation(it)) return@launch
                                 }
                             }
                             settingsStore.update { current ->

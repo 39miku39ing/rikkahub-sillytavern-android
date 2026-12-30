@@ -1,5 +1,6 @@
 package me.rerere.ui.markdown
 
+import android.util.Log
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
@@ -19,9 +20,10 @@ import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.mapNotNull
 
@@ -85,25 +87,84 @@ fun Markdown(
     }
 }
 
+private data class MarkdownCacheKey(
+    val content: String,
+    val softBreakAsLineBreak: Boolean,
+)
+
+private object MarkdownDocumentCache {
+    private const val MAX_ENTRIES = 128
+    private const val MAX_CONTENT_LENGTH = 65_536
+
+    private val map = object : LinkedHashMap<MarkdownCacheKey, MarkdownDocument>(MAX_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<MarkdownCacheKey, MarkdownDocument>?): Boolean {
+            return size > MAX_ENTRIES
+        }
+    }
+
+    fun getIfPresent(content: String, softBreakAsLineBreak: Boolean): MarkdownDocument? {
+        if (content.length > MAX_CONTENT_LENGTH) return null
+        val key = MarkdownCacheKey(content, softBreakAsLineBreak)
+        synchronized(map) {
+            return map[key]
+        }
+    }
+
+    fun getOrParse(content: String, softBreakAsLineBreak: Boolean): MarkdownDocument {
+        if (content.length > MAX_CONTENT_LENGTH) {
+            return parseMarkdown(content, softBreakAsLineBreak)
+        }
+        val key = MarkdownCacheKey(content, softBreakAsLineBreak)
+        synchronized(map) {
+            map[key]?.let { return it }
+        }
+        val parsed = parseMarkdown(content, softBreakAsLineBreak)
+        synchronized(map) {
+            map[key] = parsed
+        }
+        return parsed
+    }
+}
+
 /**
  * 解析 [content] 并在它变化时更新。
  *
- * 首次解析是同步的，保证第一帧就有内容；之后的更新在后台线程进行。
- * 更新比解析快时只解析最新的内容，中间的版本直接跳过。
+ * 首次解析优先命中进程级 LRU 缓存（避免退栈重建或列表复用时重复解析），未命中时同步解析保证首帧有内容；
+ * 之后的流式更新在后台线程进行，更新比解析快时只解析最新内容。
  */
 @Composable
 fun rememberMarkdownDocument(content: String, softBreakAsLineBreak: Boolean = true): MarkdownDocument {
     val state = remember(softBreakAsLineBreak) {
-        mutableStateOf(parseMarkdown(content, softBreakAsLineBreak))
+        mutableStateOf(MarkdownDocumentCache.getOrParse(content, softBreakAsLineBreak))
     }
     val currentContent by rememberUpdatedState(content)
-    LaunchedEffect(state) {
+    LaunchedEffect(state, softBreakAsLineBreak) {
         snapshotFlow { currentContent }
+            .distinctUntilChanged()
             .conflate()
-            .filter { it != state.value.source }
-            .mapNotNull { runCatching { parseMarkdown(it, softBreakAsLineBreak) }.getOrNull() }
+            // 优先查 LRU 缓存（如多分支横滑切回已有分支 0 重复解析）；未命中则流式直接 parseMarkdown 不冲刷 128 条历史缓存
+            .mapNotNull { text ->
+                if (text == state.value.source) {
+                    null
+                } else {
+                    MarkdownDocumentCache.getIfPresent(text, softBreakAsLineBreak)
+                        ?: try {
+                            parseMarkdown(text, softBreakAsLineBreak)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w("Markdown", "Markdown parse failed", e)
+                            null
+                        }
+                }
+            }
             .flowOn(Dispatchers.Default)
-            .collect { state.value = it }
+            .collect { parsed ->
+                // 提交前核对最新内容，杜绝 A -> B -> A 快速切换时过期后台解析结果 B 覆盖最新分支 A
+                if (parsed.source == currentContent) {
+                    state.value = parsed
+                }
+            }
     }
     return state.value
 }

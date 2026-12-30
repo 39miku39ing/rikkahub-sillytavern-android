@@ -56,6 +56,7 @@ import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.ui.theme.GlassPageCard
 import androidx.compose.ui.res.stringResource
 import me.rerere.rikkahub.R
 import org.json.JSONArray
@@ -233,7 +234,7 @@ private fun CoupleHome(relationship: CoupleRelationshipEntity, partnerName: Stri
     val days = TimeUnit.MILLISECONDS.toDays(System.currentTimeMillis() - relationship.startedAt) + 1
     LazyColumn(modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
-            Card(
+            GlassPageCard(
                 colors = CardDefaults.cardColors(containerColor = CustomColors.listItemColors.containerColor),
                 shape = RoundedCornerShape(20.dp),
                 modifier = Modifier.fillMaxWidth(),
@@ -253,7 +254,7 @@ private fun CoupleHome(relationship: CoupleRelationshipEntity, partnerName: Stri
 
 @Composable
 private fun FeatureCard(emoji: String, title: String, subtitle: String, onClick: () -> Unit) {
-    Card(
+    GlassPageCard(
         onClick = onClick,
         colors = CardDefaults.cardColors(containerColor = CustomColors.listItemColors.containerColor),
         shape = RoundedCornerShape(20.dp),
@@ -459,7 +460,7 @@ private fun MomentCard(
     var commentDraft by remember(post.id) { mutableStateOf("") }
     var confirmDelete by remember(post.id) { mutableStateOf(false) }
 
-    Card(
+    GlassPageCard(
         colors = CardDefaults.cardColors(containerColor = CustomColors.listItemColors.containerColor),
         shape = RoundedCornerShape(20.dp),
         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
@@ -1336,7 +1337,7 @@ private fun <T> EntryListPage(
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (entries.isEmpty()) item { Text(stringResource(R.string.couple_list_empty)) }
             items(entries) { entry ->
-                Card(
+                GlassPageCard(
                     colors = CardDefaults.cardColors(containerColor = CustomColors.listItemColors.containerColor),
                     shape = RoundedCornerShape(20.dp),
                     modifier = Modifier.fillMaxWidth(),

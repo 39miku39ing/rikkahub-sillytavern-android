@@ -93,10 +93,9 @@ class DataLossPreventionTest {
             "不应存在「取当前状态 -> 无条件 saveConversation」的写法",
             code.contains("saveConversation(conversationId, chatService.getConversationFlow(conversationId).value)"),
         )
-        // 重构后主动消息完全不碰 ChatService 的会话机制，
-        // 落库只经过 saveProactiveMessage 一次（带三重校验）。
-        assertTrue("写回应在 saveProactiveMessage 里完成",
-            code.contains("conversationRepository.updateConversation(updated)"))
+        assertTrue("主动消息必须先验证历史再追加",
+            code.contains("conversationRepository.appendProactiveMessages(base, replies)"))
+        assertFalse("主动消息不能整表覆盖会话", code.contains("conversationRepository.updateConversation("))
         assertFalse("不应再出现任何 chatService.saveConversation",
             code.contains("chatService.saveConversation"))
         // 出错后的清理路径不得再碰数据库

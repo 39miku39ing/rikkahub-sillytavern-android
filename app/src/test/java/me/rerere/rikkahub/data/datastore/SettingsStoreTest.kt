@@ -4,6 +4,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -30,6 +31,9 @@ import org.junit.rules.Timeout
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.uuid.Uuid
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.Lorebook
+import me.rerere.rikkahub.utils.JsonInstant
 
 class SettingsStoreTest {
     @get:Rule
@@ -53,6 +57,129 @@ class SettingsStoreTest {
     }
 
     private suspend fun reopened(): Settings = open().store.awaitLoaded()
+
+    @Test fun `one malformed book preserves raw list and bindings across full and incremental writes`() = runBlocking {
+        val book = Lorebook(name = "intact")
+        val ids = setOf(book.id, Uuid.random())
+        val assistant = Assistant(lorebookIds = ids, quickMessageIds = setOf(Uuid.random()))
+        val raw = """[ ${JsonInstant.encodeToString(book)}, {"id":"invalid"} ]"""
+        open().disk.edit {
+            it[SettingsStore.ASSISTANTS] = JsonInstant.encodeToString(listOf(assistant))
+            it[SettingsStore.LOREBOOKS] = raw
+        }
+        val opened = open()
+        val loaded = opened.store.awaitLoaded()
+        assertEquals(setOf("lorebooks"), loaded.failedFields)
+        assertEquals(ids, loaded.assistants.single().lorebookIds)
+        assertEquals(emptySet<Uuid>(), loaded.assistants.single().quickMessageIds)
+        opened.store.update { it.copy(themeId = "other") }
+        assertEquals(raw, opened.disk.data.first()[SettingsStore.LOREBOOKS])
+        opened.store.update { it.copy(assistants = listOf(it.assistants.single().copy(name = "renamed"))) }
+        val stored = opened.disk.data.first()
+        assertEquals(raw, stored[SettingsStore.LOREBOOKS])
+        assertEquals(ids, stored.toSettings().assistants.single().lorebookIds)
+        val reloaded = reopened()
+        assertEquals("other", reloaded.themeId)
+        assertEquals("renamed", reloaded.assistants.single().name)
+        assertEquals(ids, reloaded.assistants.single().lorebookIds)
+    }
+
+    @Test fun `repair and reset release only the requested field and keep recovery copies`() = runBlocking {
+        val book = Lorebook()
+        val assistant = Assistant(lorebookIds = setOf(book.id, Uuid.random()))
+        open().disk.edit {
+            it[SettingsStore.ASSISTANTS] = JsonInstant.encodeToString(listOf(assistant))
+            it[SettingsStore.LOREBOOKS] = "broken list"
+            it[SettingsStore.HUADENG_SETTINGS] = "broken object"
+            it[stringPreferencesKey("lorebooks_corrupt_0")] = "older"
+        }
+        val opened = open()
+        opened.store.update { it.copy(lorebooks = listOf(book)) }
+        val repaired = opened.disk.data.first()
+        assertEquals("older", repaired[stringPreferencesKey("lorebooks_corrupt_0")])
+        assertEquals("broken list", repaired[stringPreferencesKey("lorebooks_corrupt_1")])
+        assertEquals("broken object", repaired[SettingsStore.HUADENG_SETTINGS])
+        assertEquals(setOf(book.id), repaired.toSettings().assistants.single().lorebookIds)
+        opened.store.resetStoredField(SettingsStore.HUADENG_SETTINGS.name)
+        assertEquals("broken object", opened.disk.data.first()[stringPreferencesKey("huadeng_settings_corrupt_0")])
+        val reloaded = reopened()
+        assertEquals(emptySet<String>(), reloaded.failedFields)
+        assertEquals(listOf(book), reloaded.lorebooks)
+        assertEquals(HuaDengSettings(), reloaded.huadengSettings)
+    }
+
+    @Test fun `card import cannot merge into an unreadable list or clear its bindings`() = runBlocking {
+        val ids = setOf(Uuid.random())
+        val existing = Assistant(lorebookIds = ids)
+        open().disk.edit {
+            it[SettingsStore.ASSISTANTS] = JsonInstant.encodeToString(listOf(existing))
+            it[SettingsStore.LOREBOOKS] = "broken"
+        }
+        val opened = open()
+        val card = Assistant()
+        val failure = runCatching { opened.store.importAssistant(card, listOf(Lorebook())) }.exceptionOrNull()
+        assertEquals(IllegalArgumentException::class.java, failure?.javaClass)
+        assertEquals(0, opened.disk.writes.get())
+        opened.store.importAssistant(card, emptyList())
+        assertEquals("broken", opened.disk.data.first()[SettingsStore.LOREBOOKS])
+        val restored = reopened()
+        assertEquals(listOf(existing.id, card.id), restored.assistants.map { it.id })
+        assertEquals(ids, restored.assistants.first().lorebookIds)
+    }
+
+    @Test fun `terminal read failure wakes current and late startup collectors without writing defaults`() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val opened = open(gate)
+        val failure = java.io.IOException("unreadable settings")
+        val waiting = CompletableDeferred<Throwable?>()
+        launch(start = CoroutineStart.UNDISPATCHED) {
+            waiting.complete(runCatching { opened.store.settingsFlowRaw.first() }.exceptionOrNull())
+        }
+        gate.completeExceptionally(failure)
+        kotlinx.coroutines.withTimeout(5000) {
+            // Coroutine stack trace recovery may wrap the original exception in a copy.
+            fun assertReadFailure(error: Throwable?) {
+                assertEquals(failure.javaClass, error?.javaClass)
+                assertSame(failure, generateSequence(error) { it.cause }.last())
+            }
+            assertReadFailure(waiting.await())
+            assertReadFailure(runCatching { opened.store.awaitLoaded() }.exceptionOrNull())
+            assertReadFailure(runCatching { opened.store.settingsFlowRaw.first() }.exceptionOrNull())
+        }
+        assertEquals(true, opened.store.settingsFlow.value.init)
+        assertEquals(0, opened.disk.writes.get())
+    }
+
+    @Test fun `failed card import is never published by later settings writes`() = runBlocking {
+        val opened = open()
+        val assistant = Assistant()
+        val book = Lorebook()
+        opened.disk.writeGate = CompletableDeferred<Unit>().also { it.completeExceptionally(java.io.IOException("full")) }
+        val result = runCatching { opened.store.importAssistant(assistant, listOf(book)) }
+        assertEquals(java.io.IOException::class.java, result.exceptionOrNull()?.javaClass)
+        opened.disk.writeGate = null
+        opened.store.update { it.copy(titlePrompt = "next") }
+        val saved = reopened()
+        assertFalse(saved.assistants.any { it.id == assistant.id })
+        assertFalse(saved.lorebooks.any { it.id == book.id })
+    }
+
+    @Test fun `slow card import preserves concurrent preferences and linked books`() = runBlocking {
+        val opened = open()
+        val assistant = Assistant()
+        val book = Lorebook()
+        val gate = CompletableDeferred<Unit>()
+        opened.disk.writeGate = gate
+        val job = launch { opened.store.importAssistant(assistant, listOf(book)) }
+        while (opened.disk.writes.get() == 0) delay(1)
+        assertFalse(opened.store.settingsFlow.value.assistants.any { it.id == assistant.id })
+        val change = launch(start = CoroutineStart.UNDISPATCHED) { opened.store.update { it.copy(titlePrompt = "edited") } }
+        gate.complete(Unit)
+        joinAll(job, change)
+        val saved = reopened()
+        assertEquals("edited", saved.titlePrompt)
+        assertEquals(book.id, saved.assistants.single { it.id == assistant.id }.lorebookIds.single())
+    }
 
     @Test
     fun `typing faster than the disk can write loses no keystroke`() = runBlocking {

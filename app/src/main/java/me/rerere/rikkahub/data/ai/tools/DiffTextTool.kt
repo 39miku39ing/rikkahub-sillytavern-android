@@ -1,8 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import android.content.Context
-import com.chaquo.python.Python
-import com.chaquo.python.android.AndroidPlatform
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -96,18 +94,11 @@ internal fun buildDiffTextTool(appContext: Context): Tool = Tool(
         val ignoreWs = obj["ignore_whitespace"]?.jsonPrimitive?.content?.toBoolean() ?: false
         val contextLines = obj["context"]?.jsonPrimitive?.content?.toIntOrNull() ?: 3
 
-        if (!Python.isStarted()) {
-            kotlinx.coroutines.runBlocking {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    Python.start(AndroidPlatform(appContext))
-                }
-            }
-        }
+        val py = pythonForTools(appContext)
 
         val executor = Executors.newSingleThreadExecutor()
         try {
             val future = executor.submit<String> {
-                val py = Python.getInstance()
                 val bridge = py.getModule("difftext")
                 bridge.callAttr(
                     "diff_entries",

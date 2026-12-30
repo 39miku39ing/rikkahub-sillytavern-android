@@ -54,7 +54,6 @@ import me.rerere.rikkahub.data.model.MediaCreationOutput
 import me.rerere.rikkahub.data.model.MediaCreationParams
 import me.rerere.rikkahub.data.model.MediaCreationRecord
 import me.rerere.rikkahub.data.model.MediaCreationSession
-import me.rerere.rikkahub.data.model.MediaCreationStatus
 import me.rerere.rikkahub.data.model.canSubmit
 import me.rerere.rikkahub.data.model.supportedBy
 import me.rerere.rikkahub.data.model.withRequired
@@ -593,7 +592,7 @@ class MediaCreationVM(
     suspend fun getSelectedOutputs(): List<MediaCreationOutput> {
         val selected = _selectedNodes.value.orEmpty()
         return repository.getSelectedRecordsOfSession(sessionId)
-            .filter { it.nodeId in selected && it.status == MediaCreationStatus.SUCCEEDED }
+            .filter { it.nodeId in selected }
             .flatMap { it.outputs }
     }
 

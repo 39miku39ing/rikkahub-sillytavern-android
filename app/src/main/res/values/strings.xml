@@ -1,5 +1,6 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <resources>
+  <string name="chat_history_incomplete">Some messages could not be loaded. Saving is disabled to protect your history. Reopen this conversation to try again.</string>
   <string name="about_page_author_repo">Author\'s Repo</string>
   <string name="about_page_author_repo_desc">Source code of this customized build</string>
   <string name="about_page_custom_build">Huadeng Custom Build %1$s / %2$s</string>
@@ -32,14 +33,17 @@
   <string name="assistant_extensions_page_tab_quick_messages">Quick Messages</string>
   <string name="assistant_extensions_page_tab_skills">Skills</string>
   <string name="assistant_extensions_page_title">Extensions</string>
+  <string name="assistant_importer_charx_missing_card_json">Archive is missing root card.json</string>
+  <string name="assistant_importer_charx_missing_card_json_manifest">Archive is missing root card.json. If this is a Backyard AI archive (BYAF), please convert it to CHARX or V3 card first.</string>
   <string name="assistant_importer_download_failed">Download failed: %s</string>
   <string name="assistant_importer_downloading">Downloading...</string>
   <string name="assistant_importer_file_too_large">File too large (max %1$d MB)</string>
   <string name="assistant_importer_import_failed">Import failed</string>
   <string name="assistant_importer_import_from_url">Import from URL</string>
   <string name="assistant_importer_import_success">Character card imported successfully</string>
+  <string name="assistant_importer_import_tavern_charx">Import Tavern Character Card (CHARX)</string>
   <string name="assistant_importer_import_tavern_json">Import Tavern Character Card (JSON)</string>
-  <string name="assistant_importer_import_tavern_png">Import Tavern Character Card (PNG)</string>
+  <string name="assistant_importer_import_tavern_png">Import Tavern Character Card (PNG / WebP)</string>
   <string name="assistant_importer_importing">Importing...</string>
   <string name="assistant_importer_invalid_url">Invalid URL (http/https only)</string>
   <string name="assistant_importer_merge_greetings">Merge multiple greetings as consecutive messages in one chat</string>
@@ -51,7 +55,7 @@
   <string name="assistant_importer_unnamed_character">Unnamed character</string>
   <string name="assistant_importer_unsupported_file_type">Unsupported file type: %s</string>
   <string name="assistant_importer_unsupported_spec">Unsupported spec: %s</string>
-  <string name="assistant_importer_url_hint">Paste character card URL (PNG or JSON)</string>
+  <string name="assistant_importer_url_hint">Paste character card URL (PNG, WebP, JSON or CHARX)</string>
   <string name="assistant_page_actions">Actions</string>
   <string name="assistant_page_add">Add</string>
   <string name="assistant_page_add_body">Add Body</string>
@@ -321,7 +325,9 @@
   <string name="chat_page_compress_not_enough_messages">Not enough messages to compress. Reduce the number of messages to keep or add more messages.</string>
   <string name="chat_page_compress_target_tokens">Target Token Size</string>
   <string name="chat_page_compress_custom_tokens">Custom</string>
-  <string name="chat_page_compress_warning">⚠️ Compressing context will reset all messages in the current conversation</string>
+  <string name="chat_page_compress_warning">A summary will replace older messages in this chat. Without a backup, those messages cannot be recovered.</string>
+  <string name="chat_page_compress_create_backup">Save a complete backup branch before compression</string>
+  <string name="chat_page_compress_backup_title">Pre-compression backup</string>
   <string name="chat_page_compressing">Compressing...</string>
   <string name="chat_page_conversation_system_prompt">Conversation System Prompt</string>
   <string name="chat_page_conversation_system_prompt_clear">Clear</string>
@@ -632,7 +638,10 @@
   <string name="extension_selector_mode_injections_empty">No mode injections available</string>
   <string name="extension_selector_quick_messages_empty">No quick messages available</string>
   <string name="extension_selector_skills_empty">No skills available</string>
-  <string name="extension_selector_tab_lorebooks">Lorebooks &amp; Presets</string>
+  <string name="extension_selector_tab_lorebooks">Lorebooks</string>
+  <string name="extension_content_disabled">Globally disabled</string>
+  <string name="extension_content_embedded">Embedded in character card · %1$d enabled entries · Read only</string>
+  <string name="extension_content_character_book">Character lorebook</string>
   <string name="extension_selector_tab_mode_injections">Mode Injections</string>
   <string name="extension_selector_tab_quick_messages">Quick Messages</string>
   <string name="extension_selector_tab_skills">Skills</string>
@@ -1157,6 +1166,10 @@
   <string name="plugin_action_create">Create</string>
   <string name="plugin_action_delete">Delete</string>
   <string name="plugin_action_save">Save</string>
+  <string name="plugin_empty_title">No plugins installed</string>
+  <string name="plugin_empty_hint">Choose a ZIP file containing %1$s and the entry script. A JSON file alone cannot be imported.</string>
+  <string name="plugin_empty_import">Import plugin ZIP</string>
+  <string name="plugin_empty_directory">Install location: Shared storage/%1$s/&lt;plugin ID&gt;/</string>
   <string name="plugin_card_has_settings">⚙ %1$d settings</string>
   <string name="plugin_create_folder_label">Folder name</string>
   <string name="plugin_create_folder_title">New folder</string>
@@ -2146,7 +2159,7 @@
   <string name="setting_theme_page_import_theme">Import</string>
   <string name="setting_theme_page_export_success">Theme JSON copied to clipboard</string>
   <string name="setting_theme_page_import_success">Theme imported successfully</string>
-  <string name="setting_theme_page_dynamic_color_hint">Dynamic color is enabled. Disable it in Preferences &gt; Theme to use custom themes.</string>
+  <string name="setting_theme_page_dynamic_color_hint">Dynamic color is on. Your palette selection is saved for when dynamic color is off.</string>
   <string name="setting_page_tts_service">Speech Services</string>
   <string name="setting_page_tts_service_desc">Configure text-to-speech and speech recognition providers</string>
   <string name="setting_page_tts_settings">TTS Settings</string>
@@ -2156,14 +2169,14 @@
   <string name="setting_page_web_server_desc">Allow you access RikkaHub via Web</string>
   <string name="setting_page_web_server_error">Error</string>
   <string name="setting_page_web_server_jwt_enable">Enable authentication</string>
-  <string name="setting_page_web_server_jwt_enable_desc">Require password verification when accessing the web interface</string>
+  <string name="setting_page_web_server_jwt_enable_desc">Off by default. Stop the server and set a password before enabling JWT. Without JWT, anyone who can reach the server can access the API.</string>
   <string name="setting_page_web_server_lan_address">LAN Address</string>
   <string name="setting_page_web_server_local_address">Local Address</string>
   <string name="setting_page_web_server_localhost_only">Only localhost</string>
-  <string name="setting_page_web_server_localhost_only_desc">Listen only on localhost (127.0.0.1), disable LAN and mDNS access</string>
+  <string name="setting_page_web_server_localhost_only_desc">Local only by default (127.0.0.1). Enable JWT before allowing LAN access.</string>
   <string name="setting_page_web_server_mdns_address">mDNS Address</string>
   <string name="setting_page_web_server_password">Access password</string>
-  <string name="setting_page_web_server_password_desc">Password required for web interface access</string>
+  <string name="setting_page_web_server_password_desc">Used only when JWT is enabled.</string>
   <string name="setting_page_web_server_port">Port</string>
   <string name="setting_page_web_server_port_desc">Web server listen port (1024-65535)</string>
   <string name="setting_page_web_server_start">Start</string>
@@ -2603,7 +2616,10 @@
   <string name="theme_name_autumn">Autumn Yellow</string>
   <string name="theme_name_black">Neutral Black</string>
   <string name="theme_name_claude">Claude</string>
-  <string name="theme_name_liquid_glass">Liquid Glass</string>
+  <string name="theme_name_liquid_glass">Frosted Liquid Glass</string>
+  <string name="theme_name_classic_glass">Classic Liquid Glass</string>
+  <string name="theme_glass_frosted_detail">Soft frost · Still aurora</string>
+  <string name="theme_glass_classic_detail">Clear refraction · Bright edges</string>
   <string name="theme_name_minimal">Minimal White</string>
   <string name="theme_name_ocean">Ocean Blue</string>
   <string name="theme_name_sakura">Sakura Pink</string>
@@ -3125,6 +3141,7 @@
   <string name="setting_page_media">Media</string>
   <string name="setting_page_media_desc">Image and video generation providers, asset upload</string>
   <string name="setting_media_page_providers">Providers</string>
+  <string name="setting_media_page_chat_image_hint">These providers are for Media Creation only. Choose the default for the chat image tool under Settings → Models &amp; Services → Model → Image Generation Model.</string>
   <string name="setting_media_page_edit_provider">Edit provider</string>
   <string name="setting_media_page_add_provider">Add provider</string>
   <string name="setting_media_page_empty">No media generation providers yet. Tap + at the top to add one.</string>
@@ -3400,9 +3417,9 @@
   <string name="onboarding_api_key">API Key</string>
   <string name="onboarding_paste_here">Paste here</string>
   <string name="onboarding_testing">Testing…</string>
-  <string name="onboarding_test">Test</string>
+  <string name="onboarding_test">Save and refresh models</string>
   <string name="onboarding_custom_api">Custom API</string>
-  <string name="onboarding_custom_api_desc">Use your own relay or self-hosted service</string>
+  <string name="onboarding_custom_api_desc">Add a provider. The same name and URL update one entry during this setup. Edit existing providers in Settings.</string>
   <string name="onboarding_base_url">API endpoint</string>
   <string name="onboarding_name_optional">Name (optional)</string>
   <string name="onboarding_name_placeholder">Any name</string>
@@ -3796,7 +3813,7 @@
   <string name="rescue_page_action_failed">Operation failed</string>
   <string name="backup_page_import_cherry_desc">Import providers from a Cherry Studio backup ZIP.</string>
   <string name="setting_model_page_image_model">Image Generation Model</string>
-  <string name="setting_model_page_image_model_desc">Default image model used by Couple Space, Tavern cards, and image generation tools</string>
+  <string name="setting_model_page_image_model_desc">Default for the chat image tool, Couple Space, and Tavern cards. Set up Media Creation separately under Media → Providers.</string>
   <string name="setting_provider_page_novelai_api_token">Persistent API Token</string>
   <string name="setting_provider_page_novelai_api_token_hint">Use your NovelAI Persistent API Token (pst-…) or Bearer token</string>
   <string name="setting_provider_page_novelai_image_base_url">Image API Base URL</string>
@@ -3840,7 +3857,10 @@
   <string name="setting_provider_page_test_tool_call_unsupported">Skipped (NovelAI /oa/v1 does not support OpenAI tools)</string>
   <string name="setting_provider_page_test_image_only_hint">Image-only provider: testing account subscription &amp; model list without generating a billable image.</string>
   <string name="local_tool_generate_image_title">Generate Image</string>
-  <string name="local_tool_generate_image_desc">Let the assistant generate images with your configured image generation model (e.g. NovelAI)</string>
+  <string name="local_tool_generate_image_desc">Let the assistant generate images in chat. Choose its default under Settings → Models &amp; Services → Model → Image Generation Model. Media Creation uses separate providers.</string>
   <string name="setting_page_preferences_network_force_http1">Force HTTP/1.1</string>
   <string name="setting_page_preferences_network_force_http1_desc">Try enabling this if long conversations fail with \"stream was reset\" behind some proxies. Takes effect after restarting the app.</string>
+  <string name="theme_palette_sky">Sky blue</string>
+  <string name="glass_style_inactive">Saved for when the glass material is active.</string>
+  <string name="settings_load_failed">Settings could not be loaded. Check storage and restart the app. Do not clear app data.</string>
 </resources>

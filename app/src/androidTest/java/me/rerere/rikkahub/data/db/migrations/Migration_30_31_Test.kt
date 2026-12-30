@@ -26,10 +26,10 @@ class Migration_30_31_Test {
 
     @Test
     fun backfillsUsageOfAssistantMessagesInAllBranches() {
-        helper.createDatabase(testDb, 30).apply {
+        helper.createDatabase(testDb, 32).apply {
             execSQL(
-                "INSERT INTO ConversationEntity (id, assistant_id, title, nodes, create_at, update_at) " +
-                    "VALUES ('conv', 'assistant', 'Test', '[]', 1000, 1000)"
+                "INSERT INTO ConversationEntity (id, assistant_id, title, nodes, create_at, update_at, config, rolling_context_summary) " +
+                    "VALUES ('conv', 'assistant', 'Test', '[]', 1000, 1000, '', '')"
             )
             insertNode(
                 "node-1",
@@ -55,7 +55,7 @@ class Migration_30_31_Test {
             close()
         }
 
-        val db = helper.runMigrationsAndValidate(testDb, 31, true, Migration_30_31)
+        val db = helper.runMigrationsAndValidate(testDb, 34, true, Migration_32_33, Migration_33_34)
 
         val rows = db.query(
             "SELECT created_at, source, model_id, model_name, assistant_id, conversation_id, " +

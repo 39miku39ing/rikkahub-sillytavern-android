@@ -38,7 +38,7 @@ features:
     link: /tavern/character-card
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><path d="M16.5 13.4v6.2M13.4 16.5h6.2"/></svg>'
     title: 插件系统
-    details: QuickJS 沙箱插件 ZIP 导入，AI 可直接调用插件工具，内置三个实用插件开箱即用。
+    details: 导入 ZIP，为 AI 添加工具，也能在聊天侧栏打开小程序、在对话末尾使用快捷操作。
     link: /extensions/plugins
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="3"/><path d="M10.5 18.5h3"/></svg>'
     title: 手机增强

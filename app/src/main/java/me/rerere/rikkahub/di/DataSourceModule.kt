@@ -1,8 +1,6 @@
 package me.rerere.rikkahub.di
 
 import android.content.Context
-import androidx.room.Room
-import androidx.room.RoomDatabase
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
 import io.ktor.client.HttpClient
@@ -23,11 +21,6 @@ import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.ai.MemoryConsolidator
 import me.rerere.rikkahub.data.ai.RequestLoggingInterceptor
 import me.rerere.rikkahub.data.ai.TranslationHandler
-import androidx.sqlite.db.SupportSQLiteDatabase
-import io.requery.android.database.sqlite.RequerySQLiteOpenHelperFactory
-import io.requery.android.database.sqlite.SQLiteCustomExtension
-import me.rerere.rikkahub.data.db.fts.SimpleDictManager
-import me.rerere.rikkahub.data.db.migrations.AppDatabaseMigrations
 import me.rerere.rikkahub.data.ai.UsageRecorder
 import me.rerere.rikkahub.data.ai.account.ProviderAccountManager
 import me.rerere.rikkahub.data.ai.mcp.McpManager
@@ -51,11 +44,14 @@ import me.rerere.rikkahub.service.memoryDreamKeepAlive
 import me.rerere.search.SearchService
 import me.rerere.workspace.ProotShellRunner
 import me.rerere.workspace.WorkspaceBindMount
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.logging.HttpLoggingInterceptor
 import org.koin.dsl.module
+import org.koin.dsl.onClose
 import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import java.util.Locale
@@ -66,66 +62,14 @@ import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 // 强制 HTTP/1.1 开关：OkHttpClient 启动时构建，协议只能此刻决定，改完要重启
 const val FORCE_HTTP1_PREFERENCE = "network_force_http1"
 
+private class SharedTransport(val client: OkHttpClient, val monitor: DefaultNetworkMonitor)
+
 val dataSourceModule = module {
     single {
         SettingsStore(context = get(), scope = get())
     }
 
-    single {
-        val context: Context = get()
-        Room.databaseBuilder(context, AppDatabase::class.java, "rikka_hub")
-            .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
-            // 从更高版本回退安装时库版本会高于本版 schema，清库重建而不是直接崩
-            .fallbackToDestructiveMigrationOnDowngrade(true)
-            // 迁移链与备份恢复用的 AppDatabaseFactory 取自同一份 AppDatabaseMigrations.HANDWRITTEN，
-            // 不再两处各写一份列表（历史上补链只补一处，导致恢复旧备份报 migration not found）
-            .addMigrations(*AppDatabaseMigrations.HANDWRITTEN)
-            .addCallback(object : RoomDatabase.Callback() {
-                override fun onOpen(db: SupportSQLiteDatabase) {
-                    val dictDir = SimpleDictManager.extractDict(context)
-                    val cursor = db.query("SELECT jieba_dict(?)", arrayOf(dictDir.absolutePath))
-                    cursor.use {
-                        if (it.moveToFirst()) {
-                            val result = it.getString(0)
-                            val success = result?.trimEnd('/') == dictDir.absolutePath.trimEnd('/')
-                            if (!success) {
-                                android.util.Log.e(
-                                    "DataSourceModule",
-                                    "jieba_dict failed: $result, path=${dictDir.absolutePath}"
-                                )
-                            }
-                        }
-                    }
-                    db.execSQL(
-                        """
-                        CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
-                            text,
-                            node_id UNINDEXED,
-                            message_id UNINDEXED,
-                            conversation_id UNINDEXED,
-                            title UNINDEXED,
-                            update_at UNINDEXED,
-                            tokenize = 'simple'
-                        )
-                        """.trimIndent()
-                    )
-                }
-            })
-            .openHelperFactory(
-                RequerySQLiteOpenHelperFactory(
-                    listOf(
-                RequerySQLiteOpenHelperFactory.ConfigurationOptions { options ->
-                    options.customExtensions.add(
-                        SQLiteCustomExtension(
-                            context.applicationInfo.nativeLibraryDir + "/libsimple",
-                            null
-                        )
-                    )
-                    options
-                }
-            )))
-            .build()
-    }
+    single { AppDatabaseFactory.create(get()) }
 
     single {
         AssistantTemplateLoader(settingsStore = get())
@@ -287,8 +231,9 @@ val dataSourceModule = module {
             usageRecorder = get(),
             memoryRepository = get(),
             conversationRepo = get(),
-            consolidationDao = get(),
+            database = get(),
             settingsStore = get(),
+            privateStorage = get<Context>().noBackupFilesDir,
         )
     }
 
@@ -309,23 +254,36 @@ val dataSourceModule = module {
         ConversationMetaGenerator(context = get(), providerManager = get(), usageRecorder = get())
     }
 
-    single<OkHttpClient> {
+    // 只共享路由和连接池，备份请求不应经过 AI 的日志、请求头和正文拦截器。
+    single {
         val settingsStore: SettingsStore = get()
-        val acceptLang = AcceptLanguageBuilder.fromAndroid(get())
-            .build()
+        val pool = ConnectionPool()
         java.net.Authenticator.setDefault(SettingsSocks5Authenticator(settingsStore))
-        val initialNetworkSetting = settingsStore.settingsFlow.value.networkSetting
-        val appliedProxySetting = AtomicReference(
-            Triple(
-                initialNetworkSetting.proxyUrl,
-                initialNetworkSetting.proxyUsername,
-                initialNetworkSetting.proxyPassword,
-            )
-        )
-        lateinit var client: OkHttpClient
-        client = OkHttpClient.Builder()
+        fun proxySetting() = settingsStore.settingsFlow.value.networkSetting.run {
+            Triple(proxyUrl, proxyUsername, proxyPassword)
+        }
+        val appliedProxySetting = AtomicReference(proxySetting())
+        val client = OkHttpClient.Builder()
+            .connectionPool(pool)
             .proxySelector(SettingsProxySelector(settingsStore))
             .proxyAuthenticator(SettingsProxyAuthenticator(settingsStore))
+            .addInterceptor { chain ->
+                val current = proxySetting()
+                if (appliedProxySetting.getAndSet(current) != current) pool.evictAll()
+                chain.proceed(chain.request())
+            }
+            .build()
+        SharedTransport(client, monitorDefaultNetwork(get<Context>(), pool::evictAll))
+    } onClose { transport ->
+        transport?.monitor?.close()
+        transport?.client?.connectionPool?.evictAll()
+    }
+
+    single<OkHttpClient> {
+        val settingsStore: SettingsStore = get()
+        val acceptLang = AcceptLanguageBuilder.fromAndroid(get()).build()
+        val client = get<SharedTransport>().client.newBuilder()
+            .dispatcher(Dispatcher())
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.MINUTES)
             .writeTimeout(120, TimeUnit.SECONDS)
@@ -339,16 +297,6 @@ val dataSourceModule = module {
                 }
             }
             .addInterceptor { chain ->
-                val networkSetting = settingsStore.settingsFlow.value.networkSetting
-                val currentProxySetting = Triple(
-                    networkSetting.proxyUrl,
-                    networkSetting.proxyUsername,
-                    networkSetting.proxyPassword,
-                )
-                if (appliedProxySetting.getAndSet(currentProxySetting) != currentProxySetting) {
-                    client.connectionPool.evictAll()
-                }
-
                 val originalRequest = chain.request()
                 val requestBuilder = originalRequest.newBuilder()
                     .addHeader(HttpHeaders.AcceptLanguage, acceptLang)
@@ -390,10 +338,20 @@ val dataSourceModule = module {
             }
             .addNetworkInterceptor(RequestLoggingInterceptor())
             .addInterceptor(AIRequestInterceptor())
-            .addInterceptor(HttpLoggingInterceptor().apply {
-                redactHeader("Proxy-Authorization")
-                level = HttpLoggingInterceptor.Level.HEADERS
-            })
+            .apply {
+                if (me.rerere.rikkahub.BuildConfig.DEBUG) {
+                    addInterceptor(HttpLoggingInterceptor().apply {
+                        redactHeader("Authorization")
+                        redactHeader("Proxy-Authorization")
+                        redactHeader("x-api-key")
+                        redactHeader("api-key")
+                        redactHeader("x-goog-api-key")
+                        redactHeader("Cookie")
+                        redactHeader("Set-Cookie")
+                        level = HttpLoggingInterceptor.Level.HEADERS
+                    })
+                }
+            }
             .build()
         client.also { SearchService.init(it, get()) }
     }
@@ -425,9 +383,12 @@ val dataSourceModule = module {
     }
 
     single<HttpClient> {
+        val transport = get<SharedTransport>()
         HttpClient(OkHttp) {
             engine {
+                preconfigured = transport.client
                 config {
+                    dispatcher(Dispatcher())
                     connectTimeout(20, TimeUnit.SECONDS)
                     readTimeout(10, TimeUnit.MINUTES)
                     writeTimeout(120, TimeUnit.SECONDS)
@@ -437,7 +398,7 @@ val dataSourceModule = module {
                 }
             }
         }
-    }
+    } onClose { it?.close() }
 
     single {
         S3Sync(
@@ -461,6 +422,7 @@ val dataSourceModule = module {
 
     single<Retrofit> {
         Retrofit.Builder()
+            .client(get<SharedTransport>().client)
             .baseUrl("https://api.rikka-ai.com")
             .addConverterFactory(get<Json>().asConverterFactory("application/json; charset=UTF8".toMediaType()))
             .build()

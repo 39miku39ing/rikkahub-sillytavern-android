@@ -8,7 +8,8 @@ import java.util.concurrent.TimeUnit
  * This is a lightweight alternative to Guava Cache to avoid concurrency issues.
  */
 class SimpleCache<K, V>(
-    private val expireAfterWriteMillis: Long
+    private val expireAfterWriteMillis: Long,
+    private val maxSize: Int = 512,
 ) {
     private data class CacheEntry<V>(
         val value: V,
@@ -32,6 +33,17 @@ class SimpleCache<K, V>(
     }
 
     fun put(key: K, value: V) {
+        if (maxSize > 0 && cache.size >= maxSize && !cache.containsKey(key)) {
+            cleanUp()
+            if (cache.size >= maxSize) {
+                // 超过容量上限时淘汰最早写入的一批条目，防止无界内存增长
+                val toRemove = (cache.size - maxSize + 1).coerceAtLeast(1)
+                cache.entries
+                    .sortedBy { it.value.timestamp }
+                    .take(toRemove)
+                    .forEach { cache.remove(it.key) }
+            }
+        }
         cache[key] = CacheEntry(value)
     }
 

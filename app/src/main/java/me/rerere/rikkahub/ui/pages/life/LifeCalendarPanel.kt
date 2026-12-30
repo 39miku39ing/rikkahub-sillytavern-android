@@ -11,6 +11,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import me.rerere.rikkahub.ui.theme.GlassPageCard as Card
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -24,8 +27,12 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
-import java.util.Locale
+import androidx.compose.ui.platform.LocalConfiguration
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.ui.pages.dateFromPickerMillis
+import me.rerere.rikkahub.ui.pages.localDateAt
+import me.rerere.rikkahub.ui.pages.localStartMillis
+import me.rerere.rikkahub.ui.pages.toDatePickerMillis
 import me.rerere.rikkahub.utils.l10n
 
 private data class LifeCalendarEvent(
@@ -321,6 +328,7 @@ private fun CalendarEventCard(
     onDelete: () -> Unit,
 ) {
     val category = calendarCategory(event.category)
+    val labelColor = if (LocalMaterialMode.current.isGlass) MaterialTheme.colorScheme.primary else category.dot
     val deleteText = stringResource(R.string.delete)
     Card(
         onClick = onEdit,
@@ -332,10 +340,10 @@ private fun CalendarEventCard(
         Row(Modifier.padding(14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Top) {
             Surface(modifier = Modifier.width(4.dp).height(62.dp), shape = RoundedCornerShape(99.dp), color = category.dot) {}
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(if (event.allDay) stringResource(R.string.life_calendar_all_day) else formatEventTime(event.eventAt), color = category.dot, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                Text(if (event.allDay) stringResource(R.string.life_calendar_all_day) else formatEventTime(event.eventAt), color = labelColor, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                 Text(event.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 if (event.detail.isNotBlank()) Text(event.detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, maxLines = 2)
-                Text("${category.emoji} ${stringResource(category.labelRes)}", color = category.dot, style = MaterialTheme.typography.labelSmall)
+                Text("${category.emoji} ${stringResource(category.labelRes)}", color = labelColor, style = MaterialTheme.typography.labelSmall)
             }
             Column(horizontalAlignment = Alignment.End) {
                 TextButton(onClick = onSystemCalendar, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) { Text(stringResource(R.string.life_calendar_sync)) }
@@ -350,7 +358,7 @@ private fun CalendarEmptyState(onAdd: () -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
-        color = Color(0xFFFFFBF8),
+        color = if (LocalMaterialMode.current.isGlass) MaterialTheme.colorScheme.surfaceContainerLow else Color(0xFFFFFBF8),
         border = BorderStroke(1.dp, Color(0xFFF1E5DE)),
     ) {
         Column(
@@ -422,7 +430,7 @@ private fun CalendarEventEditor(
                 }
                 if (!allDay) {
                     OutlinedButton(onClick = { showTimePicker = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                        Text("🕰 ${String.format(Locale.getDefault(), "%02d:%02d", hour, minute)}")
+                        Text("🕰 ${String.format(LocalConfiguration.current.locales[0], "%02d:%02d", hour, minute)}")
                     }
                 }
             }
@@ -448,10 +456,15 @@ private fun CalendarEventEditor(
     )
 
     if (showDatePicker) {
-        val state = rememberDatePickerState(initialSelectedDateMillis = date)
+        val state = rememberDatePickerState(initialSelectedDateMillis = localDateAt(date).toDatePickerMillis())
         DatePickerDialog(
             onDismissRequest = { showDatePicker = false },
-            confirmButton = { TextButton(onClick = { date = state.selectedDateMillis ?: date; showDatePicker = false }) { Text(confirmText) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    state.selectedDateMillis?.let { date = dateFromPickerMillis(it).localStartMillis() }
+                    showDatePicker = false
+                }) { Text(confirmText) }
+            },
             dismissButton = { TextButton(onClick = { showDatePicker = false }) { Text(cancelText) } },
         ) { DatePicker(state = state, showModeToggle = false) }
     }
@@ -599,8 +612,9 @@ private fun formatMonthTitle(value: Long): String {
 @Composable
 private fun formatSelectedDate(value: Long): String {
     val cal = Calendar.getInstance().apply { timeInMillis = value }
-    val weekday = cal.getDisplayName(Calendar.DAY_OF_WEEK, Calendar.LONG, Locale.getDefault()).orEmpty()
+    val weekday = cal.getDisplayName(Calendar.DAY_OF_WEEK, Calendar.LONG, LocalConfiguration.current.locales[0]).orEmpty()
     return stringResource(R.string.life_calendar_date_title, cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH), weekday)
 }
 
-private fun formatEventTime(value: Long): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(value))
+@Composable
+private fun formatEventTime(value: Long): String = SimpleDateFormat("HH:mm", LocalConfiguration.current.locales[0]).format(Date(value))

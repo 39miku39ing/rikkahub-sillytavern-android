@@ -17,26 +17,22 @@ internal object ActivePanelWebViewPool {
     const val MAX_ACTIVE_PANEL_WEBVIEWS = 16
 
     private val lock = Any()
-    private val lruKeys = LinkedHashSet<String>()
-    private val _activeKeys = MutableStateFlow<Set<String>>(emptySet())
-    val activeKeys: StateFlow<Set<String>> = _activeKeys.asStateFlow()
+    private val owners = LinkedHashMap<String, PanelRenderAttempt>()
+    private val _activeOwners = MutableStateFlow<Map<String, PanelRenderAttempt>>(emptyMap())
+    val activeOwners: StateFlow<Map<String, PanelRenderAttempt>> = _activeOwners.asStateFlow()
 
-    fun acquire(key: String) {
+    fun acquire(key: String, owner: PanelRenderAttempt) {
         val evicted = mutableListOf<String>()
         synchronized(lock) {
-            if (lruKeys.remove(key)) {
-                lruKeys.add(key)
-                publish()
-                return
-            }
-            while (lruKeys.size >= MAX_ACTIVE_PANEL_WEBVIEWS) {
-                val oldest = lruKeys.firstOrNull() ?: break
-                lruKeys.remove(oldest)
+            owners.remove(key)
+            while (owners.size >= MAX_ACTIVE_PANEL_WEBVIEWS) {
+                val oldest = owners.keys.firstOrNull() ?: break
+                owners.remove(oldest)
                 evicted += oldest
             }
-            lruKeys.add(key)
+            owners[key] = owner
             publish()
-            Log.i(POOL_TAG, "[panel-pool] acquire key=$key active=${lruKeys.size}/$MAX_ACTIVE_PANEL_WEBVIEWS")
+            Log.i(POOL_TAG, "[panel-pool] acquire key=$key active=${owners.size}/$MAX_ACTIVE_PANEL_WEBVIEWS")
         }
         for (old in evicted) {
             DetachedPanelWebViewCache.evictAndDestroy(old)
@@ -45,35 +41,33 @@ internal object ActivePanelWebViewPool {
 
     fun touch(key: String) {
         synchronized(lock) {
-            if (lruKeys.remove(key)) {
-                lruKeys.add(key)
-                publish()
-            }
+            owners.remove(key)?.let { owners[key] = it }
         }
     }
 
-    fun release(key: String) {
+    fun release(key: String, owner: PanelRenderAttempt) {
         synchronized(lock) {
-            if (lruKeys.remove(key)) {
+            if (owners[key] === owner) {
+                owners.remove(key)
                 publish()
-                Log.i(POOL_TAG, "[panel-pool] release key=$key active=${lruKeys.size}/$MAX_ACTIVE_PANEL_WEBVIEWS")
+                Log.i(POOL_TAG, "[panel-pool] release key=$key active=${owners.size}/$MAX_ACTIVE_PANEL_WEBVIEWS")
             }
         }
     }
 
-    fun isActive(key: String): Boolean = synchronized(lock) { lruKeys.contains(key) }
+    fun isActive(key: String): Boolean = synchronized(lock) { owners.containsKey(key) }
 
-    fun activeCount(): Int = synchronized(lock) { lruKeys.size }
+    fun activeCount(): Int = synchronized(lock) { owners.size }
 
     fun clearAll() {
         synchronized(lock) {
-            lruKeys.clear()
+            owners.clear()
             publish()
         }
     }
 
     private fun publish() {
-        _activeKeys.value = lruKeys.toSet()
+        _activeOwners.value = owners.toMap()
     }
 }
 
@@ -102,9 +96,12 @@ internal object DetachedPanelWebViewCache {
 
     fun size(): Int = synchronized(lock) { entries.size }
 
-    fun takeContainer(key: String): CachedPanelEntry? = synchronized(lock) {
-        val entry = entries.remove(key) ?: return null
+    fun takeContainer(key: String, owner: PanelMountState): CachedPanelEntry? = synchronized(lock) {
+        val entry = entries[key] ?: return null
+        if (entry.mountState !== owner || entry.webView == null) return null
+        entries.remove(key)
         mainHandler.post {
+            if (owner.isDisposed || owner.webView !== entry.webView || has(key)) return@post
             entry.webView?.let { wv ->
                 wv.onResume()
                 runCatching {
@@ -120,7 +117,6 @@ internal object DetachedPanelWebViewCache {
     }
 
     fun parkContainer(key: String, container: FrameLayout, mountState: PanelMountState) {
-        mountState.unbindCallbacks()
         val overflow = mutableListOf<CachedPanelEntry>()
         synchronized(lock) {
             val old = entries.put(key, CachedPanelEntry(key, container, mountState))
@@ -137,8 +133,11 @@ internal object DetachedPanelWebViewCache {
         overflow.forEach { destroy(it) }
     }
 
-    fun evictAndDestroy(key: String) {
-        val victim = synchronized(lock) { entries.remove(key) }
+    fun evictAndDestroy(key: String, owner: PanelMountState? = null) {
+        val victim = synchronized(lock) {
+            if (owner != null && entries[key]?.mountState !== owner) return
+            entries.remove(key)
+        }
         if (victim != null) {
             Log.i(POOL_TAG, "[panel-pool] cache evict key=$key cached=${size()}/$MAX_DETACHED_WEBVIEWS")
             destroy(victim)
@@ -156,7 +155,7 @@ internal object DetachedPanelWebViewCache {
 
     private fun destroy(entry: CachedPanelEntry) {
         mainHandler.post {
-            entry.mountState.release()
+            if (entry.mountState.webView === entry.webView) entry.mountState.release()
             (entry.container.parent as? ViewGroup)?.removeView(entry.container)
             entry.container.removeAllViews()
         }

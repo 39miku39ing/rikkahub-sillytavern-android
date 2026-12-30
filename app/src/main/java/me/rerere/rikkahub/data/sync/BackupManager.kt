@@ -10,10 +10,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.descriptors.elementNames
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -24,8 +28,11 @@ import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.AppDatabaseFactory
 import me.rerere.rikkahub.data.db.SQLiteConfiguration
 import me.rerere.rikkahub.data.files.FileFolders
-import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.files.MediaCreationFiles
+import me.rerere.rikkahub.data.model.Avatar
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
+import me.rerere.rikkahub.plugin.model.PluginScope
+import me.rerere.rikkahub.plugin.repository.PluginScopes
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
@@ -56,12 +63,26 @@ class BackupManager(
         try {
             val settings = settingsStore.awaitLoaded()
             ZipOutputStream(FileOutputStream(archive)).use { zip ->
+                val variables = if (upstreamCompatible) null else {
+                    TavernVariableStore.ensureInitialized(context)
+                    TavernVariableBackup.prepare(TavernVariableStore.flushForBackup(), settings)
+                }
                 zip.putNextEntry(ZipEntry("settings.json"))
-                val settingsJson = json.encodeSettings(settings, settingsStore.launchCountFlow.first())
+                val settingsJson = json.encodeSettings(
+                    variables?.settings ?: settings,
+                    settingsStore.launchCountFlow.first(),
+                    variables?.digest,
+                    if (upstreamCompatible) null else PluginScopes.snapshot(PluginScopes.read(context)),
+                )
                 val payload =
                     if (upstreamCompatible) UpstreamCompat.settingsJson(settingsJson, json) else settingsJson
                 zip.write(payload.toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
+                if (variables != null) {
+                    zip.putNextEntry(ZipEntry(TavernVariableBackup.ARCHIVE_PATH))
+                    zip.write(variables.bytes)
+                    zip.closeEntry()
+                }
                 if (includeDatabase) {
                     val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
                     DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
@@ -71,12 +92,13 @@ class BackupManager(
                 if (includeFiles) {
                     for (folder in ATTACHMENT_FOLDERS) {
                         val directory = File(context.filesDir, folder)
+                        if (Files.isSymbolicLink(directory.toPath())) continue
                         val files = if (folder in NESTED_ATTACHMENT_FOLDERS) {
-                            directory.walkTopDown().asSequence()
+                            directory.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }.asSequence()
                         } else {
                             directory.listFiles().orEmpty().asSequence()
                         }
-                        for (file in files.filter { it.isFile }) {
+                        for (file in files.filter { !Files.isSymbolicLink(it.toPath()) && it.isFile }) {
                             currentCoroutineContext().ensureActive()
                             // A media result still being downloaded is incomplete and gets renamed when it finishes.
                             if (folder == FileFolders.MEDIA_CREATION &&
@@ -107,6 +129,7 @@ class BackupManager(
                 val staging = restore.createStagingDirectory()
                 try {
                     val payload = File(staging, "payload")
+                    val stagedVariables = File(payload, TavernVariableBackup.PAYLOAD_PATH)
                     val stagedDatabase = File(payload, "database/${SQLiteConfiguration.DATABASE_NAME}")
                     val stagedWal = File(stagedDatabase.path + "-wal")
                     val seen = mutableSetOf<String>()
@@ -120,8 +143,12 @@ class BackupManager(
                             budget.consume(entry)
                             val target = when (entry.name) {
                                 "settings.json" -> File(staging, "settings.json")
+                                TavernVariableBackup.ARCHIVE_PATH -> stagedVariables
                                 DatabaseBackup.ARCHIVE_DATABASE -> if (includeDatabase) stagedDatabase else null
-                                DatabaseBackup.WAL -> if (includeDatabase) stagedWal else null
+                                in DatabaseBackup.WAL_NAMES -> if (includeDatabase) {
+                                    require(!stagedWal.exists()) { "Multiple WAL entries in database backup" }
+                                    stagedWal
+                                } else null
                                 DatabaseBackup.SHM -> null // Rebuilt by SQLite; never restore shared-memory state.
                                 else -> if (includeFiles && isAttachment(entry.name)) {
                                     PendingRestore.resolveInside(File(payload, "files"), entry.name)
@@ -133,14 +160,23 @@ class BackupManager(
                             check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs()) {
                                 "Cannot create backup staging directory"
                             }
+                            val isCoreMetadata = entry.name == "settings.json" ||
+                                target == stagedVariables ||
+                                entry.name == DatabaseBackup.ARCHIVE_DATABASE ||
+                                target == stagedWal
                             zip.getInputStream(entry).use { input ->
                                 FileOutputStream(target).use { output ->
-                                    input.copyTo(output)
-                                    output.fd.sync()
+                                    budget.copyWithLimit(entry.name, input, output)
+                                    if (isCoreMetadata) {
+                                        output.fd.sync()
+                                    }
                                 }
                             }
                             restoredEntries++
                         }
+                    }
+                    require(!includeDatabase || stagedDatabase.isFile) {
+                        "Selected database is missing from backup: ${DatabaseBackup.ARCHIVE_DATABASE}"
                     }
                     require(restoredEntries > 0) { "No selected data found in the backup" }
                     require(!stagedWal.exists() || stagedDatabase.exists()) { "Backup WAL has no matching database" }
@@ -159,22 +195,28 @@ class BackupManager(
                     }
 
                     val settingsFile = File(staging, "settings.json")
+                    require(!stagedVariables.exists() || settingsFile.isFile) { "Tavern variables require settings" }
                     if (settingsFile.exists()) {
+                        val original = settingsFile.readText()
+                        val originalFields = json.checkedSettingsObject(original)
+                        val scopes = originalFields.pluginScopes()
+                        val digest = TavernVariableBackup.validateStaged(stagedVariables, originalFields)
                         // 上游备份里的 TTS/ASR 提供商、消息部件可能本地没有对应类型，先丢掉读不懂
                         // 的条目，否则整份 settings.json 反序列化失败
                         val migrated = ForeignBackupCompat.sanitizeSettingsJson(
-                            SettingsJsonMigrator.migrate(settingsFile.readText()),
+                            SettingsJsonMigrator.migrate(original),
                             json,
                         )
+                        val fields = json.parseToJsonElement(migrated).jsonObject
                         val settings = remapAvatarFiles(
-                            json.decodeFromString<Settings>(migrated),
+                            json.decodeFromJsonElement(Settings.serializer(), fields),
                             File(payload, "files"),
                         )
                         require(!settings.init) { "Backup contains uninitialized settings" }
                         // Persist the migrated value once, including generated IDs, for restart/retry consistency.
                         PendingRestore.writeDurably(
                             settingsFile,
-                            json.encodeSettings(settings, json.launchCountOf(migrated))
+                            json.encodeSettings(settings, fields.launchCount(), digest, scopes)
                         )
                     }
                     currentCoroutineContext().ensureActive()
@@ -220,12 +262,28 @@ class BackupManager(
      */
     private fun remapAvatarFiles(settings: Settings, stagedFiles: File): Settings {
         val stagedUpload = File(stagedFiles, FileFolders.UPLOAD)
+        val localUpload = File(context.filesDir, FileFolders.UPLOAD)
         fun remap(avatar: Avatar): Avatar {
             if (avatar !is Avatar.Image) return avatar
-            val name = avatar.url.substringAfterLast('/').substringBefore('?')
-            if (name.isBlank()) return Avatar.Dummy
-            if (!File(stagedUpload, name).isFile) return Avatar.Dummy
-            return Avatar.Image(File(context.filesDir, "${FileFolders.UPLOAD}/$name").toUri().toString())
+            val url = avatar.url.trim()
+            if (url.startsWith("http://", ignoreCase = true) ||
+                url.startsWith("https://", ignoreCase = true) ||
+                url.startsWith("content://", ignoreCase = true)
+            ) {
+                return avatar
+            }
+            val rawName = url.substringAfterLast('/').substringBefore('?').substringBefore('#')
+            val name = android.net.Uri.decode(rawName).orEmpty()
+            if (name.isBlank() || name.contains('/') || name.contains('\\') || name == "." || name == "..") {
+                return Avatar.Dummy
+            }
+            val stagedFile = File(stagedUpload, name)
+            val localFile = File(localUpload, name)
+            return if (stagedFile.isFile || localFile.isFile) {
+                Avatar.Image(File(context.filesDir, "${FileFolders.UPLOAD}/$name").toUri().toString())
+            } else {
+                Avatar.Dummy
+            }
         }
         return settings.copy(
             assistants = settings.assistants.map { it.copy(avatar = remap(it.avatar)) },
@@ -244,9 +302,9 @@ class BackupManager(
 
     /**
      * 备份恢复资源预算（移植自 Rikkahub-Revised BackupRestoreBudget）：
-     * 限制条目数、单条目大小与总解压大小，防止恶意或损坏的归档耗尽磁盘/内存。
+     * 同时校验 ZIP 头与真实流式解压字节数，防止伪造 entry.size 绕过 zip 炸弹防护。
      */
-    private class BackupRestoreBudget(
+    internal class BackupRestoreBudget(
         private val maxEntries: Int = 100_000,
         private val maxEntryBytes: Long = 8L * 1024 * 1024 * 1024,
         private val maxTotalBytes: Long = 24L * 1024 * 1024 * 1024,
@@ -254,14 +312,32 @@ class BackupManager(
         private var entries = 0
         private var totalBytes = 0L
 
+        private fun entryLimit(name: String) = if (name == TavernVariableBackup.ARCHIVE_PATH) {
+            minOf(maxEntryBytes, TavernVariableBackup.MAX_BYTES)
+        } else maxEntryBytes
+
         fun consume(entry: ZipEntry) {
             entries += 1
             require(entries <= maxEntries) { "Backup archive has too many entries" }
-            val size = entry.size
-            if (size >= 0) {
-                require(size <= maxEntryBytes) { "Backup entry too large: ${entry.name}" }
-                totalBytes += size
+            val declaredSize = entry.size
+            if (declaredSize >= 0) {
+                require(declaredSize <= entryLimit(entry.name)) { "Backup entry too large: ${entry.name}" }
+                require(totalBytes + declaredSize <= maxTotalBytes) { "Backup archive too large to restore" }
+            }
+        }
+
+        fun copyWithLimit(entryName: String, input: java.io.InputStream, output: java.io.OutputStream) {
+            val buffer = ByteArray(64 * 1024)
+            val limit = entryLimit(entryName)
+            var entryBytes = 0L
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                entryBytes += read
+                totalBytes += read
+                require(entryBytes <= limit) { "Backup entry too large: $entryName" }
                 require(totalBytes <= maxTotalBytes) { "Backup archive too large to restore" }
+                output.write(buffer, 0, read)
             }
         }
     }
@@ -275,23 +351,52 @@ class BackupManager(
     companion object {
         private const val TAG = "BackupManager"
 
-        private val ATTACHMENT_FOLDERS =
-            listOf(FileFolders.UPLOAD, FileFolders.SKILLS, FileFolders.FONTS, FileFolders.MEDIA_CREATION)
-
         /** Backed up with their subdirectories; the other folders only contain top-level files. */
-        private val NESTED_ATTACHMENT_FOLDERS = setOf(FileFolders.SKILLS, FileFolders.MEDIA_CREATION)
+        private val NESTED_ATTACHMENT_FOLDERS =
+            setOf(FileFolders.SKILLS, FileFolders.MEDIA_CREATION, "sprites", "charx_assets", "workspaces")
+
+        private val ATTACHMENT_FOLDERS =
+            listOf(FileFolders.UPLOAD, "images", FileFolders.FONTS) + NESTED_ATTACHMENT_FOLDERS
 
         // 启动次数不在 Settings 里，备份文件里仍放在 settings.json 的这个字段，和旧备份保持一致
         private const val LAUNCH_COUNT_KEY = "launchCount"
 
-        private fun Json.encodeSettings(settings: Settings, launchCount: Int): String {
-            val fields = encodeToJsonElement(settings).jsonObject + (LAUNCH_COUNT_KEY to JsonPrimitive(launchCount))
+        // 旧版可以只写非默认字段。版本号、启动次数、未知键不能证明备份里有设置。
+        @OptIn(ExperimentalSerializationApi::class)
+        private val settingsKeys = Settings.serializer().descriptor.elementNames.toSet() - LAUNCH_COUNT_KEY
+
+        internal fun Json.checkedSettingsObject(encoded: String): JsonObject {
+            val fields = parseToJsonElement(encoded).jsonObject
+            require(fields.any { (key, value) -> key in settingsKeys && value != JsonNull }) {
+                "Backup contains no recognized settings"
+            }
+            return fields
+        }
+
+        private const val PLUGIN_SCOPES = "huadengPluginScopes"
+
+        internal fun JsonObject.pluginScopes(): Map<String, PluginScope>? = this[PLUGIN_SCOPES]?.let {
+            // Strict decoding rejects damaged restrictions before publishing the restore.
+            Json.decodeFromJsonElement<Map<String, PluginScope>>(it)
+        }
+
+        internal fun Json.encodeSettings(settings: Settings, launchCount: Int, variableDigest: String? = null): String =
+            encodeSettings(settings, launchCount, variableDigest, pluginScopes = null)
+
+        internal fun Json.encodeSettings(
+            settings: Settings, launchCount: Int, variableDigest: String? = null,
+            pluginScopes: Map<String, PluginScope>?,
+        ): String {
+            val fields = encodeToJsonElement(settings).jsonObject.toMutableMap()
+            fields[LAUNCH_COUNT_KEY] = JsonPrimitive(launchCount)
+            fields[SettingsJsonMigrator.VERSION_KEY] = JsonPrimitive(SettingsJsonMigrator.CURRENT_VERSION)
+            if (variableDigest != null) fields[TavernVariableBackup.DIGEST_KEY] = JsonPrimitive(variableDigest)
+            if (pluginScopes != null) fields[PLUGIN_SCOPES] = Json.encodeToJsonElement(pluginScopes)
             return encodeToString(JsonObject(fields))
         }
 
         // 更早的备份没有这个字段，按 0 恢复，和它还在 Settings 里时的默认值一致
-        private fun Json.launchCountOf(settingsJson: String): Int =
-            parseToJsonElement(settingsJson).jsonObject[LAUNCH_COUNT_KEY]?.jsonPrimitive?.intOrNull ?: 0
+        private fun JsonObject.launchCount(): Int = this[LAUNCH_COUNT_KEY]?.jsonPrimitive?.intOrNull ?: 0
 
         private fun pendingRestore(context: Context) = PendingRestore(
             root = File(context.noBackupFilesDir, "backup-restore"),
@@ -302,10 +407,13 @@ class BackupManager(
         /** Must finish before Koin, Room, SettingsStore or any background consumers are initialized. */
         suspend fun applyPendingRestore(context: Context, json: Json): Boolean = withContext(Dispatchers.IO) {
             pendingRestore(context).apply { settingsJson ->
+                val fields = json.checkedSettingsObject(settingsJson)
+                TavernVariableBackup.verifyInstalled(context.filesDir, fields)
                 SettingsStore.restoreBeforeInitialization(
                     context = context,
-                    settings = json.decodeFromString<Settings>(settingsJson),
-                    launchCount = json.launchCountOf(settingsJson),
+                    settings = json.decodeFromJsonElement(Settings.serializer(), fields),
+                    launchCount = fields.launchCount(),
+                    pluginScopes = fields.pluginScopes().orEmpty(),
                 )
             }
         }

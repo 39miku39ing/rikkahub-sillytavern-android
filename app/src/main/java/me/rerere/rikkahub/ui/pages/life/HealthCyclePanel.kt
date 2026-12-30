@@ -21,6 +21,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import me.rerere.rikkahub.ui.theme.GlassPageCard
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -41,7 +44,7 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
-import java.util.Locale
+import androidx.compose.ui.platform.LocalConfiguration
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 import me.rerere.rikkahub.utils.l10n
@@ -81,6 +84,7 @@ private val flowOptions = listOf("少量", "中等", "较多")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HealthCyclePanel() {
+    val glass = LocalMaterialMode.current.isGlass
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences(HEALTH_PREFS, Context.MODE_PRIVATE) }
     var periods by remember { mutableStateOf(loadPeriods(context)) }
@@ -147,17 +151,17 @@ fun HealthCyclePanel() {
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
-            Surface(
+            GlassPageCard(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(30.dp),
-                color = Color(0xFFFFF1F5),
-                border = BorderStroke(1.dp, Color(0xFFF0CBD7)),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF1F5), contentColor = LocalContentColor.current),
+                border = if (glass) null else BorderStroke(1.dp, Color(0xFFF0CBD7)),
             ) {
                 Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("🌷 PERIOD & BODY", color = Color(0xFFB85F78), style = MaterialTheme.typography.labelLarge)
-                            Text(stringResource(R.string.life_health_title), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = Color(0xFF57454B))
+                            Text("🌷 PERIOD & BODY", color = if (glass) MaterialTheme.colorScheme.primary else Color(0xFFB85F78), style = MaterialTheme.typography.labelLarge)
+                            Text(stringResource(R.string.life_health_title), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = if (glass) LocalContentColor.current else Color(0xFF57454B))
                             Text(
                                 when {
                                     dayInPeriod != null && currentPeriod?.end != null -> stringResource(R.string.life_health_status_period_recorded, dayInPeriod)
@@ -167,7 +171,7 @@ fun HealthCyclePanel() {
                                     predictedStart != null -> stringResource(R.string.life_health_status_passed)
                                     else -> stringResource(R.string.life_health_status_empty)
                                 },
-                                color = Color(0xFF806B72),
+                                color = if (glass) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF806B72),
                             )
                         }
                         FilledTonalButton(onClick = { showSettings = true }, shape = RoundedCornerShape(16.dp)) { Text(settingsText) }
@@ -218,11 +222,11 @@ fun HealthCyclePanel() {
         }
 
         item {
-            Surface(
+            GlassPageCard(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(26.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f)),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = if (glass) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f)),
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -238,11 +242,11 @@ fun HealthCyclePanel() {
 
         item {
             val log = logs.firstOrNull { it.date == selectedDate }
-            Surface(
+            GlassPageCard(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(24.dp),
-                color = Color(0xFFFFFAF7),
-                border = BorderStroke(1.dp, Color(0xFFEADDD7)),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFFFFAF7), contentColor = LocalContentColor.current),
+                border = if (glass) null else BorderStroke(1.dp, Color(0xFFEADDD7)),
             ) {
                 Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -252,7 +256,7 @@ fun HealthCyclePanel() {
                                     R.string.life_health_date_title,
                                     selectedDate.monthValue,
                                     selectedDate.dayOfMonth,
-                                    selectedDate.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, Locale.getDefault()),
+                                    selectedDate.dayOfWeek.getDisplayName(java.time.format.TextStyle.SHORT, LocalConfiguration.current.locales[0]),
                                 ),
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
@@ -273,12 +277,12 @@ fun HealthCyclePanel() {
         }
 
         item {
-            Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), color = Color(0xFFF4F0F8)) {
+            GlassPageCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = Color(0xFFF4F0F8), contentColor = LocalContentColor.current)) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(stringResource(R.string.life_health_ai_title), fontWeight = FontWeight.Bold, color = Color(0xFF735F82))
+                    Text(stringResource(R.string.life_health_ai_title), fontWeight = FontWeight.Bold, color = if (glass) LocalContentColor.current else Color(0xFF735F82))
                     Text(
                         stringResource(if (aiAllowed) R.string.life_health_ai_on else R.string.life_health_ai_off),
-                        color = Color(0xFF766E7B),
+                        color = if (glass) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFF766E7B),
                     )
                     Text(stringResource(R.string.life_health_ai_privacy), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -379,7 +383,16 @@ private fun HealthMonthCalendar(
                             border = if (isToday && !isSelected) BorderStroke(1.5.dp, Color(0xFFC9637D)) else null,
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Text(date.dayOfMonth.toString(), color = when { isSelected -> Color.White; date.month != month.month -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .35f); else -> MaterialTheme.colorScheme.onSurface }, style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    date.dayOfMonth.toString(),
+                                    color = when {
+                                        isSelected -> Color.White
+                                        (actual || predicted) && LocalMaterialMode.current.isGlass -> Color(0xFF57454B)
+                                        date.month != month.month -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .35f)
+                                        else -> MaterialTheme.colorScheme.onSurface
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
                                 if (hasLog) Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 3.dp).size(4.dp)) { Surface(Modifier.fillMaxSize(), shape = CircleShape, color = if (isSelected) Color.White else Color(0xFF8B75A0)) {} }
                             }
                         }

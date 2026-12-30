@@ -9,7 +9,6 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -17,7 +16,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.common.http.await
@@ -136,7 +134,7 @@ class MediaCreationService(
     }
 
     /**
-     * 重新执行失败或已取消的记录。服务端还有任务时接着查询，否则重新提交。
+     * 只恢复已有任务或下载。需要重新提交时由用户确认计费后另建版本，原记录及文件不变。
      */
     suspend fun retry(recordId: Uuid) = inAppScope {
         val sessionId = repository.getRecord(recordId)?.sessionId ?: return@inAppScope
@@ -144,18 +142,8 @@ class MediaCreationService(
         val job = register(recordId, sessionId) ?: return@inAppScope
         var started = false
         try {
-            val record = repository.updateRecord(recordId) { record ->
-                if (record.status == MediaCreationStatus.SUCCEEDED) {
-                    record
-                } else {
-                    record.copy(
-                        status = if (record.taskId != null) MediaCreationStatus.RUNNING else MediaCreationStatus.PREPARING,
-                        error = null,
-                        outputs = emptyList(),
-                    )
-                }
-            }
-            if (record != null && record.status != MediaCreationStatus.SUCCEEDED) {
+            val record = repository.updateRecord(recordId) { it.forRetry() }
+            if (record != null && record.canResume && record.status.isActive) {
                 job.start()
                 started = true
             }
@@ -198,17 +186,21 @@ class MediaCreationService(
     }
 
     /**
-     * 进程启动后接管上次没跑完的记录：有任务 ID 的接着查询，其余的在提交前就被中断了，标记为失败。
+     * 进程启动后只恢复查询和下载。没有来源时无法断定提交是否已计费，不自动重发。
      */
     fun resumePending() {
         appScope.launch {
             runCatching {
                 repository.getActiveRecords().forEach { record ->
                     if (jobs.containsKey(record.id)) return@forEach
-                    if (record.taskId != null) {
+                    // 只有内联数据时也检查一次本地文件：进程可能刚完成原子改名就退出了。
+                    if (record.taskId != null || record.pendingOutputs.isNotEmpty()) {
                         register(record.id, record.sessionId)?.start()
                     } else {
                         repository.updateRecord(record.id) {
+                            if (!it.status.isActive || it.taskId != null || it.pendingOutputs.isNotEmpty()) {
+                                return@updateRecord it
+                            }
                             it.copy(
                                 status = MediaCreationStatus.FAILED,
                                 error = context.getString(R.string.media_creation_error_interrupted),
@@ -229,7 +221,6 @@ class MediaCreationService(
             try {
                 run(recordId)
             } finally {
-                jobs.remove(recordId, coroutineContext.job)
                 if (foreground) MediaCreationForegroundService.release(context, recordId)
             }
         }
@@ -237,6 +228,8 @@ class MediaCreationService(
             job.cancel()
             return null
         }
+        // LAZY 任务在进入协程体之前被取消时不会执行 finally。
+        job.invokeOnCompletion { jobs.remove(recordId, job) }
         return job
     }
 
@@ -255,51 +248,71 @@ class MediaCreationService(
     }
 
     private suspend fun generate(recordId: Uuid) {
-        val record = repository.getRecord(recordId) ?: return
+        val record = repository.getRecord(recordId)?.takeIf { it.status.isActive } ?: return
         val setting = settingsStore.awaitLoaded()
             .mediaGenerationProviders.find { it.id == record.providerId }
             ?: error(context.getString(R.string.media_creation_error_provider_deleted, record.providerName))
         val model = MediaGenerationModel(modelId = record.modelId, kind = record.kind)
 
         val task = if (record.taskId != null) {
-            awaitTask(setting, model, record.id, record.taskId, since = record.updateAt)
-        } else {
-            val created = create(setting, model, record)
-            if (created.isTerminal) {
-                created
-            } else {
-                // 任务已经在服务端跑起来了：就算此刻被取消也要把任务 ID 记下来，否则再也找不回它
-                withContext(NonCancellable) {
-                    repository.updateRecord(record.id) {
-                        it.copy(taskId = created.id, status = created.status.toCreationStatus(it.status))
-                    }
+            val queried = try {
+                awaitTask(setting, model, record.id, record.taskId, since = record.updateAt)
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                // 多任务中可能仍有未返回结果的子任务，不能仅凭缓存中的地址判定整批成功。
+                if (record.pendingOutputs.isEmpty() || record.pendingOutputs.values.any { it.batchOutputIndex != null }) {
+                    throw e
                 }
-                delay(POLL_INTERVAL)
-                awaitTask(setting, model, record.id, created.id, since = Instant.now())
+                // 查询接口可能已经删除任务，而上次取得的 CDN 地址仍然有效。
+                return downloadOutputs(setting, record, record.pendingOutputs)
+            }
+            if (queried.batchTaskIds.isEmpty() && queried.outputs.isEmpty() && record.pendingOutputs.isNotEmpty()) {
+                return downloadOutputs(setting, record, record.pendingOutputs)
+            }
+            queried
+        } else if (record.pendingOutputs.isNotEmpty()) {
+            return downloadOutputs(setting, record, record.pendingOutputs)
+        } else {
+            check(record.status == MediaCreationStatus.PREPARING) {
+                context.getString(R.string.media_creation_error_interrupted)
+            }
+            val created = create(setting, model, record)
+            when {
+                created.status == MediaGenerationStatus.SUCCEEDED && created.outputs.isNotEmpty() -> {
+                    // 回调已保存内联结果，只下载剩下的项。
+                    val latest = repository.getRecord(recordId) ?: return
+                    return downloadOutputs(setting, latest, latest.pendingOutputs)
+                }
+                created.isTerminal && (created.status != MediaGenerationStatus.SUCCEEDED || !created.hasRemoteId) -> created
+                else -> {
+                    if (!created.isTerminal) delay(POLL_INTERVAL)
+                    awaitTask(setting, model, record.id, created.id, since = Instant.now())
+                }
             }
         }
 
-        if (task.status != MediaGenerationStatus.SUCCEEDED) {
-            // 服务端的任务已经结束，没有再查询的意义
+        if (task.status != MediaGenerationStatus.SUCCEEDED && (task.batchTaskIds.isEmpty() || task.outputs.isEmpty())) {
             repository.updateRecord(record.id) {
-                it.copy(status = MediaCreationStatus.FAILED, taskId = null, error = task.failureMessage(context))
+                it.copy(
+                    status = MediaCreationStatus.FAILED,
+                    taskId = it.taskId.takeIf { task.batchTaskIds.isNotEmpty() },
+                    error = task.failureMessage(context),
+                )
             }
             return
         }
 
-        repository.updateRecord(record.id) { it.copy(status = MediaCreationStatus.DOWNLOADING) }
-        val outputs = downloadOutputs(setting, record, task.outputs)
-        repository.updateRecord(record.id) {
-            if (outputs.isEmpty()) {
-                it.copy(
-                    status = MediaCreationStatus.FAILED,
-                    taskId = null,
-                    error = context.getString(R.string.media_creation_error_no_output),
-                )
-            } else {
-                it.copy(status = MediaCreationStatus.SUCCEEDED, outputs = outputs, error = null)
-            }
-        }
+        check(task.outputs.isNotEmpty()) { context.getString(R.string.media_creation_error_no_output) }
+        saveTaskOutputs(setting, recordId, task)
+    }
+
+    private suspend fun saveTaskOutputs(
+        setting: MediaGenerationProviderSetting,
+        recordId: Uuid,
+        task: MediaGenerationTask,
+    ) {
+        val latest = repository.updateRecord(recordId) { it.withMediaTask(task) } ?: return
+        if (latest.pendingOutputs.isNotEmpty()) downloadOutputs(setting, latest, latest.pendingOutputs, task)
     }
 
     private suspend fun create(
@@ -318,7 +331,12 @@ class MediaCreationService(
         }
         repository.updateRecord(record.id) { it.copy(status = MediaCreationStatus.RUNNING) }
         val request = buildMediaGenerationRequest(record.prompt, record.params, record.inputs, inputUrls, capabilities)
-        return manager.create(setting, model, request).getOrElse {
+        return manager.create(setting, model, request) persist@{ created ->
+            // 在供应商的调度器上完成持久化。同步结果的内联字节无法重查，必须在这里落盘；网络下载仍可取消。
+            val latest = repository.updateRecord(record.id) { it.withMediaTask(created) } ?: return@persist
+            val inline = latest.pendingOutputs.filterValues { it.data?.isNotEmpty() == true }
+            if (inline.isNotEmpty()) downloadOutputs(setting, latest, inline)
+        }.getOrElse {
             currentCoroutineContext().ensureActive()
             throw it
         }
@@ -346,7 +364,11 @@ class MediaCreationService(
             result.onSuccess { task ->
                 failures = 0
                 if (task.isTerminal) return task
-                repository.updateRecord(recordId) { it.copy(status = task.status.toCreationStatus(it.status)) }
+                if (task.batchTaskIds.isNotEmpty() && task.outputs.isNotEmpty()) {
+                    saveTaskOutputs(setting, recordId, task)
+                } else {
+                    repository.updateRecord(recordId) { it.copy(status = task.status.toCreationStatus(it.status)) }
+                }
             }.onFailure { error ->
                 failures++
                 Log.w(TAG, "Query $taskId failed ($failures)", error)
@@ -382,25 +404,34 @@ class MediaCreationService(
     private suspend fun downloadOutputs(
         setting: MediaGenerationProviderSetting,
         record: MediaCreationRecord,
-        outputs: List<MediaGenerationOutput>,
-    ): List<MediaCreationOutput> = withContext(Dispatchers.IO) {
+        outputs: Map<Int, MediaGenerationOutput>,
+        task: MediaGenerationTask? = null,
+    ) = withContext(Dispatchers.IO) {
+        if (outputs.isEmpty()) return@withContext
         val dir = repository.recordDir(record.sessionId, record.id).apply { mkdirs() }
-        // 清掉上一次没下完的残留
-        dir.listFiles { file -> file.name.startsWith(OUTPUT_PREFIX) }?.forEach { it.delete() }
-
-        outputs.mapIndexedNotNull { index, output ->
+        saveMediaOutputs(outputs, save = { index, output ->
             val isVideo = output.mimeType.startsWith("video/")
             val file = File(dir, "$OUTPUT_PREFIX$index.${output.fileExtension()}")
             val data = output.data
             val url = output.url
+            // 进程可能在原子改名后、登记前退出。已完成的文件直接复用，不清空别的项。
             when {
-                data != null -> file.writeBytes(data)
+                file.isValidOutput(isVideo) -> Unit
+                data != null && data.isNotEmpty() -> {
+                    val partial = File(dir, file.name + MediaCreationFiles.PARTIAL_SUFFIX)
+                    try {
+                        partial.writeBytes(data)
+                        check(partial.isValidOutput(isVideo)) { context.getString(R.string.media_creation_invalid_output) }
+                        check(partial.renameTo(file)) { context.getString(R.string.media_creation_error_save_failed) }
+                    } finally {
+                        partial.delete()
+                    }
+                }
                 url != null -> {
-                    Log.i(TAG, "Downloading output $index (${output.mimeType}) from $url")
-                    download(setting, url, file)
+                    download(setting, url, file, isVideo)
                     Log.i(TAG, "Downloaded output $index: ${file.length()} bytes -> ${file.name}")
                 }
-                else -> return@mapIndexedNotNull null
+                else -> error(context.getString(R.string.media_creation_error_no_output))
             }
 
             if (isVideo) {
@@ -430,13 +461,20 @@ class MediaCreationService(
                     height = info?.height,
                 )
             }
+        }) { index, output ->
+            repository.updateRecord(record.id) { it.withSavedOutput(index, output, task) }
         }
+    }
+
+    private fun File.isValidOutput(video: Boolean): Boolean = isMediaOutput(video) {
+        if (video) MediaCreationFiles.videoInfo(this) != null else MediaCreationFiles.imageInfo(this) != null
     }
 
     private suspend fun download(
         setting: MediaGenerationProviderSetting,
         url: String,
         target: File,
+        video: Boolean = false,
         attempts: Int = DOWNLOAD_ATTEMPTS,
     ) {
         // 个别厂商的结果地址没有签名，要带着密钥去取
@@ -445,7 +483,7 @@ class MediaCreationService(
         while (true) {
             attempt++
             try {
-                downloadOnce(request, target)
+                downloadOnce(request, target, video)
                 return
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
@@ -456,7 +494,7 @@ class MediaCreationService(
         }
     }
 
-    private suspend fun downloadOnce(request: Request, target: File) {
+    private suspend fun downloadOnce(request: Request, target: File, video: Boolean) {
         val partial = File(target.parentFile, target.name + MediaCreationFiles.PARTIAL_SUFFIX)
         val call = okHttpClient.newCall(request)
         try {
@@ -487,6 +525,7 @@ class MediaCreationService(
                 }
                 canceller.cancel()
             }
+            check(partial.isValidOutput(video)) { context.getString(R.string.media_creation_invalid_output) }
             check(partial.renameTo(target)) { context.getString(R.string.media_creation_error_save_failed) }
         } finally {
             partial.delete()
@@ -533,13 +572,6 @@ class MediaCreationService(
         private fun pollDelay(failures: Int): Duration =
             (POLL_INTERVAL * (1 shl failures.coerceIn(0, 4))).coerceAtMost(MAX_POLL_INTERVAL)
     }
-}
-
-private fun MediaGenerationStatus.toCreationStatus(current: MediaCreationStatus): MediaCreationStatus = when (this) {
-    MediaGenerationStatus.QUEUED -> MediaCreationStatus.QUEUED
-    MediaGenerationStatus.RUNNING -> MediaCreationStatus.RUNNING
-    // 认不出的状态当作还在进行，保持界面上原来的显示
-    else -> current.takeIf { it == MediaCreationStatus.QUEUED } ?: MediaCreationStatus.RUNNING
 }
 
 private fun MediaGenerationTask.failureMessage(context: Context): String {

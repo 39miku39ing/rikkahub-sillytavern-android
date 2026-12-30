@@ -16,6 +16,7 @@ fun navigateToChatPage(
     initText: String? = null,
     initFiles: List<Uri> = emptyList(),
     nodeId: Uuid? = null,
+    messageId: Uuid? = null,
 ) {
     Log.i(TAG, "navigateToChatPage: navigate to $chatId")
     navigator.clearAndNavigate(
@@ -24,6 +25,9 @@ fun navigateToChatPage(
             text = initText,
             files = initFiles.map { it.toString() },
             nodeId = nodeId?.toString(),
+            messageId = messageId?.toString(),
+            // 搜索页覆盖在原会话上，再次点同一结果也需要新的导航条目。
+            searchRequestId = messageId?.let { Uuid.random().toString() },
         )
     )
 }

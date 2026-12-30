@@ -14,7 +14,10 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import me.rerere.rikkahub.data.datastore.resolveEffectivePersona
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.GenerationType
 import org.koin.core.component.KoinComponent
@@ -31,7 +34,6 @@ import kotlinx.datetime.TimeZone as KtzTimeZone
 import kotlinx.datetime.toInstant
 import kotlin.random.Random
 import kotlin.time.Clock
-import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -62,71 +64,13 @@ data class PlaceholderCtx(
  * - frozenLastIndex：{{allchatrange}} 冻结的 lastIndex（每步 +1 会改写前缀）
  * - frozenLastCharText：{{lastMessage}}/{{lastCharMessage}} 冻结值
  *   （第 2 步起 messages 末尾是本轮新生成的 assistant 消息，实时解析会变）
- * - frozenIdleReference：{{idleDuration}} 的参考消息（按本轮首步的 messages 尾部推断后冻结；
- *   工具循环后续步骤末尾会从 USER 变成 assistant/tool，实时推断会改取当前用户导致同轮取值跳变）
  */
 class TurnMacroSnapshot(
     val frozenTime: LocalDateTime,
     val frozenLastIndex: Int,
     val frozenLastCharText: String,
-    val frozenIdleReference: UIMessage? = null,
+    val frozenIdleDuration: String? = null,
 )
-
-/**
- * 按本轮首步的消息列表构建冻结快照（时间、位置、idleDuration 参考消息）。
- * 传入的 generationType 决定普通发送是否跳过末尾触发本轮的用户消息、REGENERATE 是否保留当前用户。
- */
-internal fun buildTurnMacroSnapshot(
-    messages: List<UIMessage>,
-    generationType: GenerationType?,
-    cacheFriendlyTimeMacros: Boolean,
-    now: LocalDateTime = LocalDateTime.now(),
-): TurnMacroSnapshot {
-    val aligned = if (cacheFriendlyTimeMacros) {
-        now.minusMinutes((now.minute % 5).toLong()).withSecond(0).withNano(0)
-    } else now
-    val lastCharText = messages.lastOrNull { msg ->
-        msg.role == MessageRole.ASSISTANT &&
-            !msg.isInjectedBlock() &&
-            msg.annotations.none { a -> a is UIMessageAnnotation.ExampleMessage }
-    }?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text } ?: ""
-    return TurnMacroSnapshot(
-        frozenTime = aligned,
-        frozenLastIndex = messages.lastIndex,
-        frozenLastCharText = lastCharText,
-        frozenIdleReference = resolveIdleDurationReference(messages, generationType),
-    )
-}
-
-/**
- * 推断 {{idleDuration}} 的参考消息：普通发送若末尾是本轮触发的 USER 消息则跳过它，
- * REGENERATE 保留当前用户，末尾是 assistant/tool 时使用最近一条真实用户消息。
- * 只在首步按 messages 推断一次，结果冻结进 TurnMacroSnapshot 供整轮复用。
- */
-internal fun resolveIdleDurationReference(
-    messages: List<UIMessage>,
-    generationType: GenerationType?,
-): UIMessage? {
-    val lastReal = messages.indexOfLast { message ->
-        message.role == MessageRole.USER &&
-            !message.isInjectedBlock() &&
-            message.annotations.none { it is UIMessageAnnotation.ExampleMessage }
-    }
-    if (lastReal < 0) return null
-    val lastMeaningful = messages.indexOfLast { message ->
-        message.role != MessageRole.SYSTEM &&
-            !message.isInjectedBlock() &&
-            message.annotations.none { it is UIMessageAnnotation.ExampleMessage }
-    }
-    val currentUserIsTurnTrigger =
-        messages[lastMeaningful].role == MessageRole.USER && generationType != GenerationType.REGENERATE
-    if (!currentUserIsTurnTrigger) return messages[lastReal]
-    return messages.subList(0, lastReal).lastOrNull { message ->
-        message.role == MessageRole.USER &&
-            !message.isInjectedBlock() &&
-            message.annotations.none { it is UIMessageAnnotation.ExampleMessage }
-    }
-}
 
 interface PlaceholderProvider {
     val placeholders: Map<String, PlaceholderInfo>
@@ -252,8 +196,7 @@ object DefaultPlaceholderProvider : PlaceholderProvider {
 
         // ── 对齐酒馆官方实用宏（第二批）──
         placeholder("persona", { Text(stringResource(R.string.placeholder_persona)) }) {
-            val s = it.liveSettings()
-            s.personas.firstOrNull { p -> p.id == s.activePersonaId && p.enabled }?.description ?: ""
+            it.liveSettings().resolveEffectivePersona(it.assistant.id)?.description.orEmpty()
         }
 
         placeholder("date", { Text(stringResource(R.string.placeholder_date)) }) {
@@ -268,22 +211,8 @@ object DefaultPlaceholderProvider : PlaceholderProvider {
             it.lastRealMessage(MessageRole.ASSISTANT)?.let(::textOf) ?: ""
         }
 
-        placeholder("idleDuration", { Text(stringResource(R.string.placeholder_idle_duration)) }) {
-            val lastUser = it.idleDurationReferenceMessage() ?: return@placeholder ""
-            val instant = lastUser.createdAt.toInstant(KtzTimeZone.currentSystemDefault())
-            // 缓存友好模式：取值对齐 5 分钟边界，避免每分钟变化打断前缀缓存
-            val now = if (it.assistant.cacheFriendlyTimeMacros) {
-                Clock.System.now() - (Clock.System.now().epochSeconds % 300).seconds
-            } else {
-                Clock.System.now()
-            }
-            val diff = now - instant
-            when {
-                diff < 1.minutes -> l10n("刚刚", "just now")
-                diff < 60.minutes -> l10n("${diff.inWholeMinutes} 分钟前", "${diff.inWholeMinutes} minutes ago")
-                diff < 24.hours -> l10n("${diff.inWholeHours} 小时前", "${diff.inWholeHours} hours ago")
-                else -> l10n("${diff.inWholeDays} 天前", "${diff.inWholeDays} days ago")
-            }
+        for (key in listOf("idleDuration", "idle_duration")) {
+            placeholder(key, { Text(stringResource(R.string.placeholder_idle_duration)) }, ::idleDuration)
         }
 
         placeholder("mesExamples", { Text(stringResource(R.string.placeholder_mes_examples)) }) {
@@ -372,27 +301,35 @@ object DefaultPlaceholderProvider : PlaceholderProvider {
         return members?.takeIf { it.isNotBlank() } ?: assistant.name.ifBlank { "assistant" }
     }
 
+    internal fun computeIdleDuration(ctx: PlaceholderCtx): String {
+        // 普通发送和主动消息都会追加一条 USER 输入；重生成、续写的末条 USER 属于历史。
+        val dialogue = ctx.messages.asReversed().asSequence().filter {
+            (it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT) && it.isRealMessage()
+        }
+        val history = if (ctx.generationType == GenerationType.NORMAL) dialogue.drop(1) else dialogue
+        val lastUser = history.firstOrNull { it.role == MessageRole.USER } ?: return l10n("刚刚", "just now")
+        val instant = lastUser.createdAt.toInstant(KtzTimeZone.currentSystemDefault())
+        val now = Clock.System.now()
+        // 缓存友好模式：取值对齐 5 分钟边界，避免每分钟变化打断前缀缓存
+        val end = if (ctx.assistant.cacheFriendlyTimeMacros) now - (now.epochSeconds % 300).seconds else now
+        val diff = end - instant
+        return when {
+            diff < 1.minutes -> l10n("刚刚", "just now")
+            diff < 60.minutes -> l10n("${diff.inWholeMinutes} 分钟前", "${diff.inWholeMinutes} minutes ago")
+            diff < 24.hours -> l10n("${diff.inWholeHours} 小时前", "${diff.inWholeHours} hours ago")
+            else -> l10n("${diff.inWholeDays} 天前", "${diff.inWholeDays} days ago")
+        }
+    }
+
+    private fun idleDuration(ctx: PlaceholderCtx): String =
+        ctx.turnFrozen?.frozenIdleDuration ?: computeIdleDuration(ctx)
+
+    private fun UIMessage.isRealMessage(): Boolean =
+        !isInjectedBlock() && annotations.none { it is UIMessageAnnotation.ExampleMessage }
+
     /** 从消息列表末尾找真正的用户/角色消息，跳过注入块（作者注释、人设） */
     private fun PlaceholderCtx.lastRealMessage(role: MessageRole): UIMessage? =
-        messages.lastOrNull { m ->
-            if (m.role != role) return@lastOrNull false
-            !m.isInjectedBlock() &&
-                m.annotations.none { a -> a is UIMessageAnnotation.ExampleMessage }
-        }
-
-    /**
-     * idleDuration 表示距上一轮用户消息的空闲时间。普通发送和主动消息会把本轮触发消息
-     * 放进生成列表末尾；这条消息刚创建，不能当作空闲起点。继续/重生成时末尾通常是
-     * assistant 或历史节点，不跳过，沿用最近一条真实用户消息。
-     *
-     * 同一轮工具循环的后续步骤末尾会变成 assistant/tool，若每步重新推断会改取当前用户，
-     * 导致同轮 idleDuration 跳变。故本轮冻结快照存在时直接复用首步选定的参考消息
-     * （即使首步判空也保持为空，不再按变化后的 messages 尾部重新推断）。
-     */
-    internal fun PlaceholderCtx.idleDurationReferenceMessage(): UIMessage? {
-        turnFrozen?.let { return it.frozenIdleReference }
-        return resolveIdleDurationReference(messages, generationType)
-    }
+        messages.lastOrNull { it.role == role && it.isRealMessage() }
 
     /** 骰子表达式：支持 NdM±K，例如 1d20 / 2d6+3 / 3d6+1d4-2 */
     internal fun rollDice(expr: String): String? {
@@ -458,8 +395,10 @@ private fun stripInjectedMarker(text: String): String =
  * 此前只读 flow，于是开场白插入时把 {{user}} 兜底成 "user" 并**写进消息文本**，
  * 界面上再也回不到真名。
  */
-private fun PlaceholderCtx.userNickname(): String =
-    liveSettings().displaySetting.userNickname.ifBlank { "user" }
+private fun PlaceholderCtx.userNickname(): String = liveSettings().let { live ->
+    live.resolveEffectivePersona(assistant.id)?.name?.takeIf { it.isNotBlank() }
+        ?: live.displaySetting.userNickname.ifBlank { "user" }
+}
 
 /**
  * 读设置的最新副本。
@@ -475,24 +414,21 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
     private val defaultProvider = DefaultPlaceholderProvider
 
     /**
-     * 按用户轮冻结的宏快照缓存：key = assistantId:conversationId，
-     * value = (lastUserMsgId, generationType, 快照)。
+     * 按用户轮冻结的宏快照缓存：key = assistantId:conversationId，value = (lastUserMsgId, 快照)。
      * agentic 工具循环每步重跑本 transformer，时间/位置敏感宏（{{datetimeformat}}、
      * {{allchatrange}}、{{lastMessage}}、{{lastCharMessage}}）若每步重新取值，
      * 会改写前缀稳定区、打断供应商前缀缓存。首步冻结、整轮复用。
-     * generationType 也纳入缓存身份：同一条用户消息可能先 NORMAL 后 REGENERATE，
-     * 两者对 idleDuration 参考消息的选择不同，不能复用同一快照。
      */
     private val frozenTurnMacros =
-        java.util.concurrent.ConcurrentHashMap<String, Triple<String, GenerationType?, TurnMacroSnapshot>>()
+        java.util.concurrent.ConcurrentHashMap<String, Pair<String, TurnMacroSnapshot>>()
 
     /**
-     * 按消息冻结的宏渲染结果：key = assistantId:messageId，
-     * value = (Text 部件内容哈希, 渲染后的 Text 文本列表，非 Text 部件为 null)。
+     * 按会话冻结历史消息，按用户轮和位置冻结每次组装时重新创建的注入块。
+     * 比较完整文本，避免字符串哈希碰撞导致编辑后返回旧内容。
      * 只缓存含花括号的消息（见 transform 内注释），上限超出整体清空。
      */
     private val frozenMessageRenders =
-        java.util.concurrent.ConcurrentHashMap<String, Pair<Int, List<String?>>>()
+        java.util.concurrent.ConcurrentHashMap<String, Pair<List<String?>, List<String?>>>()
 
     /** 冻结缓存上限：超出时淘汰最早写入的会话（防长期驻留内存） */
     private const val MAX_FROZEN_TURNS = 64
@@ -504,80 +440,108 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
-        val settingsStore = get<SettingsStore>()
-        val vars = SettingsMacroVars(settingsStore, ctx.settings)
-        val engine = MacroEngine(defaultProvider.placeholders, vars)
+        if (messages.none { msg -> msg.parts.any { it is UIMessagePart.Text && '{' in it.text } }) {
+            return messages.map { msg ->
+                if (!msg.isInjectedBlock()) msg else msg.copy(parts = msg.parts.map {
+                    if (it is UIMessagePart.Text) it.copy(text = stripInjectedMarker(it.text)) else it
+                })
+            }
+        }
+        prepareVariables(ctx.context, ctx.settings)
+        return renderPrompt(ctx, messages, get<SettingsStore>())
+    }
+
+    private suspend fun prepareVariables(context: Context, settings: Settings) = withContext(Dispatchers.IO) {
+        TavernVariableStore.ensureInitialized(context)
+        if (!settings.init) TavernVariableStore.importLegacy(settings.macroGlobalVariables, settings.macroChatVariables)
+    }
+
+    internal suspend fun renderPrompt(
+        ctx: TransformerContext,
+        messages: List<UIMessage>,
+        settingsStore: SettingsStore?,
+    ): List<UIMessage> {
+        val history = ctx.generationHistory.orEmpty()
+        val historyIds = history.mapTo(hashSetOf()) { it.id }
+        val user = history.lastOrNull { msg ->
+            msg.role == MessageRole.USER && !msg.isSynthetic && !msg.isContextCheckpoint &&
+                !msg.isInjectedBlock() && msg.annotations.none { it is UIMessageAnnotation.ExampleMessage }
+        }
 
         // 按用户轮冻结：首步建快照，后续步骤复用（见 frozenTurnMacros 注释）
         val turnKey = "${ctx.assistant.id}:${ctx.conversationId ?: "no-conversation"}"
-        val lastUserMsgId = messages.lastOrNull { it.role == MessageRole.USER }?.id?.toString()
-        val cached = frozenTurnMacros[turnKey]
-            ?.takeIf { it.first == lastUserMsgId && it.second == ctx.generationType }
-            ?.third
+        val lastUserMsgId = user?.let {
+            val text = it.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\u0000") { part -> part.text }
+            "${it.id}:${java.util.UUID.nameUUIDFromBytes(text.toByteArray())}"
+        }
+        val cached = frozenTurnMacros[turnKey]?.takeIf { it.first == lastUserMsgId }?.second
         val reusedFrozen = cached != null
         val frozen = cached ?: run {
-                val snapshot = buildTurnMacroSnapshot(
-                    messages = messages,
-                    generationType = ctx.generationType,
-                    cacheFriendlyTimeMacros = ctx.assistant.cacheFriendlyTimeMacros,
-                )
-                if (lastUserMsgId != null) {
-                    if (frozenTurnMacros.size >= MAX_FROZEN_TURNS) frozenTurnMacros.clear()
-                    frozenTurnMacros[turnKey] = Triple(lastUserMsgId, ctx.generationType, snapshot)
-                }
-                snapshot
-            }
+            val now = java.time.LocalDateTime.now()
+            val aligned = if (ctx.assistant.cacheFriendlyTimeMacros) {
+                now.minusMinutes((now.minute % 5).toLong()).withSecond(0).withNano(0)
+            } else now
+            TurnMacroSnapshot(
+                frozenTime = aligned,
+                frozenLastIndex = messages.lastIndex,
+                frozenLastCharText = messages.lastOrNull { msg ->
+                    msg.role == MessageRole.ASSISTANT && !msg.isInjectedBlock() &&
+                        msg.annotations.none { it is UIMessageAnnotation.ExampleMessage }
+                }?.let { msg ->
+                    msg.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+                } ?: "",
+                frozenIdleDuration = DefaultPlaceholderProvider.computeIdleDuration(
+                    PlaceholderCtx(
+                        context = ctx.context,
+                        settingsStore = settingsStore,
+                        settings = ctx.settings,
+                        model = ctx.model,
+                        assistant = ctx.assistant,
+                        messages = messages,
+                        generationType = ctx.generationType,
+                    )
+                ),
+            )
+        }
 
-        val result = messages.map { msg ->
-            // 按消息冻结宏渲染：存储的历史消息 id 稳定、内容不可变，但其文本里的宏
-            // （最典型是把含 {{time}}/{{idleDuration}} 示例的文档/README 粘进对话）
-            // 每轮请求都重新渲染 → 该消息每次请求内容都变，其后的缓存全部失效。
-            // 首次渲染后按 (assistant, messageId, 内容哈希) 冻结，消息被编辑才重渲染。
-            // 注入块每轮生成新 id，天然不命中此缓存（其稳定性由注入侧冻结保证）。
-            val textParts = msg.parts.map { (it as? UIMessagePart.Text)?.text }
-            val renderKey = "${ctx.assistant.id}:${msg.id}"
-            val contentHash = textParts.hashCode()
-            val cachedRender = frozenMessageRenders[renderKey]?.takeIf { it.first == contentHash }?.second
-            if (cachedRender != null) {
-                msg.copy(
-                    parts = msg.parts.mapIndexed { i, part ->
-                        val t = cachedRender.getOrNull(i)
-                        if (part is UIMessagePart.Text && t != null) part.copy(text = t) else part
+        // All macro positions in this turn commit as one unit. A stale draft is re-evaluated,
+        // including its output, so two concurrent increments cannot both render the old sum.
+        val receipt = lastUserMsgId?.takeUnless { reusedFrozen }?.let { "${ctx.assistant.id}:$it" }
+        repeat(16) {
+            val vars = TavernVariableStore.beginPrompt(ctx.conversationId?.toString(), receipt)
+            val engine = MacroEngine(defaultProvider.placeholders, vars)
+            val renders = mutableMapOf<String, Pair<List<String?>, List<String?>>>()
+            val result = messages.mapIndexed { index, msg ->
+                val textParts = msg.parts.map { (it as? UIMessagePart.Text)?.text }
+                val historical = msg.id in historyIds
+                val canWrite = vars.writable && (!historical || msg.id == user?.id) && !msg.isContextCheckpoint &&
+                    msg.annotations.none { it is UIMessageAnnotation.ExampleMessage }
+                val renderKey = if (historical) "$turnKey:${msg.id}" else "$turnKey:$lastUserMsgId:$index:${msg.role}"
+                val cacheable = lastUserMsgId != null && ctx.conversationId != null && textParts.any { it?.contains('{') == true }
+                // A message first seen as history can later become the active branch's user turn.
+                val cachedRender = if (cacheable && !canWrite) {
+                    frozenMessageRenders[renderKey]?.takeIf { it.first == textParts }?.second
+                } else null
+                val rendered = cachedRender ?: textParts.map { text ->
+                    text?.let {
+                        stripInjectedMarker(replacePlaceholders(it, ctx, engine, settingsStore, messages, frozen, canWrite))
                     }
-                )
-            } else {
-                val rendered = msg.parts.map { part ->
-                    if (part is UIMessagePart.Text) {
-                        stripInjectedMarker(
-                            replacePlaceholders(
-                                text = part.text,
-                                ctx = ctx,
-                                engine = engine,
-                                settingsStore = settingsStore,
-                                messages = messages,
-                                frozen = frozen,
-                                reusedFrozen = reusedFrozen,
-                            )
-                        )
-                    } else {
-                        null
-                    }
+                }.also { if (cacheable) renders[renderKey] = textParts to it }
+                msg.copy(parts = msg.parts.mapIndexed { i, part ->
+                    if (part is UIMessagePart.Text) part.copy(text = rendered[i].orEmpty()) else part
+                })
+            }
+            if (TavernVariableStore.commitPrompt(vars)) {
+                if (lastUserMsgId != null && ctx.conversationId != null) {
+                    if (frozenTurnMacros.size >= MAX_FROZEN_TURNS) frozenTurnMacros.clear()
+                    frozenTurnMacros[turnKey] = lastUserMsgId to frozen
+                    if (frozenMessageRenders.size + renders.size > MAX_FROZEN_MESSAGES) frozenMessageRenders.clear()
+                    if (renders.size <= MAX_FROZEN_MESSAGES) frozenMessageRenders.putAll(renders)
                 }
-                // 只缓存含宏候选（花括号）的消息，避免纯文本消息白白占内存
-                if (textParts.any { it?.contains('{') == true }) {
-                    if (frozenMessageRenders.size >= MAX_FROZEN_MESSAGES) frozenMessageRenders.clear()
-                    frozenMessageRenders[renderKey] = contentHash to rendered
-                }
-                msg.copy(
-                    parts = msg.parts.mapIndexed { i, part ->
-                        val t = rendered.getOrNull(i)
-                        if (part is UIMessagePart.Text && t != null) part.copy(text = t) else part
-                    }
-                )
+                return result
             }
         }
-        vars.flush()
-        return result
+        error("Tavern variables changed repeatedly during prompt evaluation")
     }
 
     /**
@@ -590,34 +554,39 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         settings: Settings,
         assistant: Assistant,
         text: String,
+        conversationId: Uuid? = null,
+        greetingId: String? = null,
     ): String {
         if (!text.contains("{{")) return text
-        return try {
-            val settingsStore = get<SettingsStore>()
-            val ctx = PlaceholderCtx(
-                context = context,
-                settingsStore = settingsStore,
-                settings = settings,
-                model = Model(),
-                assistant = assistant,
+        prepareVariables(context, settings)
+        return renderGreeting(
+            PlaceholderCtx(context, get<SettingsStore>(), settings, Model(), assistant, conversationId = conversationId),
+            text, greetingId,
+        )
+    }
+
+    internal suspend fun renderGreeting(base: PlaceholderCtx, text: String, greetingId: String?): String {
+        repeat(16) {
+            val vars = TavernVariableStore.beginPrompt(
+                base.conversationId?.toString(), greetingId?.let { "greeting:${base.assistant.id}:$it" },
             )
-            val vars = SettingsMacroVars(settingsStore, settings)
+            val ctx = base.copy(allowVarMutations = vars.writable)
             val engine = MacroEngine(defaultProvider.placeholders, vars)
             // 非作用域 {{trim}} 后处理与旧单花括号兼容均由引擎内部完成，与生成管线保持一致
-            engine.substitute(text, ctx).also { vars.flush() }
-        } catch (_: Exception) {
-            text
+            val rendered = engine.substitute(text, ctx)
+            if (TavernVariableStore.commitPrompt(vars)) return rendered
         }
+        error("Tavern variables changed repeatedly during greeting evaluation")
     }
 
     private fun replacePlaceholders(
         text: String,
         ctx: TransformerContext,
         engine: MacroEngine,
-        settingsStore: SettingsStore,
+        settingsStore: SettingsStore?,
         messages: List<UIMessage>,
         frozen: TurnMacroSnapshot,
-        reusedFrozen: Boolean,
+        allowWrites: Boolean,
     ): String {
         var result = text
 
@@ -632,7 +601,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
             generationType = ctx.generationType,
             turnFrozen = frozen,
             // 复用冻结快照的后续步骤不允许再执行变量副作用（首步已执行并 flush）
-            allowVarMutations = reusedFrozen,
+            allowVarMutations = allowWrites,
         )
         result = engine.substitute(result, placeholderCtx)
 
@@ -644,113 +613,4 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         return result
     }
 
-    /**
-     * 变量存储：会话变量（chatKey=conversationId）与全局变量，写入 DataStore 持久化。
-     * 所有修改先落在内存 dirty 表，flush() 时一次性合并写回，避免频繁磁盘写入。
-     */
-    private class SettingsMacroVars(
-        private val settingsStore: SettingsStore,
-        private val snapshot: Settings,
-    ) : MacroVars {
-        private val globalDirty = mutableMapOf<String, String>()
-        private val chatDirty = mutableMapOf<String, MutableMap<String, String>>()
-        private val globalDeleted = mutableSetOf<String>()
-        private val chatDeleted = mutableMapOf<String, MutableSet<String>>()
-
-        override fun get(chatKey: String?, name: String): String? {
-            if (chatKey == null) {
-                if (name in globalDeleted) return null
-                globalDirty[name]?.let { return it }
-            } else {
-                if (chatKey in chatDeleted && name in chatDeleted.getValue(chatKey)) return null
-                chatDirty[chatKey]?.get(name)?.let { return it }
-            }
-            // ctx.settings 是生成开始时的快照，看不到本轮前序步骤 flush 进 DataStore 的值；
-            // agentic 循环后续步骤必须读到首步已写入的变量（否则 {{getvar}} 渲染与前一步不一致，
-            // 前缀分叉打断缓存），故回退到实时 flow
-            val live = settingsStore.settingsFlow.value
-            return if (chatKey == null) {
-                live.macroGlobalVariables[name] ?: snapshot.macroGlobalVariables[name]
-            } else {
-                live.macroChatVariables[chatKey]?.get(name)
-                    ?: snapshot.macroChatVariables[chatKey]?.get(name)
-            }
-        }
-
-        override fun set(chatKey: String?, name: String, value: String) {
-            if (chatKey == null) {
-                globalDirty[name] = value
-                globalDeleted.remove(name)
-            } else {
-                chatDirty.getOrPut(chatKey) { mutableMapOf() }[name] = value
-                chatDeleted[chatKey]?.remove(name)
-            }
-        }
-
-        override fun inc(chatKey: String?, name: String): String {
-            val current = get(chatKey, name)?.toLongOrNull() ?: 0L
-            val next = current + 1
-            set(chatKey, name, next.toString())
-            return next.toString()
-        }
-
-        override fun dec(chatKey: String?, name: String): String {
-            val current = get(chatKey, name)?.toLongOrNull() ?: 0L
-            val next = current - 1
-            set(chatKey, name, next.toString())
-            return next.toString()
-        }
-
-        override fun add(chatKey: String?, name: String, value: String) {
-            val current = get(chatKey, name)
-            val left = current?.toLongOrNull()
-            val right = value.toLongOrNull()
-            val next = when {
-                left != null && right != null -> (left + right).toString()
-                current == null -> value
-                else -> current + value
-            }
-            set(chatKey, name, next)
-        }
-
-        override fun has(chatKey: String?, name: String): Boolean = get(chatKey, name) != null
-
-        override fun delete(chatKey: String?, name: String) {
-            if (chatKey == null) {
-                globalDirty.remove(name)
-                globalDeleted.add(name)
-            } else {
-                chatDirty[chatKey]?.remove(name)
-                chatDeleted.getOrPut(chatKey) { mutableSetOf() }.add(name)
-            }
-        }
-
-        suspend fun flush() {
-            if (globalDirty.isEmpty() && chatDirty.isEmpty() && globalDeleted.isEmpty() && chatDeleted.isEmpty()) {
-                return
-            }
-            val latest = settingsStore.settingsFlow.value
-            val newGlobal = latest.macroGlobalVariables.toMutableMap()
-            globalDeleted.forEach { newGlobal.remove(it) }
-            newGlobal.putAll(globalDirty)
-
-            val newChat = latest.macroChatVariables.toMutableMap()
-            chatDeleted.forEach { (chat, names) ->
-                val m = newChat[chat]?.toMutableMap() ?: mutableMapOf()
-                names.forEach { m.remove(it) }
-                newChat[chat] = m
-            }
-            chatDirty.forEach { (chat, map) ->
-                val m = newChat[chat]?.toMutableMap() ?: mutableMapOf()
-                m.putAll(map)
-                newChat[chat] = m
-            }
-            settingsStore.update(
-                latest.copy(
-                    macroGlobalVariables = newGlobal,
-                    macroChatVariables = newChat,
-                )
-            )
-        }
-    }
 }

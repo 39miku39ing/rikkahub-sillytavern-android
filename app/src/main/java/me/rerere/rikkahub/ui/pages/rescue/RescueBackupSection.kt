@@ -15,6 +15,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
@@ -32,7 +33,6 @@ import me.rerere.rikkahub.ui.pages.backup.components.BackupActionIcon
 import me.rerere.rikkahub.ui.pages.backup.components.backupContentItem
 import me.rerere.ui.toast.ToastType
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -46,7 +46,9 @@ fun RescueBackupSection(
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val resources = LocalResources.current
     val selectedItems by vm.localBackupItems.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
     var isExporting by remember { mutableStateOf(false) }
     var isRestoring by remember { mutableStateOf(false) }
     var showImportConfirm by remember { mutableStateOf(false) }
@@ -60,15 +62,11 @@ fun RescueBackupSection(
             scope.launch {
                 isExporting = true
                 runCatching {
-                    val exportFile = if (exportType == "upstream") vm.exportUpstreamToFile() else vm.exportToFile()
-                    context.contentResolver.openOutputStream(targetUri)?.use { output ->
-                        FileInputStream(exportFile).use { it.copyTo(output) }
-                    }
-                    exportFile.delete()
-                    toaster.show(context.getString(R.string.backup_page_backup_success), type = ToastType.Success)
+                    vm.exportToDocument(targetUri, upstreamCompatible = exportType == "upstream")
+                    toaster.show(resources.getString(R.string.backup_page_backup_success), type = ToastType.Success)
                 }.onFailure { e ->
                     toaster.show(
-                        context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
+                        resources.getString(R.string.tavern_export_failed, e.message ?: ""),
                         type = ToastType.Error,
                     )
                 }
@@ -109,7 +107,7 @@ fun RescueBackupSection(
                             val tempFile = File.createTempFile("rescue_deepseek_", ".zip", context.cacheDir)
                             try {
                                 requireNotNull(context.contentResolver.openInputStream(sourceUri)) {
-                                    context.getString(R.string.backup_page_import_deepseek_read_error)
+                                    resources.getString(R.string.backup_page_import_deepseek_read_error)
                                 }.use { input -> tempFile.outputStream().use { output -> input.copyTo(output) } }
                                 // 导入结果这里只报成功与否，详细数字留给设置页
                                 vm.restoreFromDeepSeek(tempFile)
@@ -130,11 +128,11 @@ fun RescueBackupSection(
                         }
                     }
 
-                    toaster.show(context.getString(R.string.backup_page_restore_success), type = ToastType.Success)
+                    toaster.show(resources.getString(R.string.backup_page_restore_success), type = ToastType.Success)
                     onShowRestartDialog()
                 }.onFailure { e ->
                     toaster.show(
-                        context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
+                        resources.getString(R.string.backup_page_restore_failed, e.message ?: ""),
                         type = ToastType.Error,
                     )
                 }
@@ -145,7 +143,8 @@ fun RescueBackupSection(
 
     val timestamp = remember { LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss")) }
 
-    CardGroup(title = { Text(stringResource(R.string.backup_page_local_backup_export)) }) {
+    // 本地恢复只暂存所选备份，重启后生效；导出和第三方合并导入必须等真实设置。
+    CardGroup(title = { Text(stringResource(R.string.rescue_page_backup_title)) }) {
         backupContentItem(
             options = WebDavConfig.BackupItem.entries,
             selected = selectedItems,
@@ -156,7 +155,7 @@ fun RescueBackupSection(
                 WebDavConfig.BackupItem.FILES -> stringResource(R.string.backup_page_files)
             }
         }
-        item(
+        if (!settings.init) item(
             onClick = {
                 exportType = "local"
                 createDocumentLauncher.launch("rikkahub_backup_$timestamp.zip")
@@ -165,7 +164,7 @@ fun RescueBackupSection(
             headlineContent = { Text(stringResource(R.string.backup_page_local_backup_export)) },
             supportingContent = { Text(stringResource(R.string.backup_page_export_desc)) },
         )
-        item(
+        if (!settings.init) item(
             onClick = {
                 exportType = "upstream"
                 createDocumentLauncher.launch("rikkahub_upstream_backup_$timestamp.zip")
@@ -182,7 +181,7 @@ fun RescueBackupSection(
         )
     }
 
-    CardGroup(title = { Text(stringResource(R.string.backup_page_import_from_other_app)) }) {
+    if (!settings.init) CardGroup(title = { Text(stringResource(R.string.backup_page_import_from_other_app)) }) {
         item(
             onClick = {
                 importType = "deepseek"

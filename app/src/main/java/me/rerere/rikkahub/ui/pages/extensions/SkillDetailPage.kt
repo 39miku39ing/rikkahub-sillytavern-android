@@ -51,7 +51,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -87,12 +87,15 @@ fun SkillDetailPage(skillName: String) {
     val skillsVM = koinViewModel<SkillsVM>()
     LaunchedEffect(skillName) { vm.init(skillName) }
 
+    val currentSkill by vm.currentSkill.collectAsStateWithLifecycle()
     val tree by vm.tree.collectAsStateWithLifecycle()
+    val publicDocument by vm.publicDocument.collectAsStateWithLifecycle()
+    val readOnly by vm.readOnly.collectAsStateWithLifecycle()
     val updating by vm.updating.collectAsStateWithLifecycle()
     val hasUpdateSource by vm.hasUpdateSource.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val toaster = LocalToaster.current
-    val context = LocalContext.current
+    val resources = LocalResources.current
 
     var editingFile by remember { mutableStateOf<SkillFile?>(null) }
     var showAddDialog by rememberSaveable { mutableStateOf(false) }
@@ -117,8 +120,10 @@ fun SkillDetailPage(skillName: String) {
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { showAddDialog = true }) {
-                Icon(Lucide.Plus, contentDescription = null)
+            if (!readOnly) {
+                FloatingActionButton(onClick = { showAddDialog = true }) {
+                    Icon(Lucide.Plus, contentDescription = null)
+                }
             }
         },
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -131,14 +136,15 @@ fun SkillDetailPage(skillName: String) {
                 .padding(innerPadding + PaddingValues(8.dp)),
         ) {
             // 元数据头部
-            val skill = vm.currentSkill
+            val skill = currentSkill
             if (skill != null) {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 12.dp),
+                        .padding(bottom = 12.dp)
+                        .extensionCardGlass(RoundedCornerShape(12.dp)),
                     colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f).extensionCardFill()
                     ),
                     shape = RoundedCornerShape(12.dp),
                 ) {
@@ -311,13 +317,20 @@ if (skill.mcpServers.isNotEmpty()) {
                 }
             }
 
-            FileTree(
-                nodes = tree,
-                depth = 0,
-                onEdit = { editingFile = it },
-                onDelete = { deleteTarget = it },
-                onDeleteDir = { deleteDirTarget = it },
-            )
+            Column(modifier = Modifier.extensionCardGlass(RoundedCornerShape(12.dp))) {
+                publicDocument?.let { content ->
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text("/Rikkahub/skills · SKILL.md\n\n$content", modifier = Modifier.padding(16.dp))
+                    }
+                }
+                FileTree(
+                    nodes = tree,
+                    depth = 0,
+                    onEdit = { editingFile = it },
+                    onDelete = { deleteTarget = it },
+                    onDeleteDir = { deleteDirTarget = it },
+                )
+            }
         }
     }
 
@@ -503,9 +516,9 @@ if (skill.mcpServers.isNotEmpty()) {
                             // 逐个更新（仅选中的）
                             updateNext(
                                 0, toUpdate, skillsVM, vm, toaster, updateRepoUrl,
-                                updateDoneText = context.getString(R.string.skill_detail_page_update_done_count, toUpdate.size),
-                                installFailedText = context.getString(R.string.skill_detail_page_install_failed),
-                                updateFailedText = context.getString(R.string.skill_detail_page_update_failed),
+                                updateDoneText = resources.getString(R.string.skill_detail_page_update_done_count, toUpdate.size),
+                                installFailedText = resources.getString(R.string.skill_detail_page_install_failed),
+                                updateFailedText = resources.getString(R.string.skill_detail_page_update_failed),
                             )
                         }
                     },
@@ -606,7 +619,7 @@ private fun FileItem(
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surface,
+        color = MaterialTheme.colorScheme.surface.extensionCardFill(),
     ) {
         Row(
             modifier = Modifier
@@ -666,7 +679,7 @@ private fun DirItem(
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surface,
+        color = MaterialTheme.colorScheme.surface.extensionCardFill(),
     ) {
         Column {
             Row(

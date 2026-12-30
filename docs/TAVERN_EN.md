@@ -78,6 +78,8 @@ Aligned rule by rule with the official `world-info.js`; entry fields grow from 6
 
 #### 3. Presets / Regex / Themes
 
+- **Global search**: Search names, keywords and content across lorebooks, embedded books and presets, including disabled entries. Select a result to open its editor. Original card text already copied to a standalone book and raw preset prompts without editable entries open in a read-only view.
+- **Card recovery**: Safe mode and the rescue page can switch a recently imported card to text and disable its regex rules. Up to five cards appear, with older cards that lack import dates in reverse assistant-list order. Back up first: removing a card leaves chats, memories and files on the device, but you may lose access to them in the app.
 - **Preset import**: SillyTavern JSON presets imported under the official prompt-manager structure
 - **Regex script import**: Find/Replace/`_ALT`, OnlyFormat, macros, injection depth (minDepth/maxDepth), ordering and caching — applied at both display and prompt layers
 - **Theme import**: see [Appearance & Themes](FEATURES_EN.md#appearance)
@@ -93,6 +95,12 @@ SillyTavern QR sets import; run from the slash popup in one tap.
 - **Random & time**: `{{pick}}` (stable within a turn), `{{roll::1d20}}`, `{{random}}`, `{{time}}`, `{{datetimeformat}}`
 - **Conversation-aware**: `{{lastUserMessage}}` `{{lastCharMessage}}` `{{idleDuration}}` `{{charFirstMessage::N}}` `{{original}}` — **60+ official macros** supported
 - Unknown macros pass through untouched
+
+**Check chat isolation with the [sample character card](examples/tavern-variables.json)**. Import it and start chat A. Run `/getvar hd_demo_station` to see `001`. Run `/setvar hd_demo_station 042`, then start chat B. Expect `001` in B and `042` back in A. Run `/flushvar hd_demo_station` in A to remove its station number. The sample uses no scripts, external services or global writes.
+
+Cards, slash commands and prompt macros share global and chat variables. A later macro can read an earlier write within the same turn. Regenerating an unchanged user message will not increment a counter twice. Previews and history rendering are read-only. To check this, send `Observation {{incvar::hd_demo_count}}`, regenerate, then run `/getvar hd_demo_count`. On the first run the counter should be `1`.
+
+When legacy and runtime values conflict, the runtime value takes precedence. A native backup keeps both under `legacyConflicts` in `st_runtime/vars.json`, along with typed data, deletion records and committed turns. Keep backups private because they contain the actual values. Upstream-compatible exports omit this snapshot.
 
 #### 6. Slash Commands
 

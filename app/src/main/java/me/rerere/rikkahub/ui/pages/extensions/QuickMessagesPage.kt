@@ -210,9 +210,9 @@ private fun QuickMessageCard(
 ) {
     Surface(
         onClick = onEdit,
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().extensionCardGlass(),
         shape = RoundedCornerShape(20.dp),
-        color = CustomColors.listItemColors.containerColor,
+        color = CustomColors.listItemColors.containerColor.extensionCardFill(),
     ) {
         Row(
             modifier = Modifier

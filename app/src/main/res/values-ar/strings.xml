@@ -1,5 +1,8 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <resources>
+  <string name="chat_history_incomplete">تعذّر تحميل بعض الرسائل. تم إيقاف الحفظ لحماية السجل. أعد فتح المحادثة للمحاولة مجددًا.</string>
+  <string name="browser_activity_label">متصفح الذكاء الاصطناعي</string>
+  <string name="python_native_page_limit">لا تدعم إضافة Python هذه صفحات الذاكرة بحجم 16 KB، لذا تم تعطيلها على هذا الجهاز. استخدم المكتبة القياسية أو بديلاً مكتوباً بلغة Python فقط.</string>
   <string name="about_page_github">Github</string>
   <string name="about_page_license">الترخيص</string>
   <string name="about_page_system">النظام</string>
@@ -1782,4 +1785,39 @@
   <string name="history_page_selected_count">تم تحديد %1$d</string>
   <string name="history_page_exit_selection">إنهاء التحديد</string>
   <string name="history_page_delete_selected_text">سيتم حذف %1$d من المحادثات المحددة. لا يمكن التراجع عن ذلك.</string>
+  <string name="assistant_importer_charx_missing_card_json">ملف card.json غير موجود في المجلد الجذر للأرشيف</string>
+  <string name="assistant_importer_charx_missing_card_json_manifest">ملف card.json غير موجود في المجلد الجذر للأرشيف. إذا كان هذا أرشيف Backyard AI (BYAF)، فحوّله أولًا إلى ملف CHARX أو بطاقة شخصية بالإصدار V3.</string>
+  <string name="assistant_importer_import_tavern_charx">استيراد بطاقة شخصية Tavern (CHARX)</string>
+  <string name="assistant_importer_url_hint">ألصق رابط بطاقة الشخصية (PNG أو WebP أو JSON أو CHARX)</string>
+  <string name="chat_page_open_failed">تعذّر تحميل هذه المحادثة.</string>
+  <string name="chat_page_compress_create_backup">حفظ نسخة احتياطية كاملة للمحادثة في فرع منفصل قبل الضغط</string>
+  <string name="chat_page_compress_backup_title">نسخة احتياطية قبل الضغط</string>
+  <string name="chat_message_output_limit">بلغ الرد الحد الأقصى لطول المخرجات (%1$s).</string>
+  <string name="chat_message_context_limit">بلغت المحادثة الحد الأقصى لطول السياق (%1$s).</string>
+  <string name="chat_message_filtered">صفّى المزوّد هذا الرد (%1$s).</string>
+  <string name="chat_message_incomplete">انتهى الرد قبل اكتماله (%1$s).</string>
+  <string name="message_search_failed">فشل البحث. جرّب كلمة مفتاحية أخرى أو أعد بناء فهرس الرسائل.</string>
+  <string name="extension_content_disabled">معطّل على مستوى التطبيق</string>
+  <string name="extension_content_embedded">مدمج في بطاقة الشخصية · عدد الإدخالات المفعّلة: %1$d · للقراءة فقط</string>
+  <string name="extension_content_character_book">كتاب معرفة الشخصية</string>
+  <string name="plugin_empty_title">لا توجد إضافات مثبّتة</string>
+  <string name="plugin_empty_hint">اختر ملف ZIP يحتوي على %1$s وبرنامج بدء التشغيل. لا يمكن استيراد ملف JSON بمفرده.</string>
+  <string name="plugin_empty_import">استيراد إضافة من ملف ZIP</string>
+  <string name="plugin_empty_directory">موقع التثبيت: مساحة التخزين المشتركة\u2066/%1$s/&lt;معرّف الإضافة&gt;/\u2069</string>
+  <string name="media_creation_invalid_output">أعاد المزوّد ملف وسائط غير صالح.</string>
+  <string name="media_creation_page_rerun_title">هل تريد إعادة التوليد؟</string>
+  <string name="media_creation_page_rerun_cost">سيُرسَل طلب جديد لتوليد الدفعة بأكملها. قد يفرض المزوّد رسومًا مرة أخرى. ستبقى الملفات المحفوظة في الإصدار السابق.</string>
+  <string name="setting_media_page_chat_image_hint">هؤلاء المزوّدون مخصّصون لإنشاء الوسائط فقط. اختر النموذج الافتراضي لأداة توليد الصور في المحادثة من الإعدادات ← النماذج والخدمات ← النموذج ← نموذج توليد الصور.</string>
+  <string name="setting_model_page_image_model">نموذج توليد الصور</string>
+  <string name="setting_model_page_image_model_desc">النموذج الافتراضي لأداة توليد الصور في المحادثة ومساحة الثنائي وبطاقات Tavern. اضبط إعدادات إنشاء الوسائط بشكل منفصل من الوسائط ← المزوّدون.</string>
+  <string name="local_tool_generate_image_desc">السماح للمساعد بتوليد الصور في المحادثة. اختر النموذج الافتراضي من الإعدادات ← النماذج والخدمات ← النموذج ← نموذج توليد الصور. يتم إعداد مزوّدي إنشاء الوسائط بشكل منفصل.</string>
+  <string name="onboarding_test">حفظ وتحديث قائمة النماذج</string>
+  <string name="onboarding_custom_api_desc">أضف مزوّدًا. إذا أدخلت الاسم والرابط نفسيهما مرة أخرى أثناء هذا الإعداد، فسيتم تحديث الإدخال نفسه. لتعديل المزوّدين الحاليين، انتقل إلى الإعدادات.</string>
+  <string name="theme_name_liquid_glass">زجاج سائل مصنفر</string>
+  <string name="theme_name_classic_glass">زجاج سائل كلاسيكي</string>
+  <string name="theme_glass_frosted_detail">تعتيم ناعم · شفق قطبي ثابت</string>
+  <string name="theme_glass_classic_detail">انكسار واضح للضوء · حواف مضيئة</string>
+  <string name="theme_palette_sky">أزرق سماوي</string>
+  <string name="glass_style_inactive">تم حفظ النمط وسيُطبّق عند تفعيل خامة الزجاج.</string>
+  <string name="settings_load_failed">تعذّر تحميل الإعدادات. تحقّق من مساحة التخزين وأعد تشغيل التطبيق. لا تمسح بيانات التطبيق.</string>
 </resources>

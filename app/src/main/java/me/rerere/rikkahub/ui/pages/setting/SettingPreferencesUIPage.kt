@@ -64,6 +64,7 @@ import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Delete02
@@ -118,6 +119,25 @@ internal fun SettingPreferencesUIContent(vm: SettingVM, contentPadding: PaddingV
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
     val chatFontFamily = rememberChatFontFamily(displaySetting)
+    val importedCustomFontFamily = me.rerere.rikkahub.ui.theme.rememberImportedCustomFontFamily(
+        displaySetting.chatCustomFontPath
+    )
+    var draftBubbleOpacity by remember(displaySetting.bubbleOpacity) {
+        mutableStateOf(displaySetting.bubbleOpacity)
+    }
+    var draftFontSizeRatio by remember(displaySetting.fontSizeRatio) {
+        mutableStateOf(displaySetting.fontSizeRatio)
+    }
+    var draftCodeFontSizeRatio by remember(displaySetting.codeBlockFontSizeRatio) {
+        mutableStateOf(displaySetting.codeBlockFontSizeRatio)
+    }
+
+    fun mutateDisplaySetting(transform: DisplaySetting.() -> DisplaySetting) {
+        displaySetting = displaySetting.transform()
+        vm.updateSettings { latest ->
+            latest.copy(displaySetting = latest.displaySetting.transform())
+        }
+    }
 
     fun updateDisplaySetting(setting: DisplaySetting) {
         displaySetting = setting
@@ -131,26 +151,52 @@ internal fun SettingPreferencesUIContent(vm: SettingVM, contentPadding: PaddingV
     ) { uri ->
         uri ?: return@rememberLauncherForActivityResult
         scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    importCustomChatFontInternal(context, uri)
+            val result = runCatching {
+                CustomFontTransactionMutex.withLock {
+                    // 1) 拷贝与校验阶段可取消，写入新独立文件，绝不提前删除旧字体
+                    val staged = withContext(Dispatchers.IO) {
+                        stageCustomChatFontInternal(context, uri)
+                    }
+                    // 2) 设置落盘置于 NonCancellable 临界区，杜绝 DataStore 已提交却被取消误删新文件的竞态
+                    try {
+                        withContext(kotlinx.coroutines.NonCancellable) {
+                            vm.updateSettingsAndWait { latest ->
+                                latest.copy(
+                                    displaySetting = latest.displaySetting.copy(
+                                        chatFontFamily = ChatFontFamily.CUSTOM,
+                                        chatCustomFontPath = staged.relativePath,
+                                        chatCustomFontName = staged.displayName,
+                                    )
+                                )
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        // 仅当持久化本身明确失败时回滚清理新建文件，旧字体与旧设置零受损
+                        withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                            runCatching { staged.file.delete() }
+                        }
+                        throw e
+                    }
+                    // 3) 提交成功后再 best-effort 清理旧 chat_font.* 文件（独立异常隔离，不触发回滚）
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                        runCatching { cleanupOldCustomChatFonts(context, keepFile = staged.file) }
+                    }
+                    staged
                 }
-            }.onSuccess { importedFont ->
-                updateDisplaySetting(
-                    displaySetting.copy(
-                        chatFontFamily = ChatFontFamily.CUSTOM,
-                        chatCustomFontPath = importedFont.relativePath,
-                        chatCustomFontName = importedFont.displayName,
-                    )
+            }
+            result.onSuccess { staged ->
+                displaySetting = displaySetting.copy(
+                    chatFontFamily = ChatFontFamily.CUSTOM,
+                    chatCustomFontPath = staged.relativePath,
+                    chatCustomFontName = staged.displayName,
                 )
                 toaster.show(importSuccessMsg, type = ToastType.Success)
             }.onFailure { error ->
+                if (error is kotlinx.coroutines.CancellationException) throw error
                 toaster.show(importFailedMsg.format(error.message.orEmpty()), type = ToastType.Error)
             }
         }
     }
-
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -226,14 +272,22 @@ internal fun SettingPreferencesUIContent(vm: SettingVM, contentPadding: PaddingV
                         supportingContent = { Text(stringResource(R.string.setting_display_page_show_assistant_bubble_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_display_page_show_assistant_bubble_title)) },
                     )
+                    switchItem(
+                        checked = displaySetting.splitAssistantBubble,
+                        enabled = displaySetting.showAssistantBubble,
+                        onCheckedChange = { mutateDisplaySetting { copy(splitAssistantBubble = it) } },
+                        supportingContent = { Text(stringResource(R.string.setting_display_page_split_assistant_bubble_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_split_assistant_bubble_title)) },
+                    )
                     formItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_bubble_opacity_title)) },
-                        trailingContent = { CardGroupValue("${(displaySetting.bubbleOpacity * 100).roundToInt()}%") },
+                        trailingContent = { CardGroupValue("${(draftBubbleOpacity * 100).roundToInt()}%") },
                     ) {
                         Slider(
-                            value = displaySetting.bubbleOpacity,
-                            onValueChange = {
-                                updateDisplaySetting(displaySetting.copy(bubbleOpacity = it))
+                            value = draftBubbleOpacity,
+                            onValueChange = { draftBubbleOpacity = it },
+                            onValueChangeFinished = {
+                                mutateDisplaySetting { copy(bubbleOpacity = draftBubbleOpacity) }
                             },
                             valueRange = 0.1f..1.0f,
                             steps = 8,
@@ -328,7 +382,7 @@ internal fun SettingPreferencesUIContent(vm: SettingVM, contentPadding: PaddingV
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
                                     text = "Aa",
-                                    fontFamily = family.toFontFamilyUI(chatFontFamily),
+                                    fontFamily = family.toFontFamilyUI(importedCustomFontFamily),
                                     style = MaterialTheme.typography.titleMedium,
                                 )
                                 Text(
@@ -369,14 +423,30 @@ internal fun SettingPreferencesUIContent(vm: SettingVM, contentPadding: PaddingV
                                 if (displaySetting.chatCustomFontPath.isNotBlank()) {
                                     IconButton(
                                         onClick = {
-                                            deleteCustomChatFontInternal(context, displaySetting.chatCustomFontPath)
-                                            updateDisplaySetting(
-                                                displaySetting.copy(
-                                                    chatFontFamily = ChatFontFamily.DEFAULT,
-                                                    chatCustomFontPath = "",
-                                                    chatCustomFontName = "",
-                                                )
-                                            )
+                                            val oldPath = displaySetting.chatCustomFontPath
+                                            scope.launch {
+                                                CustomFontTransactionMutex.withLock {
+                                                    withContext(kotlinx.coroutines.NonCancellable) {
+                                                        vm.updateSettingsAndWait { latest ->
+                                                            latest.copy(
+                                                                displaySetting = latest.displaySetting.copy(
+                                                                    chatFontFamily = ChatFontFamily.DEFAULT,
+                                                                    chatCustomFontPath = "",
+                                                                    chatCustomFontName = "",
+                                                                )
+                                                            )
+                                                        }
+                                                    }
+                                                    displaySetting = displaySetting.copy(
+                                                        chatFontFamily = ChatFontFamily.DEFAULT,
+                                                        chatCustomFontPath = "",
+                                                        chatCustomFontName = "",
+                                                    )
+                                                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                                                        runCatching { deleteCustomChatFontInternal(context, oldPath) }
+                                                    }
+                                                }
+                                            }
                                         }
                                     ) {
                                         Icon(
@@ -390,14 +460,23 @@ internal fun SettingPreferencesUIContent(vm: SettingVM, contentPadding: PaddingV
                             }
                         }
                     )
+                    switchItem(
+                        checked = displaySetting.applyChatFontToGlobalUi,
+                        onCheckedChange = { enabled ->
+                            updateDisplaySetting(displaySetting.copy(applyChatFontToGlobalUi = enabled))
+                        },
+                        headlineContent = { Text("全局界面应用所选字体") },
+                        supportingContent = { Text("开启后，设置菜单与按钮等全局界面文字也使用上方所选字体；选「系统」即可完全跟随手机系统字体") },
+                    )
                     formItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_font_size_title)) },
-                        trailingContent = { CardGroupValue("${(displaySetting.fontSizeRatio * 100).toInt()}%") },
+                        trailingContent = { CardGroupValue("${(draftFontSizeRatio * 100).toInt()}%") },
                     ) {
                         Slider(
-                            value = displaySetting.fontSizeRatio,
-                            onValueChange = {
-                                updateDisplaySetting(displaySetting.copy(fontSizeRatio = it))
+                            value = draftFontSizeRatio,
+                            onValueChange = { draftFontSizeRatio = it },
+                            onValueChangeFinished = {
+                                mutateDisplaySetting { copy(fontSizeRatio = draftFontSizeRatio) }
                             },
                             valueRange = 0.5f..2f,
                             steps = 11,
@@ -413,8 +492,8 @@ internal fun SettingPreferencesUIContent(vm: SettingVM, contentPadding: PaddingV
                                 content = stringResource(R.string.setting_display_page_font_size_preview),
                                 modifier = Modifier.padding(12.dp),
                                 style = LocalTextStyle.current.copy(
-                                    fontSize = LocalTextStyle.current.fontSize * displaySetting.fontSizeRatio,
-                                    lineHeight = LocalTextStyle.current.lineHeight * displaySetting.fontSizeRatio,
+                                    fontSize = LocalTextStyle.current.fontSize * draftFontSizeRatio,
+                                    lineHeight = LocalTextStyle.current.lineHeight * draftFontSizeRatio,
                                     fontFamily = chatFontFamily
                                 )
                             )
@@ -422,12 +501,13 @@ internal fun SettingPreferencesUIContent(vm: SettingVM, contentPadding: PaddingV
                     }
                     formItem(
                         headlineContent = { Text(stringResource(R.string.setting_display_page_code_block_font_size_title)) },
-                        trailingContent = { CardGroupValue("${(displaySetting.codeBlockFontSizeRatio * 100).roundToInt()}%") },
+                        trailingContent = { CardGroupValue("${(draftCodeFontSizeRatio * 100).roundToInt()}%") },
                     ) {
                         Slider(
-                            value = displaySetting.codeBlockFontSizeRatio,
-                            onValueChange = {
-                                updateDisplaySetting(displaySetting.copy(codeBlockFontSizeRatio = it))
+                            value = draftCodeFontSizeRatio,
+                            onValueChange = { draftCodeFontSizeRatio = it },
+                            onValueChangeFinished = {
+                                mutateDisplaySetting { copy(codeBlockFontSizeRatio = draftCodeFontSizeRatio) }
                             },
                             valueRange = 0.5f..2f,
                             // 0.1 步进，档位落在整数百分比上（0.7f * 100 直接取整会掉到 69）
@@ -439,7 +519,7 @@ internal fun SettingPreferencesUIContent(vm: SettingVM, contentPadding: PaddingV
                             language = "kotlin",
                             modifier = Modifier.fillMaxWidth(),
                             completeCodeBlock = false,
-                            fontScaleOverride = displaySetting.codeBlockFontSizeRatio,
+                            fontScaleOverride = draftCodeFontSizeRatio,
                         )
                     }
                     switchItem(
@@ -1091,90 +1171,106 @@ private val CustomFontMimeTypesUI = arrayOf(
 
 private val CustomFontExtensionsUI = setOf("ttf", "otf", "ttc")
 
-private data class ImportedChatFontUI(
+@Composable
+private fun ChatFontFamily.labelUI(): String {
+    val isZh = androidx.core.os.ConfigurationCompat.getLocales(
+        androidx.compose.ui.platform.LocalConfiguration.current
+    )[0]?.language == "zh"
+    return if (isZh) {
+        when (this) {
+            ChatFontFamily.DEFAULT -> "思源黑体"
+            ChatFontFamily.SYSTEM -> "系统"
+            ChatFontFamily.SERIF -> "宋体"
+            ChatFontFamily.MONOSPACE -> "等宽"
+            ChatFontFamily.CUSTOM -> "自定义"
+        }
+    } else {
+        when (this) {
+            ChatFontFamily.DEFAULT -> "Noto Sans SC"
+            ChatFontFamily.SYSTEM -> "System"
+            ChatFontFamily.SERIF -> stringResource(R.string.setting_display_page_chat_font_family_serif)
+            ChatFontFamily.MONOSPACE -> stringResource(R.string.setting_display_page_chat_font_family_monospace)
+            ChatFontFamily.CUSTOM -> stringResource(R.string.setting_display_page_chat_font_family_custom)
+        }
+    }
+}
+
+private fun ChatFontFamily.toFontFamilyUI(customFontFamily: FontFamily): FontFamily = when (this) {
+    ChatFontFamily.DEFAULT -> me.rerere.rikkahub.ui.theme.HuadengSansFontFamily
+    ChatFontFamily.SYSTEM -> FontFamily.Default
+    ChatFontFamily.SERIF -> me.rerere.rikkahub.ui.theme.SystemChineseSerifFontFamily
+    ChatFontFamily.MONOSPACE -> me.rerere.rikkahub.ui.theme.JetbrainsMono
+    ChatFontFamily.CUSTOM -> customFontFamily
+}
+
+private val CustomFontTransactionMutex = kotlinx.coroutines.sync.Mutex()
+
+private data class StagedCustomChatFont(
+    val file: File,
     val relativePath: String,
     val displayName: String,
 )
 
-@Composable
-private fun ChatFontFamily.labelUI(): String = when (this) {
-    ChatFontFamily.DEFAULT -> stringResource(R.string.setting_display_page_chat_font_family_default)
-    ChatFontFamily.SERIF -> stringResource(R.string.setting_display_page_chat_font_family_serif)
-    ChatFontFamily.MONOSPACE -> stringResource(R.string.setting_display_page_chat_font_family_monospace)
-    ChatFontFamily.CUSTOM -> stringResource(R.string.setting_display_page_chat_font_family_custom)
-}
-
-private fun ChatFontFamily.toFontFamilyUI(customFontFamily: FontFamily): FontFamily = when (this) {
-    ChatFontFamily.DEFAULT -> FontFamily.Default
-    ChatFontFamily.SERIF -> FontFamily.Serif
-    ChatFontFamily.MONOSPACE -> FontFamily.Monospace
-    ChatFontFamily.CUSTOM -> customFontFamily
-}
-
-private fun importCustomChatFontInternal(context: Context, uri: Uri): ImportedChatFontUI {
+private fun stageCustomChatFontInternal(context: Context, uri: Uri): StagedCustomChatFont {
     val displayName = FileUtils.getFileNameFromUri(context, uri)?.takeIf { it.isNotBlank() } ?: "custom_font"
     val extension = displayName.substringAfterLast('.', "")
         .lowercase()
         .takeIf { it in CustomFontExtensionsUI }
         ?: "ttf"
     val fontDir = File(context.filesDir, FileFolders.FONTS).apply { mkdirs() }
-    val targetFile = File(fontDir, "chat_font.${System.currentTimeMillis()}.$extension")
-    val tempFile = File(fontDir, "chat_font_import.tmp")
+    val tempFile = File.createTempFile("chat_font_import_", ".tmp", fontDir)
 
     try {
-        tempFile.delete()
         context.contentResolver.openInputStream(uri)?.use { input ->
             tempFile.outputStream().use { output ->
-                input.copyTo(output)
+                val buffer = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > me.rerere.rikkahub.ui.theme.MAX_CUSTOM_FONT_BYTES) {
+                        throw IllegalArgumentException("Font file exceeds 32MB limit")
+                    }
+                    output.write(buffer, 0, read)
+                }
             }
         } ?: error("Unable to open selected font")
 
-        runCatching {
-            Typeface.createFromFile(tempFile)
-        }.onFailure { error ->
-            throw IllegalArgumentException(error.message ?: "Invalid font file", error)
+        if (me.rerere.rikkahub.ui.theme.validateAndLoadTypeface(tempFile) == null) {
+            throw IllegalArgumentException("Invalid or unsupported font file")
         }
 
-        replaceCustomChatFontInternal(fontDir, tempFile, targetFile)
-    } catch (error: Throwable) {
-        tempFile.delete()
-        throw error
+        val uniqueSuffix = java.util.UUID.randomUUID().toString().take(8)
+        val targetFile = File(fontDir, "chat_font.${System.currentTimeMillis()}.$uniqueSuffix.$extension")
+        check(tempFile.renameTo(targetFile)) { "Unable to save selected font" }
+        val relativePath = FileUtils.getRelativePathInFilesDir(context.filesDir, targetFile)
+            ?: "${FileFolders.FONTS}/${targetFile.name}"
+        return StagedCustomChatFont(file = targetFile, relativePath = relativePath, displayName = displayName)
+    } finally {
+        if (tempFile.exists()) {
+            tempFile.delete()
+        }
     }
-
-    val relativePath = FileUtils.getRelativePathInFilesDir(context.filesDir, targetFile)
-        ?: "${FileFolders.FONTS}/${targetFile.name}"
-    return ImportedChatFontUI(relativePath = relativePath, displayName = displayName)
 }
 
-private fun replaceCustomChatFontInternal(fontDir: File, tempFile: File, targetFile: File) {
-    val existingFiles = fontDir.listFiles { file ->
-        file.isFile && file.name.startsWith("chat_font.") && file != tempFile
-    }?.toList().orEmpty()
-    val backups = existingFiles.map { file ->
-        file to File(fontDir, "previous_${file.name}").also { it.delete() }
-    }
-
-    try {
-        backups.forEach { (file, backup) ->
-            check(file.renameTo(backup)) { "Unable to prepare existing font for replacement" }
-        }
-        check(tempFile.renameTo(targetFile)) { "Unable to save selected font" }
-        backups.forEach { (_, backup) -> backup.delete() }
-    } catch (error: Throwable) {
-        tempFile.delete()
-        backups.forEach { (file, backup) ->
-            if (!file.exists() && backup.exists()) {
-                backup.renameTo(file)
-            }
-        }
-        throw error
+private fun cleanupOldCustomChatFonts(context: Context, keepFile: File) {
+    val fontDir = File(context.filesDir, FileFolders.FONTS)
+    if (!fontDir.isDirectory) return
+    val keepCanonical = runCatching { keepFile.canonicalFile }.getOrDefault(keepFile)
+    fontDir.listFiles { file ->
+        file.isFile &&
+            (file.name.startsWith("chat_font.") || file.name.startsWith("previous_chat_font.")) &&
+            runCatching { file.canonicalFile }.getOrDefault(file) != keepCanonical
+    }?.forEach { stale ->
+        runCatching { stale.delete() }
     }
 }
 
 private fun deleteCustomChatFontInternal(context: Context, relativePath: String) {
     val filesDir = runCatching { context.filesDir.canonicalFile }.getOrNull() ?: return
     val fontFile = runCatching { File(filesDir, relativePath).canonicalFile }.getOrNull() ?: return
-    if (fontFile.path.startsWith("${filesDir.path}${File.separator}")) {
+    if (fontFile.path.startsWith("${filesDir.path}${File.separator}") && fontFile.name.startsWith("chat_font.")) {
         fontFile.delete()
     }
 }

@@ -2,7 +2,6 @@ package me.rerere.rikkahub.ui.hooks
 
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -19,23 +18,20 @@ import kotlin.math.roundToInt
 fun rememberAvatarShape(loading: Boolean): Shape {
     // 主题里可切回圆形头像，此时不参与花瓣旋转动画
     if (LocalDisplaySettings.current.circleAvatar) return CircleShape
+    // 非加载态直接返回静态花朵形状：避免所有静止头像无条件运行 120Hz 无限动画导致全页空转重组
+    if (!loading) return MaterialShapes.Cookie6Sided.toShape(0)
 
-    val infiniteTransition = rememberInfiniteTransition()
+    val infiniteTransition = rememberInfiniteTransition(label = "avatarShapeSpin")
     val spin by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
             animation = tween(
                 durationMillis = 3000,
-                easing = LinearEasing
+                easing = LinearEasing,
             ),
-        )
+        ),
+        label = "avatarShapeAngle",
     )
-    // 形状保持花朵、只让旋转平滑收敛：此前加载结束会直接切成圆形，看起来是突变
-    val rotation by animateFloatAsState(
-        targetValue = if (loading) spin else 0f,
-        animationSpec = tween(durationMillis = 600),
-        label = "avatarShapeRotation",
-    )
-    return MaterialShapes.Cookie6Sided.toShape(rotation.roundToInt())
+    return MaterialShapes.Cookie6Sided.toShape(spin.roundToInt())
 }

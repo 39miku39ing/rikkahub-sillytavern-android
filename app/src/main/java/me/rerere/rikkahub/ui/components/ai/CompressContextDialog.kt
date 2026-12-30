@@ -7,8 +7,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -27,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Job
@@ -35,8 +40,9 @@ import me.rerere.rikkahub.R
 @Composable
 fun CompressContextDialog(
     onDismiss: () -> Unit,
-    onConfirm: (additionalPrompt: String, targetTokens: Int, keepRecentMessages: Int) -> Job
+    onConfirm: (additionalPrompt: String, targetTokens: Int, keepRecentMessages: Int, createBackup: Boolean) -> Job
 ) {
+    var createBackup by remember { mutableStateOf(true) }
     var additionalPrompt by remember { mutableStateOf("") }
     var selectedTokens by remember { mutableIntStateOf(2000) }
     var keepRecentText by remember { mutableStateOf("32") }
@@ -48,12 +54,13 @@ fun CompressContextDialog(
     val customTokens = customText.toIntOrNull()?.takeIf { it > 0 }
     val effectiveTokens = if (customMode) customTokens ?: selectedTokens else selectedTokens
     var currentJob by remember { mutableStateOf<Job?>(null) }
-    val isLoading = currentJob?.isActive == true
+    val isLoading = currentJob != null
 
     // Monitor job completion
     LaunchedEffect(currentJob) {
-        currentJob?.join()
-        if (currentJob?.isCompleted == true && currentJob?.isCancelled == false) {
+        val job = currentJob ?: return@LaunchedEffect
+        job.join()
+        if (!job.isCancelled) {
             onDismiss()
         }
         currentJob = null
@@ -70,6 +77,7 @@ fun CompressContextDialog(
         },
         text = {
             Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 if (isLoading) {
@@ -150,7 +158,18 @@ fun CompressContextDialog(
                         maxLines = 4,
                     )
 
-                    // 压缩会删掉被摘要覆盖的历史，破坏性操作要提前说明
+                    Row(
+                        modifier = Modifier.fillMaxWidth().toggleable(
+                            value = createBackup,
+                            role = Role.Checkbox,
+                            onValueChange = { createBackup = it },
+                        ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Checkbox(checked = createBackup, onCheckedChange = null)
+                        Text(stringResource(R.string.chat_page_compress_create_backup))
+                    }
                     Text(
                         text = stringResource(R.string.chat_page_compress_warning),
                         style = MaterialTheme.typography.bodySmall,
@@ -182,7 +201,6 @@ fun CompressContextDialog(
             if (isLoading) {
                 TextButton(onClick = {
                     currentJob?.cancel()
-                    currentJob = null
                 }) {
                     Text(stringResource(R.string.cancel))
                 }
@@ -190,7 +208,8 @@ fun CompressContextDialog(
                 TextButton(
                     enabled = (!customMode || customTokens != null) && keepRecentValid,
                     onClick = {
-                        currentJob = onConfirm(additionalPrompt, effectiveTokens, keepRecentText.toIntOrNull() ?: 0)
+                        val keep = keepRecentText.toIntOrNull() ?: return@TextButton
+                        if (currentJob == null) currentJob = onConfirm(additionalPrompt, effectiveTokens, keep, createBackup)
                     }
                 ) {
                     Text(stringResource(R.string.confirm))

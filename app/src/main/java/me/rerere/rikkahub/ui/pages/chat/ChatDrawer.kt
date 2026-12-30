@@ -39,6 +39,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,16 +53,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.paging.compose.collectAsLazyPagingItems
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
@@ -107,10 +109,19 @@ import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.rikkahub.ui.hooks.rememberIsPlayStoreVersion
 import me.rerere.rikkahub.ui.hooks.useEditState
 import me.rerere.rikkahub.ui.modifier.onClick
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import me.rerere.rikkahub.ui.theme.GlassTier
+import me.rerere.rikkahub.ui.theme.LiquidGlassIconBadge
+import me.rerere.rikkahub.ui.theme.LiquidGlassSymbol
+import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.ui.theme.LocalMaterialMode
 import me.rerere.rikkahub.ui.theme.hasMaterialBorder
+import me.rerere.rikkahub.ui.theme.iosLiquidGlass
 import me.rerere.rikkahub.ui.theme.isGlass
 import me.rerere.rikkahub.ui.theme.liquidGlassHighlight
+import me.rerere.rikkahub.ui.theme.liquidGlassPressScale
+import me.rerere.rikkahub.ui.theme.vibrancyFill
 import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.rikkahub.utils.toDp
 import me.rerere.ui.components.Tooltip
@@ -126,10 +137,13 @@ fun ChatDrawerContent(
     navController: Navigator,
     vm: ChatVM,
     settings: Settings,
-    current: Conversation,
+    currentConversationId: Uuid,
+    currentAssistantId: Uuid,
+    enableLiveHaze: Boolean = true,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val resources = LocalResources.current
     val toaster = LocalToaster.current
     val isPlayStore = rememberIsPlayStoreVersion()
     val repo = koinInject<ConversationRepository>()
@@ -146,15 +160,27 @@ fun ChatDrawerContent(
         initialFirstVisibleItemScrollOffset = drawerVm.scrollOffset,
     )
 
-    LaunchedEffect(conversationListState) {
-        snapshotFlow {
-            conversationListState.firstVisibleItemIndex to
-                conversationListState.firstVisibleItemScrollOffset
+    fun saveDrawerPosition() {
+        val index = conversationListState.firstVisibleItemIndex
+        val offset = conversationListState.firstVisibleItemScrollOffset
+        if (index != drawerVm.scrollIndex || offset != drawerVm.scrollOffset) {
+            drawerVm.saveScrollPosition(index, offset)
         }
-            .distinctUntilChanged()
-            .collectLatest { (index, offset) ->
-                drawerVm.saveScrollPosition(index, offset)
+    }
+
+    LaunchedEffect(conversationListState, drawerVm) {
+        snapshotFlow {
+            // 滚动中不订阅逐像素变化；空闲时也覆盖分页、程序跳转导致的位置变化。
+            if (conversationListState.isScrollInProgress) null else {
+                conversationListState.firstVisibleItemIndex to conversationListState.firstVisibleItemScrollOffset
             }
+        }.collect { position ->
+            if (position != null) saveDrawerPosition()
+        }
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { saveDrawerPosition() }
+    DisposableEffect(conversationListState, drawerVm) {
+        onDispose { saveDrawerPosition() }
     }
 
     val conversationJobs by vm.conversationJobs.collectAsStateWithLifecycle(
@@ -205,27 +231,50 @@ fun ChatDrawerContent(
     }
 
     val materialMode = LocalMaterialMode.current
-    // 面板内侧留出更大的圆角，玻璃模式下与整体材质观感统一
-    val drawerShape = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp)
-    // 玻璃模式下抬高底色不透明度下限，避免文字压在透出的内容上难以辨认
-    val drawerSurfaceAlpha = if (materialMode.isGlass) {
-        (settings.displaySetting.interfaceSurfaceOpacity / 100f * 0.85f).coerceIn(0.62f, 0.95f)
+    val dark = LocalDarkMode.current
+    // iOS 26 液态玻璃：悬浮圆角玻璃面板，四周留出呼吸感边距，强高斯磨砂隔离底层聊天文字
+    val drawerShape = if (materialMode.isGlass) {
+        RoundedCornerShape(30.dp)
     } else {
-        (settings.displaySetting.interfaceSurfaceOpacity / 100f).coerceIn(0.6f, 1f)
+        RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp)
     }
-    val drawerModifier = Modifier
-        .width(300.dp)
-        .then(
-            if (materialMode.hasMaterialBorder) {
-                Modifier.border(
-                    width = 1.dp,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f),
-                    shape = drawerShape,
-                )
-            } else Modifier
-        )
-        // 玻璃材质：抽屉本体叠玻璃高光，让圆角面板的材质感出来
-        .then(if (materialMode.hasMaterialBorder) Modifier.liquidGlassHighlight() else Modifier)
+    val opacityRaw = settings.displaySetting.interfaceSurfaceOpacity.coerceIn(0f, 95f)
+    val drawerSurfaceAlpha = (opacityRaw / 100f).coerceIn(0.6f, 1f)
+    val glassBaseAlpha = if (dark) 0.56f else 0.60f
+    // 默认 66% 精确映射到原本 0.56f / 0.60f，用户拖动 interfaceSurfaceOpacity 滑块可连续调节抽屉通透度
+    val glassDrawerAlpha = if (opacityRaw <= 66f) {
+        (0.16f + (glassBaseAlpha - 0.16f) * (opacityRaw / 66f)).coerceIn(0.16f, glassBaseAlpha)
+    } else {
+        (glassBaseAlpha + (0.90f - glassBaseAlpha) * ((opacityRaw - 66f) / (95f - 66f))).coerceIn(glassBaseAlpha, 0.90f)
+    }
+    val drawerModifier = if (materialMode.isGlass) {
+        Modifier
+            .width(308.dp)
+            .padding(start = 8.dp, top = 8.dp, bottom = 8.dp)
+            .iosLiquidGlass(
+                shape = drawerShape,
+                elevated = true,
+                blurRadius = 24.dp,
+                backdropDepth = 0.76f,
+                // 单层半透高斯磨砂（不叠加二次白膜），且仅在抽屉展开/打开动画期启用实时 Haze，关闭态零 GPU 开销
+                bodyAlphaOverride = glassDrawerAlpha,
+                enableLiveHaze = enableLiveHaze,
+                frostedBlurOnly = true,
+            )
+    } else {
+        Modifier
+            .width(300.dp)
+            .then(
+                if (materialMode.hasMaterialBorder) {
+                    Modifier.border(
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f),
+                        shape = drawerShape,
+                    )
+                } else Modifier
+            )
+            .then(if (materialMode.hasMaterialBorder) Modifier.liquidGlassHighlight() else Modifier)
+    }
 
     // 矮屏（如手表、横屏手机）上顶部固定会把会话列表挤没，改为跟随列表一起滚动
     val windowHeight = LocalWindowInfo.current.containerDpSize.height
@@ -269,42 +318,13 @@ fun ChatDrawerContent(
                     modifier = Modifier.size(50.dp),
                 )
 
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = settings.displaySetting.userNickname.ifBlank { stringResource(R.string.user_default_name) },
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.clickable {
-                                nicknameEditState.open(settings.displaySetting.userNickname)
-                            }
-                        )
-
-                        Icon(
-                            imageVector = HugeIcons.PencilEdit01,
-                            contentDescription = "Edit",
-                            modifier = Modifier
-                                .onClick {
-                                    nicknameEditState.open(settings.displaySetting.userNickname)
-                                }
-                                .size(LocalTextStyle.current.fontSize.toDp())
-                        )
-                    }
-                    Greeting(
-                        style = MaterialTheme.typography.labelMedium,
-                    )
+                DrawerUserInfo(settings.displaySetting.userNickname, Modifier.weight(1f)) {
+                    nicknameEditState.open(settings.displaySetting.userNickname)
                 }
             }
 
             // 条目是 fillMaxWidth，放进下面的 Row 会把 weight(1f) 的文件夹栏挤成 0 宽
-            DrawerActions(navController = navController, settings = settings)
+            DrawerActions(navController = navController, settings = settings, assistantId = currentAssistantId)
 
             Row(
                 modifier = Modifier
@@ -344,11 +364,12 @@ fun ChatDrawerContent(
     ModalDrawerSheet(
         modifier = drawerModifier,
         drawerShape = drawerShape,
-        drawerContainerColor = if (materialMode.hasMaterialBorder) {
-            DrawerDefaults.modalContainerColor.copy(alpha = drawerSurfaceAlpha)
-        } else {
-            DrawerDefaults.modalContainerColor
+        drawerContainerColor = when {
+            materialMode.isGlass -> Color.Transparent
+            materialMode.hasMaterialBorder -> DrawerDefaults.modalContainerColor.copy(alpha = drawerSurfaceAlpha)
+            else -> DrawerDefaults.modalContainerColor
         },
+        drawerContentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             // 侧边栏背景图：铺满抽屉，再叠一层主题色遮罩保证前景文字可读
@@ -378,7 +399,7 @@ fun ChatDrawerContent(
             }
 
             ConversationList(
-                current = current,
+                currentConversationId = currentConversationId,
                 conversations = conversations,
                 conversationJobs = conversationJobs.keys,
                 listState = conversationListState,
@@ -392,12 +413,13 @@ fun ChatDrawerContent(
                 onRegenerateTitle = {
                     vm.generateTitle(it, true)
                 },
-                onDelete = {
-                    scope.launch {
-                        vm.deleteConversation(it).join()
-                        conversations.refresh()
-                        if (it.id == current.id) {
-                            navigateToChatPage(navController)
+                onDelete = { conversation ->
+                    vm.deleteConversation(conversation) {
+                        scope.launch {
+                            conversations.refresh()
+                            if (conversation.id == currentConversationId) {
+                                navigateToChatPage(navController)
+                            }
                         }
                     }
                 },
@@ -447,120 +469,136 @@ fun ChatDrawerContent(
             )
 
             Row(
-                horizontalArrangement = Arrangement.SpaceAround,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
-                DrawerAction(
-                    icon = {
-                        Icon(
-                            imageVector = HugeIcons.LookTop,
-                            contentDescription = stringResource(R.string.assistant_page_title)
-                        )
-                    },
-                    label = {
-                        Text(stringResource(R.string.assistant_page_title))
-                    },
-                    onClick = {
-                        navController.navigate(Screen.Assistant)
-                    },
-                )
-
-                Box {
+                // Opus 5.5 P1 #9：液态玻璃模式下，抽屉底部 4 颗入口合并为一条无边框 vibrancy 分段胶囊 Dock，⚙ 单独留右侧圆钮
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .then(
+                            if (materialMode.isGlass) {
+                                Modifier
+                                    .vibrancyFill(shape = CircleShape)
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                            } else Modifier
+                        ),
+                    horizontalArrangement = Arrangement.SpaceAround,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     DrawerAction(
                         icon = {
-                            Icon(HugeIcons.Sparkles, "Menu")
+                            LiquidGlassSymbol(
+                                imageVector = HugeIcons.LookTop,
+                                contentDescription = stringResource(R.string.assistant_page_title),
+                            )
                         },
                         label = {
-                            Text(stringResource(R.string.menu))
+                            Text(stringResource(R.string.assistant_page_title))
                         },
+                        insideDock = materialMode.isGlass,
                         onClick = {
-                            showMenuPopup = true
+                            navController.navigate(Screen.Assistant)
                         },
                     )
-                    DropdownMenu(
-                        expanded = showMenuPopup,
-                        onDismissRequest = { showMenuPopup = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.chat_page_menu_ai_translator)) },
-                            leadingIcon = { Icon(HugeIcons.LanguageCircle, null) },
+
+                    Box {
+                        DrawerAction(
+                            icon = {
+                                LiquidGlassSymbol(HugeIcons.Sparkles, "Menu")
+                            },
+                            label = {
+                                Text(stringResource(R.string.menu))
+                            },
+                            insideDock = materialMode.isGlass,
                             onClick = {
-                                showMenuPopup = false
-                                navController.navigate(Screen.Translator)
-                            }
+                                showMenuPopup = true
+                            },
                         )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.chat_page_menu_prompt_viewer)) },
-                            leadingIcon = { Icon(HugeIcons.Code, null) },
-                            onClick = {
-                                showMenuPopup = false
-                                val html = PromptDebugCache.get(current.id)
-                                if (html == null) {
-                                    toaster.show(
-                                        context.getString(R.string.chat_page_menu_prompt_viewer_empty),
-                                        type = ToastType.Warning,
-                                    )
-                                } else {
-                                    val contentId = WebViewContentCache.store(context.cacheDir, html)
-                                    navController.navigate(Screen.WebView(contentId = contentId))
+                        DropdownMenu(
+                            expanded = showMenuPopup,
+                            onDismissRequest = { showMenuPopup = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.chat_page_menu_ai_translator)) },
+                                leadingIcon = { Icon(HugeIcons.LanguageCircle, null) },
+                                onClick = {
+                                    showMenuPopup = false
+                                    navController.navigate(Screen.Translator)
                                 }
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.setting_page_authors_note)) },
-                            leadingIcon = { Icon(HugeIcons.Note01, null) },
-                            onClick = {
-                                showMenuPopup = false
-                                navController.navigate(Screen.AuthorsNote)
-                            }
-                        )
-                        // 收藏原本是并列按钮之一，为给生图/设置腾地方撤了下来。整屏只有这一处
-                        // 能进 Screen.Favorite，直接删掉会让收藏变成死功能，所以收进菜单里。
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.favorite_page_title)) },
-                            leadingIcon = { Icon(HugeIcons.InLove, null) },
-                            onClick = {
-                                showMenuPopup = false
-                                navController.navigate(Screen.Favorite)
-                            }
-                        )
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.chat_page_menu_prompt_viewer)) },
+                                leadingIcon = { Icon(HugeIcons.Code, null) },
+                                onClick = {
+                                    showMenuPopup = false
+                                    val html = PromptDebugCache.get(currentConversationId)
+                                    if (html == null) {
+                                        toaster.show(
+                                            resources.getString(R.string.chat_page_menu_prompt_viewer_empty),
+                                            type = ToastType.Warning,
+                                        )
+                                    } else {
+                                        val contentId = WebViewContentCache.store(context.cacheDir, html)
+                                        navController.navigate(Screen.WebView(contentId = contentId))
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.setting_page_authors_note)) },
+                                leadingIcon = { Icon(HugeIcons.Note01, null) },
+                                onClick = {
+                                    showMenuPopup = false
+                                    navController.navigate(Screen.AuthorsNote)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.favorite_page_title)) },
+                                leadingIcon = { Icon(HugeIcons.InLove, null) },
+                                onClick = {
+                                    showMenuPopup = false
+                                    navController.navigate(Screen.Favorite)
+                                }
+                            )
+                        }
                     }
+
+                    DrawerAction(
+                        icon = {
+                            LiquidGlassSymbol(HugeIcons.InLove, stringResource(R.string.favorite_page_title))
+                        },
+                        label = {
+                            Text(stringResource(R.string.favorite_page_title))
+                        },
+                        insideDock = materialMode.isGlass,
+                        onClick = {
+                            navController.navigate(Screen.Favorite)
+                        },
+                    )
+
+                    DrawerAction(
+                        icon = {
+                            LiquidGlassSymbol(HugeIcons.ChartColumn, stringResource(R.string.chat_drawer_stats))
+                        },
+                        label = {
+                            Text(stringResource(R.string.chat_drawer_stats))
+                        },
+                        insideDock = materialMode.isGlass,
+                        onClick = {
+                            navController.navigate(Screen.Stats)
+                        },
+                    )
                 }
 
                 DrawerAction(
                     icon = {
-                        Icon(HugeIcons.InLove, stringResource(R.string.favorite_page_title))
-                    },
-                    label = {
-                        Text(stringResource(R.string.favorite_page_title))
-                    },
-                    onClick = {
-                        navController.navigate(Screen.Favorite)
-                    },
-                )
-
-                DrawerAction(
-                    icon = {
-                        Icon(HugeIcons.ChartColumn, stringResource(R.string.chat_drawer_stats))
-                    },
-                    label = {
-                        Text(stringResource(R.string.chat_drawer_stats))
-                    },
-                    onClick = {
-                        navController.navigate(Screen.Stats)
-                    },
-                )
-
-                Spacer(Modifier.weight(1f))
-
-                DrawerAction(
-                    icon = {
-                        Icon(HugeIcons.Settings03, null)
+                        LiquidGlassSymbol(HugeIcons.Settings03, null)
                     },
                     label = { Text(stringResource(R.string.settings)) },
+                    standaloneGlass = materialMode.isGlass,
                     onClick = {
                         navController.navigate(Screen.Setting)
                     },
@@ -615,14 +653,16 @@ fun ChatDrawerContent(
             conversationToMoveFolder?.let { conversation ->
                 drawerVm.moveConversationToFolder(conversation.id, folderId)
                 scope.launch {
-                    folderSheetState.hide()
+                    if (!materialMode.isGlass) {
+                        folderSheetState.hide()
+                    }
                     showMoveToFolderSheet = false
                     conversationToMoveFolder = null
                     conversations.refresh()
                 }
             }
         }
-        ModalBottomSheet(
+        me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet(
             onDismissRequest = {
                 showMoveToFolderSheet = false
                 conversationToMoveFolder = null
@@ -782,7 +822,7 @@ fun ChatDrawerContent(
                             folderToDelete = null
                             conversations.refresh()
                         } else {
-                            toaster.show(context.getString(R.string.chat_page_delete_folder_generating), type = ToastType.Warning)
+                            toaster.show(resources.getString(R.string.chat_page_delete_folder_generating), type = ToastType.Warning)
                         }
                     }
                 ) { Text(stringResource(R.string.chat_page_delete)) }
@@ -797,7 +837,7 @@ fun ChatDrawerContent(
 
     // 移动到助手 Bottom Sheet
     if (showMoveToAssistantSheet) {
-        ModalBottomSheet(
+        me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet(
             onDismissRequest = {
                 showMoveToAssistantSheet = false
                 conversationToMove = null
@@ -828,7 +868,9 @@ fun ChatDrawerContent(
                                 conversationToMove?.let { conversation ->
                                     vm.moveConversationToAssistant(conversation, assistant.id)
                                     scope.launch {
-                                        bottomSheetState.hide()
+                                        if (!materialMode.isGlass) {
+                                            bottomSheetState.hide()
+                                        }
                                         showMoveToAssistantSheet = false
                                         conversationToMove = null
                                     }
@@ -847,10 +889,12 @@ private fun DrawerEntry(
     icon: ImageVector,
     text: String,
     onClick: () -> Unit,
+    accentColor: Color = MaterialTheme.colorScheme.primary,
     trailingIcon: ImageVector? = null,
     trailingDescription: String? = null,
     onTrailingClick: () -> Unit = {},
 ) {
+    val isGlass = LocalMaterialMode.current.isGlass
     Surface(
         onClick = onClick,
         modifier = Modifier
@@ -864,16 +908,26 @@ private fun DrawerEntry(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                    .padding(horizontal = 8.dp, vertical = if (isGlass) 7.dp else 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
+                if (isGlass) {
+                    // 统一纯净透明水晶晶块，保持侧边栏克制耐看
+                    LiquidGlassIconBadge(
+                        icon = icon,
+                        size = 30.dp,
+                        iconSize = 16.dp,
+                        cornerRadius = 9.dp,
+                    )
+                } else {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
                 Text(
                     text = text,
                     style = MaterialTheme.typography.bodyMedium,
@@ -935,12 +989,37 @@ private fun DrawerAction(
     modifier: Modifier = Modifier,
     icon: @Composable () -> Unit,
     label: @Composable () -> Unit,
+    insideDock: Boolean = false,
+    standaloneGlass: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val isGlass = LocalMaterialMode.current.isGlass
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
     Surface(
         onClick = onClick,
-        modifier = modifier,
-        color = MaterialTheme.colorScheme.primaryContainer,
+        modifier = modifier.then(
+            when {
+                isGlass && insideDock -> Modifier
+                    .liquidGlassPressScale(interactionSource, pressedScale = 1.06f)
+                    .then(if (pressed) Modifier.vibrancyFill(CircleShape, pressed = true) else Modifier)
+                isGlass && standaloneGlass -> Modifier
+                    .liquidGlassPressScale(interactionSource, pressedScale = 1.08f)
+                    .iosLiquidGlass(
+                        shape = CircleShape,
+                        tier = GlassTier.L1_CARD,
+                        elevated = false,
+                        smoothing = 0f,
+                        enableLiveHaze = false,
+                    )
+                isGlass -> Modifier
+                    .liquidGlassPressScale(interactionSource, pressedScale = 1.06f)
+                    .vibrancyFill(CircleShape, pressed = pressed)
+                else -> Modifier
+            }
+        ),
+        interactionSource = interactionSource,
+        color = if (isGlass) Color.Transparent else MaterialTheme.colorScheme.primaryContainer,
         shape = CircleShape,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
@@ -1084,6 +1163,31 @@ private fun ConversationSortButton(
 }
 
 @Composable
+internal fun DrawerUserInfo(nickname: String, modifier: Modifier = Modifier, onEdit: () -> Unit) {
+    val dark = LocalDarkMode.current
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = nickname.ifBlank { stringResource(R.string.user_default_name) },
+                color = if (dark) Color.White else Color.Unspecified,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false).clickable(onClick = onEdit),
+            )
+            Icon(
+                imageVector = HugeIcons.PencilEdit01,
+                contentDescription = "Edit",
+                tint = if (dark) Color.White else androidx.compose.material3.LocalContentColor.current,
+                modifier = Modifier.onClick { onEdit() }.size(LocalTextStyle.current.fontSize.toDp()),
+            )
+        }
+        val style = MaterialTheme.typography.labelMedium
+        Greeting(style = if (dark) style.copy(color = Color.White) else style)
+    }
+}
+
+@Composable
 private fun FolderChip(
     label: String,
     selected: Boolean,
@@ -1178,10 +1282,11 @@ private fun AssistantItem(
 private fun DrawerActions(
     navController: Navigator,
     settings: Settings,
+    assistantId: Uuid,
 ) {
     val pluginManager: me.rerere.rikkahub.plugin.manager.PluginManager = koinInject()
     val plugins by pluginManager.plugins.collectAsStateWithLifecycle()
-    val miniApps = plugins.filter { it.isEnabled }.flatMap { info ->
+    val miniApps = plugins.filter { it.isActiveFor(assistantId) }.flatMap { info ->
         info.manifest.miniApps.map { miniApp -> info.manifest.id to miniApp }
     }
     Column {
@@ -1189,6 +1294,7 @@ private fun DrawerActions(
         DrawerEntry(
             icon = HugeIcons.TransactionHistory,
             text = stringResource(R.string.chat_page_history),
+            accentColor = Color(0xFF0A84FF),
             onClick = { navController.navigate(Screen.History) },
             trailingIcon = HugeIcons.Search01,
             trailingDescription = stringResource(R.string.chat_page_search_chats),
@@ -1200,6 +1306,7 @@ private fun DrawerActions(
             DrawerEntry(
                 icon = HugeIcons.ImageToVideo,
                 text = stringResource(R.string.media_creation_title),
+                accentColor = Color(0xFF8B5CF6),
                 onClick = { navController.navigate(Screen.MediaCreationSessions) },
             )
         }
@@ -1209,6 +1316,7 @@ private fun DrawerActions(
             DrawerEntry(
                 icon = HugeIcons.LanguageCircle,
                 text = stringResource(R.string.chat_page_menu_ai_translator),
+                accentColor = Color(0xFF06B6D4),
                 onClick = { navController.navigate(Screen.Translator) },
             )
         }
@@ -1217,6 +1325,7 @@ private fun DrawerActions(
             DrawerEntry(
                 icon = HugeIcons.InLove,
                 text = stringResource(R.string.couple_space_title),
+                accentColor = Color(0xFFF43F5E),
                 onClick = { navController.navigate(Screen.CoupleSpace) },
             )
 
@@ -1224,6 +1333,7 @@ private fun DrawerActions(
             DrawerEntry(
                 icon = HugeIcons.Rocket01,
                 text = stringResource(R.string.chat_drawer_life_space),
+                accentColor = Color(0xFF10B981),
                 onClick = { navController.navigate(Screen.LifeHub) },
             )
         }
@@ -1232,7 +1342,7 @@ private fun DrawerActions(
             DrawerEntry(
                 icon = HugeIcons.Rocket01,
                 text = if (miniApp.icon.isBlank()) miniApp.name else "${miniApp.icon} ${miniApp.name}",
-                onClick = { navController.navigate(Screen.PluginMiniApp(pluginId, miniApp.id)) },
+                onClick = { navController.navigate(Screen.PluginMiniApp(pluginId, miniApp.id, assistantId)) },
             )
         }
         // 清爽简洁模式：隐藏情侣空间/生活空间等娱乐功能入口

@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import me.rerere.rikkahub.ui.theme.selectPreset
 import android.content.Context
 import androidx.lifecycle.viewModelScope
 import me.rerere.ui.toast.ToastType
@@ -13,15 +14,20 @@ import kotlinx.serialization.json.buildJsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.globalRegexesOf
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.datastore.resolveEffectivePersona
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AuthorNotePosition
+import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.SelectiveLogic
 import me.rerere.rikkahub.data.model.TavernBookEntry
+import me.rerere.rikkahub.data.model.TavernCharacterData
 import me.rerere.rikkahub.data.st.script.StSlashExecutor
 import me.rerere.rikkahub.data.st.runtime.isHidden
 import me.rerere.rikkahub.data.st.runtime.withHidden
@@ -29,21 +35,51 @@ import me.rerere.rikkahub.data.st.runtime.withoutHidden
 import me.rerere.rikkahub.data.st.script.togglePresetEntryForAssistant
 import me.rerere.rikkahub.data.st.script.togglePresetGroupForAssistant
 import me.rerere.rikkahub.data.st.expressions.ExpressionLabels
+import me.rerere.rikkahub.data.st.macro.MacroEnv
+import me.rerere.rikkahub.data.st.macro.MacroHash
+import me.rerere.rikkahub.data.st.macro.MacroVarKeyOps
+import me.rerere.rikkahub.data.st.macro.MacroVariableStore
 import me.rerere.rikkahub.data.st.runtime.InjectedPromptStore
 import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
 import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import me.rerere.rikkahub.data.st.runtime.extractWorldName
 import me.rerere.rikkahub.data.st.runtime.findLorebookIndexByName
 import me.rerere.rikkahub.data.st.runtime.lorebookNameMatches
+import me.rerere.rikkahub.data.st.runtime.runtimeEmbeddedBook
 import me.rerere.rikkahub.data.st.script.StSlashHost
 import me.rerere.rikkahub.service.ChatService
+import me.rerere.rikkahub.ui.components.ai.PICK_REROLL_SEED
+import me.rerere.rikkahub.ui.components.ai.SlashVarOp
+import me.rerere.rikkahub.ui.components.ai.applyMacroVarSlash
+import me.rerere.rikkahub.ui.components.ai.rerollPick
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import kotlin.uuid.Uuid
 
-private val SLASH_GETVAR_REGEX = Regex("""\{\{\s*getvar::([^}]+)\}\}""", RegexOption.IGNORE_CASE)
-private val SLASH_GETGLOBALVAR_REGEX = Regex("""\{\{\s*getglobalvar::([^}]+)\}\}""", RegexOption.IGNORE_CASE)
 private val SLASH_CHAR_REGEX = Regex("""\{\{\s*char\s*\}\}""", RegexOption.IGNORE_CASE)
 private val SLASH_USER_REGEX = Regex("""\{\{\s*user\s*\}\}""", RegexOption.IGNORE_CASE)
+
+/** 固定本次展开的会话，按宏求值顺序直接读写，避免快照回写覆盖并发修改。 */
+internal class SlashMacroVariableStore(private val chatKey: String?) : MacroVariableStore {
+    override fun get(name: String) = TavernVariableStore.macroGet(chatKey, name)
+    override fun has(name: String) = TavernVariableStore.macroHas(chatKey, name)
+    override fun set(name: String, value: String) = TavernVariableStore.macroSet(chatKey, name, value)
+    override fun del(name: String) = TavernVariableStore.macroDelete(chatKey, name)
+    override fun inc(name: String) = TavernVariableStore.macroInc(chatKey, name)
+    override fun dec(name: String) = TavernVariableStore.macroDec(chatKey, name)
+    override fun add(name: String, value: String) {
+        TavernVariableStore.macroAdd(chatKey, name, value)
+    }
+
+    override fun getAtKey(name: String, key: String) = MacroVarKeyOps.getAtKey(get(name), key)
+    override fun setAtKey(name: String, key: String, value: String) {
+        TavernVariableStore.macroSetAtKey(chatKey, name, key, value)
+    }
+}
+
+internal fun chatSlashMacroSystem(chatKey: String) = MacroEnv.SystemInfo(
+    chatIdHash = MacroHash.getStringHash(chatKey),
+    pickRerollSeed = TavernVariableStore.macroGet(chatKey, PICK_REROLL_SEED),
+)
 
 /**
  * 构建聊天页 STscript 宿主：把 [me.rerere.rikkahub.data.st.script.StSlashExecutor]
@@ -59,6 +95,7 @@ internal fun buildChatSlashHost(
     inputState: ChatInputState? = null,
     onOpenConversation: ((Uuid) -> Unit)? = null,
 ): StSlashHost {
+    TavernVariableStore.ensureInitialized(context)
     fun conversationKey(): String = vm.conversation.value.id.toString()
     var workingSettings: Settings = vm.latestSettingsSnapshot()
     fun latestSettings(): Settings = workingSettings
@@ -129,30 +166,18 @@ internal fun buildChatSlashHost(
         override fun varOp(cmd: String, name: String, value: String): String? {
             // 全局族命令 chatKey 传 null，与宏引擎 Variables.global 同源
             val scope = if (cmd.contains("global")) null else conversationKey()
-            return when (cmd) {
-                "setvar", "setglobalvar" -> {
-                    TavernVariableStore.macroSet(scope, name, value)
-                    "$name = $value"
-                }
-                "getvar", "getglobalvar" -> TavernVariableStore.macroGet(scope, name) ?: "（未设置）"
-                "addvar", "addglobalvar" -> TavernVariableStore.macroAdd(scope, name, value)
-                "incvar", "incglobalvar" -> TavernVariableStore.macroInc(scope, name)
-                "decvar", "decglobalvar" -> TavernVariableStore.macroDec(scope, name)
-                "flushvar", "flushglobalvar" -> {
-                    TavernVariableStore.macroDelete(scope, name)
-                    "已删除 $name"
-                }
-                "listvar", "listglobalvar" -> {
-                    val vars = if (scope == null) TavernVariableStore.getGlobal() else TavernVariableStore.getChat(scope)
-                    if (vars.isEmpty()) {
-                        "（暂无变量）"
-                    } else {
-                        val prefix = if (scope == null) "全局: " else "本对话: "
-                        prefix + vars.entries.joinToString("、") { (k, v) -> k + "=" + ((v as? JsonPrimitive)?.content ?: v.toString()) }
-                    }
-                }
-                else -> null
+            val op = when (cmd) {
+                "setvar", "setglobalvar" -> SlashVarOp.SET
+                "getvar", "getglobalvar" -> SlashVarOp.GET
+                "addvar", "addglobalvar" -> SlashVarOp.ADD
+                "incvar", "incglobalvar" -> SlashVarOp.INC
+                "decvar", "decglobalvar" -> SlashVarOp.DEC
+                "flushvar", "flushglobalvar" -> SlashVarOp.FLUSH
+                "listvar", "listglobalvar" -> SlashVarOp.LIST
+                else -> return null
             }
+            // 脚本返回值沿用固定文案，不随界面语言切换。
+            return applyMacroVarSlash(null, op, name, value, scope)
         }
 
         override fun insertMessage(role: MessageRole, text: String, name: String?, at: Int?): String? {
@@ -189,15 +214,14 @@ internal fun buildChatSlashHost(
         override fun impersonate(prompt: String): String? {
             if (!hasModel()) return slashError("未选择模型，无法生成")
             val state = inputState ?: return null
+            val write = state.draftWriter() ?: return slashError("请先完成或取消当前消息编辑，再使用代写")
             var announced = false
             vm.impersonateDraft(prompt) { draft ->
-                // 官方流式写输入框：每次 chunk 全量替换（主线程安全派发）
                 runOnUiThread {
-                    state.setMessageText(draft)
-                }
-                if (!announced) {
-                    announced = true
-                    toast(context.getString(R.string.slash_toast_draft_ready))
+                    if (write(draft) && draft.isNotBlank() && !announced) {
+                        announced = true
+                        toast(context.getString(R.string.slash_toast_draft_ready))
+                    }
                 }
             }
             return ""
@@ -260,7 +284,7 @@ internal fun buildChatSlashHost(
         override fun persona(name: String, mode: String): String? {
             val s = latestSettings()
             val personas = s.personas
-            val current = personas.find { it.id == s.activePersonaId }
+            val current = s.resolveEffectivePersona(currentAssistant().id)
             return when {
                 name.isBlank() -> {
                     if (current != null) {
@@ -650,6 +674,7 @@ internal fun buildChatSlashHost(
             val newName = "${assistant.name} (Copy)"
             val duplicated = assistant.copy(
                 id = Uuid.random(),
+                cardImportedAtMillis = null,
                 name = newName,
                 tavernData = assistant.tavernData?.copy(name = newName),
             )
@@ -682,9 +707,9 @@ internal fun buildChatSlashHost(
 
         override fun getEntryField(file: String, uid: String, field: String): String? {
             val s = latestSettings()
-            val assistant = currentAssistant()
+            val assistant = s.getAssistantOf(vm.conversation.value)
             val tav = assistant.tavernData
-            val embedded = tav?.embeddedBook
+            val embedded = s.chatEmbeddedBook(assistant)
             val worldName = extractWorldName(tav?.extensionsRaw)
             val embeddedName = embedded?.name?.ifBlank { worldName ?: "" } ?: ""
             val normField = field.trim().lowercase()
@@ -697,7 +722,7 @@ internal fun buildChatSlashHost(
                 } ?: return ""
                 return readTavernBookEntryField(entry, normField)
             }
-            val bookIdx = findLorebookIndexByName(s.lorebooks, file)
+            val bookIdx = s.chatLorebookIndex(assistant, file)
             if (bookIdx < 0) return ""
             val book = s.lorebooks[bookIdx]
             val uidInt = uid.toIntOrNull()
@@ -711,9 +736,9 @@ internal fun buildChatSlashHost(
 
         override fun setEntryField(file: String, uid: String, field: String, value: String): String? {
             val s = latestSettings()
-            val assistant = currentAssistant()
+            val assistant = s.getAssistantOf(vm.conversation.value)
             val tav = assistant.tavernData
-            val embedded = tav?.embeddedBook
+            val embedded = s.chatEmbeddedBook(assistant)
             val worldName = extractWorldName(tav?.extensionsRaw)
             val embeddedName = embedded?.name?.ifBlank { worldName ?: "" } ?: ""
             val normField = field.trim().lowercase()
@@ -738,12 +763,12 @@ internal fun buildChatSlashHost(
                 }
                 return ""
             }
-            val bookIdx = findLorebookIndexByName(s.lorebooks, file)
+            val bookIdx = s.chatLorebookIndex(assistant, file)
             if (bookIdx < 0) return ""
             val uidInt = uid.toIntOrNull()
             commitSettings { current ->
-                val idx = findLorebookIndexByName(current.lorebooks, file)
-                if (idx >= 0) {
+                val idx = current.chatLorebookIndex(assistant, file)
+                if (current.lorebooks.getOrNull(idx)?.id == s.lorebooks[bookIdx].id) {
                     val targetBook = current.lorebooks[idx]
                     val newEntries = targetBook.entries.mapIndexed { index, entry ->
                         if ((uidInt != null && index == uidInt) || entry.name.equals(uid, ignoreCase = true)) {
@@ -760,9 +785,9 @@ internal fun buildChatSlashHost(
 
         override fun createEntry(file: String, key: String, content: String, comment: String): String? {
             val s = latestSettings()
-            val assistant = currentAssistant()
+            val assistant = s.getAssistantOf(vm.conversation.value)
             val tav = assistant.tavernData
-            val embedded = tav?.embeddedBook
+            val embedded = s.chatEmbeddedBook(assistant)
             val worldName = extractWorldName(tav?.extensionsRaw)
             val embeddedName = embedded?.name?.ifBlank { worldName ?: "" } ?: ""
             val keys = key.split(',').map { it.trim() }.filter { it.isNotEmpty() }
@@ -788,7 +813,7 @@ internal fun buildChatSlashHost(
                 }
                 return newUid.toString()
             }
-            val bookIdx = findLorebookIndexByName(s.lorebooks, file)
+            val bookIdx = s.chatLorebookIndex(assistant, file)
             if (bookIdx < 0) return ""
             val targetBook = s.lorebooks[bookIdx]
             val newUid = targetBook.entries.size
@@ -799,8 +824,8 @@ internal fun buildChatSlashHost(
                 enabled = true,
             )
             commitSettings { current ->
-                val idx = findLorebookIndexByName(current.lorebooks, file)
-                if (idx >= 0) {
+                val idx = current.chatLorebookIndex(assistant, file)
+                if (current.lorebooks.getOrNull(idx)?.id == targetBook.id) {
                     val b = current.lorebooks[idx]
                     val list = current.lorebooks.toMutableList()
                     list[idx] = b.copy(entries = b.entries + newEntry)
@@ -855,7 +880,7 @@ internal fun buildChatSlashHost(
             val assistant = currentAssistant()
             val charName = assistant.tavernData?.nickname?.takeIf { it.isNotBlank() }
                 ?: assistant.name.ifBlank { "Assistant" }
-            val activePersona = s.personas.firstOrNull { it.id == s.activePersonaId }
+            val activePersona = s.resolveEffectivePersona(assistant.id)
             val userName = activePersona?.name?.takeIf { it.isNotBlank() }
                 ?: s.displaySetting.userNickname.ifBlank { "User" }
             val lines = mutableListOf<String>()
@@ -1033,45 +1058,14 @@ internal fun buildChatSlashHost(
             val assistant = currentAssistant()
             val charName = assistant.tavernData?.nickname?.takeIf { it.isNotBlank() }
                 ?: assistant.name.ifBlank { "Assistant" }
-            val activePersona = s.personas.firstOrNull { it.id == s.activePersonaId && it.enabled }
-                ?: s.personas.firstOrNull { it.id == s.activePersonaId }
+            val activePersona = s.resolveEffectivePersona(assistant.id)
             val userName = activePersona?.name?.takeIf { it.isNotBlank() }
                 ?: s.displaySetting.userNickname.ifBlank { "User" }
-            var out = text
-            out = SLASH_GETVAR_REGEX.replace(out) { m ->
-                val key = m.groupValues[1].trim()
-                (TavernVariableStore.macroGet(ck, key)
-                    ?: if (TavernVariableStore.isChatInitialized(ck) || TavernVariableStore.isDeleted(ck, key)) null else s.macroChatVariables[ck]?.get(key))
-                    .orEmpty()
-            }
-            out = SLASH_GETGLOBALVAR_REGEX.replace(out) { m ->
-                val key = m.groupValues[1].trim()
-                (TavernVariableStore.macroGet(null, key)
-                    ?: if (TavernVariableStore.isGlobalInitialized() || TavernVariableStore.isDeleted(null, key)) null else s.macroGlobalVariables[key])
-                    .orEmpty()
-            }
-            out = SLASH_CHAR_REGEX.replace(out, charName)
+            var out = SLASH_CHAR_REGEX.replace(text, charName)
             out = SLASH_USER_REGEX.replace(out, userName)
             if (out.contains("{{")) {
                 out = runCatching {
                     me.rerere.rikkahub.data.st.macro.MacroDefinitions.registerAll()
-                    val localStore = me.rerere.rikkahub.data.st.macro.InMemoryMacroVariableStore()
-                    if (!TavernVariableStore.isChatInitialized(ck)) {
-                        s.macroChatVariables[ck]?.forEach { (k, v) ->
-                            if (!TavernVariableStore.isDeleted(ck, k)) localStore.set(k, v)
-                        }
-                    }
-                    TavernVariableStore.getChatAsStringMap(ck).forEach { (k, v) -> localStore.set(k, v) }
-                    val globalStore = me.rerere.rikkahub.data.st.macro.InMemoryMacroVariableStore()
-                    if (!TavernVariableStore.isGlobalInitialized()) {
-                        s.macroGlobalVariables.forEach { (k, v) ->
-                            if (!TavernVariableStore.isDeleted(null, k)) globalStore.set(k, v)
-                        }
-                    }
-                    TavernVariableStore.getGlobal().forEach { (k, v) ->
-                        val strVal = (v as? kotlinx.serialization.json.JsonPrimitive)?.content ?: v.toString()
-                        globalStore.set(k, strVal)
-                    }
                     val dyn = LinkedHashMap<String, me.rerere.rikkahub.data.st.macro.DynamicMacro>()
                     for ((mName, entry) in TavernRuntimeManager.macrosRegistry.get()) {
                         val lower = mName.lowercase()
@@ -1080,15 +1074,16 @@ internal fun buildChatSlashHost(
                         }
                     }
                     val tav = assistant.tavernData
-                    val env = me.rerere.rikkahub.data.st.macro.MacroEnv(
-                        names = me.rerere.rikkahub.data.st.macro.MacroEnv.Names(
+                    val env = MacroEnv(
+                        system = chatSlashMacroSystem(ck),
+                        names = MacroEnv.Names(
                             user = userName,
                             char = charName,
                             group = charName,
                             groupNotMuted = charName,
                             notChar = userName,
                         ),
-                        character = me.rerere.rikkahub.data.st.macro.MacroEnv.CharacterInfo(
+                        character = MacroEnv.CharacterInfo(
                             charPrompt = tav?.systemPrompt ?: "",
                             charInstruction = tav?.postHistoryInstructions ?: "",
                             description = tav?.description ?: "",
@@ -1103,34 +1098,13 @@ internal fun buildChatSlashHost(
                             alternateGreetings = tav?.alternateGreetings ?: emptyList(),
                         ),
                         variables = me.rerere.rikkahub.data.st.macro.VariableStores(
-                            local = localStore,
-                            global = globalStore,
+                            local = SlashMacroVariableStore(ck),
+                            global = SlashMacroVariableStore(null),
                         ),
                         dynamicMacros = dyn,
                         outlets = me.rerere.rikkahub.data.st.runtime.StWorldInfoOutlets.snapshot(ck),
                     )
-                    val localBefore = localStore.snapshot()
-                    val globalBefore = globalStore.snapshot()
-                    val evaluated = me.rerere.rikkahub.data.st.macro.MacroEngine.evaluate(out, env)
-                    val localAfter = localStore.snapshot()
-                    val globalAfter = globalStore.snapshot()
-                    for (k in localBefore.keys - localAfter.keys) {
-                        varOp("flushvar", k, "")
-                    }
-                    for ((k, v) in localAfter) {
-                        if (localBefore[k] != v) {
-                            varOp("setvar", k, v)
-                        }
-                    }
-                    for (k in globalBefore.keys - globalAfter.keys) {
-                        varOp("flushglobalvar", k, "")
-                    }
-                    for ((k, v) in globalAfter) {
-                        if (globalBefore[k] != v) {
-                            varOp("setglobalvar", k, v)
-                        }
-                    }
-                    evaluated
+                    me.rerere.rikkahub.data.st.macro.MacroEngine.evaluate(out, env)
                 }.getOrDefault(out)
             }
             return out
@@ -1147,8 +1121,7 @@ internal fun buildChatSlashHost(
             val assistant = currentAssistant()
             return when (cmd) {
                 // ---- 1. 世界书高级命令 ----
-                "getcharbook" -> assistant.tavernData?.embeddedBook?.name?.takeIf { it.isNotBlank() }
-                    ?: s.lorebooks.firstOrNull { it.id in assistant.lorebookIds }?.name.orEmpty()
+                "getcharbook" -> s.chatCharacterBookName(s.getAssistantOf(vm.conversation.value))
                 "getchatbook" -> s.lorebooks.firstOrNull { it.id in vm.conversation.value.lorebookIds }?.name.orEmpty()
                 "getglobalbooks" -> buildJsonArray {
                     s.lorebooks.filter { it.enabled && !it.isCharacterBook }.forEach { add(JsonPrimitive(it.name)) }
@@ -1158,20 +1131,7 @@ internal fun buildChatSlashHost(
                     val file = (named["file"] ?: named["book"] ?: "current").trim()
                     val field = (named["field"] ?: "key").trim().lowercase()
                     val query = unnamed.trim()
-                    val embedded = assistant.tavernData?.embeddedBook
-                    if (embedded != null && (file.equals("current", ignoreCase = true) || lorebookNameMatches(embedded.name, file))) {
-                        val hit = embedded.entries.firstOrNull { e ->
-                            readTavernBookEntryField(e, field).contains(query, ignoreCase = true)
-                        }
-                        hit?.id?.toString().orEmpty()
-                    } else {
-                        val bookIdx = findLorebookIndexByName(s.lorebooks, file)
-                        val book = s.lorebooks.getOrNull(bookIdx) ?: return ""
-                        val hitIdx = book.entries.indexOfFirst { e ->
-                            readRegexInjectionField(e, field).contains(query, ignoreCase = true)
-                        }
-                        if (hitIdx >= 0) hitIdx.toString() else ""
-                    }
+                    s.findChatEntry(s.getAssistantOf(vm.conversation.value), file, field, query)
                 }
                 "wi-get-timed-effect" -> {
                     val format = (named["format"] ?: "bool").trim().lowercase()
@@ -1385,7 +1345,7 @@ internal fun buildChatSlashHost(
                     ""
                 }
                 "persona-get" -> {
-                    val p = s.personas.firstOrNull { it.id == s.activePersonaId }
+                    val p = s.resolveEffectivePersona(assistant.id)
                     if (named["field"] == "description") p?.description.orEmpty() else p?.name.orEmpty()
                 }
                 "persona-create", "persona-update" -> {
@@ -1413,13 +1373,13 @@ internal fun buildChatSlashHost(
                     ""
                 }
                 "persona-duplicate" -> {
-                    val p = s.personas.firstOrNull { it.id == s.activePersonaId } ?: return ""
+                    val p = s.resolveEffectivePersona(assistant.id) ?: return ""
                     val dup = p.copy(id = Uuid.random(), name = "${p.name} (Copy)")
                     commitSettings { cur -> cur.copy(personas = cur.personas + dup, activePersonaId = dup.id) }
                     dup.name
                 }
                 "persona-lock" -> {
-                    val activeP = s.personas.firstOrNull { it.id == s.activePersonaId } ?: return "false"
+                    val activeP = s.resolveEffectivePersona(assistant.id) ?: return "false"
                     val stateRaw = (named["state"] ?: unnamed).trim().lowercase()
                     val currentlyLocked = assistant.id in activeP.lockedCharacterIds
                     val targetLocked = when (stateRaw) {
@@ -1445,7 +1405,7 @@ internal fun buildChatSlashHost(
                     targetLocked.toString()
                 }
                 "persona-sync" -> {
-                    val lockedForChar = s.personas.firstOrNull { assistant.id in it.lockedCharacterIds }
+                    val lockedForChar = s.resolveEffectivePersona(assistant.id)
                     if (lockedForChar != null && s.activePersonaId != lockedForChar.id) {
                         commitSettings { cur -> cur.copy(activePersonaId = lockedForChar.id) }
                     }
@@ -1694,7 +1654,8 @@ internal fun buildChatSlashHost(
                 // ---- 7. 正则补充命令与标签命令 ----
                 "regex-state", "regex-preset" -> {
                     val q = unnamed.trim()
-                    val hit = (s.globalRegexes + assistant.effectiveRegexes).firstOrNull {
+                    val chat = vm.conversation.value
+                    val hit = (s.globalRegexesOf(assistant, chat.modeInjectionIds, chat.lorebookIds) + assistant.effectiveRegexes).firstOrNull {
                         it.id.toString() == q || it.name.equals(q, ignoreCase = true)
                     }
                     hit?.enabled?.toString() ?: "true"
@@ -1720,7 +1681,7 @@ internal fun buildChatSlashHost(
                     tag
                 }
                 "reroll-pick" -> {
-                    TavernVariableStore.macroSet(ck, "__pick_reroll_seed__", java.util.UUID.randomUUID().toString())
+                    rerollPick(context, ck, named["seed"] ?: unnamed)
                     ""
                 }
                 "newchat", "tempchat", "closechat" -> {
@@ -1732,8 +1693,7 @@ internal fun buildChatSlashHost(
                     val curConv = vm.conversation.value
                     val newId = Uuid.random()
                     runOnUiThread {
-                        vm.deleteConversation(curConv)
-                        onOpenConversation?.invoke(newId)
+                        vm.deleteConversation(curConv) { onOpenConversation?.invoke(newId) }
                     }
                     ""
                 }
@@ -1783,8 +1743,8 @@ internal fun buildChatSlashHost(
                     if (newTheme.isEmpty()) {
                         s.themeId
                     } else {
-                        commitSettings { cur -> cur.copy(themeId = newTheme) }
-                        newTheme
+                        commitSettings { cur -> cur.selectPreset(newTheme) }
+                        s.selectPreset(newTheme).themeId
                     }
                 }
                 "context" -> {
@@ -1805,6 +1765,48 @@ internal fun buildChatSlashHost(
             }
         }
     }
+}
+
+/** 物化后卡内只保留导入快照。 */
+internal fun TavernCharacterData.chatEmbeddedBook() = embeddedBook.takeUnless { embeddedBookMaterialized }
+
+internal fun Settings.chatEmbeddedBook(assistant: Assistant) =
+    assistant.tavernData?.chatEmbeddedBook()?.let { assistant.runtimeEmbeddedBook(this) }
+
+/** 物化后 current 只指向唯一启用的绑定角色书；不可回退到同名全局书。 */
+internal fun Settings.chatLorebookIndex(assistant: Assistant, file: String, ignoreCurrentCase: Boolean = true): Int {
+    if (file.trim().equals("current", ignoreCase = ignoreCurrentCase) && assistant.tavernData?.embeddedBook != null) {
+        if (chatEmbeddedBook(assistant) != null) return -1
+        return lorebooks.indices.singleOrNull { index ->
+            val book = lorebooks[index]
+            book.enabled && book.isCharacterBook && book.id in assistant.lorebookIds
+        } ?: -1
+    }
+    return findLorebookIndexByName(lorebooks, file)
+}
+
+internal fun Settings.chatCharacterBookName(assistant: Assistant): String {
+    val embedded = chatEmbeddedBook(assistant)
+    if (assistant.tavernData?.embeddedBook != null && embedded == null) {
+        return lorebooks.getOrNull(chatLorebookIndex(assistant, "current"))?.name.orEmpty()
+    }
+    return embedded?.name?.takeIf { it.isNotBlank() }
+        ?: lorebooks.firstOrNull { it.id in assistant.lorebookIds }?.name.orEmpty()
+}
+
+internal fun Settings.findChatEntry(assistant: Assistant, file: String, field: String, query: String): String {
+    val embedded = chatEmbeddedBook(assistant)
+    if (embedded != null && (file.equals("current", ignoreCase = true) ||
+            lorebookNameMatches(embedded.name, file) ||
+            lorebookNameMatches(extractWorldName(assistant.tavernData?.extensionsRaw), file))
+    ) {
+        return embedded.entries.firstOrNull {
+            readTavernBookEntryField(it, field).contains(query, ignoreCase = true)
+        }?.id?.toString().orEmpty()
+    }
+    val book = lorebooks.getOrNull(chatLorebookIndex(assistant, file)) ?: return ""
+    val index = book.entries.indexOfFirst { readRegexInjectionField(it, field).contains(query, ignoreCase = true) }
+    return if (index >= 0) index.toString() else ""
 }
 
 private fun readTavernBookEntryField(entry: TavernBookEntry, field: String): String = when (field) {

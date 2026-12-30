@@ -1,7 +1,7 @@
 package me.rerere.rikkahub.ui.components.ai
 
 import android.os.Build
-import androidx.compose.foundation.shape.CornerBasedShape
+import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -12,82 +12,76 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.blur.HazeBlurStyle
 import dev.chrisbanes.haze.blur.hazeBlur
 import dev.chrisbanes.haze.blur.material3.Material3
-import dev.chrisbanes.haze.glass.GlassDefaults
-import dev.chrisbanes.haze.glass.GlassStyle
-import dev.chrisbanes.haze.glass.GlassStyleScope
-import dev.chrisbanes.haze.glass.OpticalSizeValue
-import dev.chrisbanes.haze.glass.hazeGlass
-import dev.chrisbanes.haze.glass.material3.Material3
 import me.rerere.rikkahub.data.datastore.BackgroundEffectType
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.iosLiquidGlass
+import me.rerere.rikkahub.ui.theme.isGlass
 
-// 输入框容器的背景效果（模糊或玻璃），未开启时原样返回。
+// 输入框容器的背景效果（模糊或 iOS 26 液态玻璃），未开启时原样返回。
 @Composable
 internal fun Modifier.chatInputHaze(
-    hazeState: HazeState,
+    hazeState: HazeState?,
     displaySetting: DisplaySetting,
     containerColor: Color,
     shape: RoundedCornerShape,
+    enableLiveHaze: Boolean = true,
 ): Modifier {
     if (!displaySetting.enableBlurEffect) return this
-    // 版本门禁：haze-glass 内部走 RuntimeShader（API 33
-    return when (displaySetting.backgroundEffectType) {
-        BackgroundEffectType.BLUR -> if (Build.VERSION.SDK_INT >= 31) hazeBlur(
+
+    val effectiveLiveHaze = enableLiveHaze && hazeState != null
+    val isGlassTheme = LocalMaterialMode.current.isGlass
+    val dark = LocalDarkMode.current
+    val useLiquidGlass = displaySetting.backgroundEffectType == BackgroundEffectType.GLASS
+    val vnMode = isGlassTheme && displaySetting.visualNovelMode
+    return if (useLiquidGlass) {
+        // 默认 inputEffectAlpha = 0.22f 时对标 iOS 26 高通透水晶透镜（常规浅色 0.28 / 深色 0.34，VN 0.24 / 0.30），
+        // 让滚动经过输入框下方的聊天消息和壁纸产生肉眼清晰可见的实时光学折射；
+        // 无实时采样源静态降级时抬升至 0.86 / 0.80 保证输入文字可读性；同时支持设置页滑块 (0.1f..1.0f) 连续平滑调节
+        val baseCrystalAlpha = when {
+            !effectiveLiveHaze && dark -> 0.80f
+            !effectiveLiveHaze -> 0.86f
+            vnMode && !dark -> 0.24f
+            vnMode && dark -> 0.30f
+            dark -> 0.34f
+            else -> 0.28f
+        }
+        val userAlpha = displaySetting.inputEffectAlpha.coerceIn(0.1f, 1f)
+        val crystalTintAlpha = if (userAlpha <= 0.22f) {
+            val t = ((userAlpha - 0.1f) / 0.12f).coerceIn(0f, 1f)
+            val minAlpha = if (!effectiveLiveHaze) 0.55f else 0.18f
+            minAlpha + (baseCrystalAlpha - minAlpha) * t
+        } else {
+            val t = ((userAlpha - 0.22f) / 0.78f).coerceIn(0f, 1f)
+            baseCrystalAlpha + (1f - baseCrystalAlpha) * t
+        }.coerceIn(0.1f, 1f)
+        val baseTint = when {
+            displaySetting.inputFieldColor != null -> containerColor
+            dark -> Color(0xFF2C2C2E)
+            else -> Color.White
+        }
+        this.iosLiquidGlass(
+            shape = shape,
+            hazeState = hazeState,
+            tintColor = baseTint,
+            accentStrength = if (displaySetting.inputFieldColor != null) 0.28f else 0f,
+            elevated = true,
+            blurRadius = if (vnMode) 16.dp else 14.dp,
+            backdropDepth = 0.74f,
+            bodyAlphaOverride = crystalTintAlpha,
+            enableLiveHaze = effectiveLiveHaze,
+            frostedBlurOnly = false,
+            minBlurRadius = 10.dp,
+        )
+    } else if (effectiveLiveHaze && hazeState != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        hazeBlur(
             input = HazeInput.Sources(hazeState),
             style = HazeBlurStyle.Material3 {
-                blurRadius(12.dp)
+                blurRadius(14.dp)
             },
-        ) else this
-
-        BackgroundEffectType.GLASS -> if (Build.VERSION.SDK_INT >= 33) {
-            val darkMode = LocalDarkMode.current
-            hazeGlass(
-                input = HazeInput.Sources(hazeState),
-                style = GlassStyle.Material3(
-                    containerColor = containerColor,
-                    // 透明度由「输入框效果」里的滑块控制，下限保证文字可读
-                    tint = containerColor.copy(alpha = displaySetting.inputEffectAlpha.coerceIn(0.1f, 1f)),
-                ) {
-                    appearanceResponse(dark = darkMode)
-                    // Keep background text from competing with the input text.
-                    optics(
-                        GlassDefaults.optics.copy(
-                            blurRadius = OpticalSizeValue.Fixed(16.dp),
-                            depth = OpticalSizeValue.Fixed(0.5f),
-                        )
-                    )
-                    shape(shape)
-                },
-            )
-        } else if (Build.VERSION.SDK_INT >= 31) {
-            hazeBlur(
-                input = HazeInput.Sources(hazeState),
-                style = HazeBlurStyle.Material3 {
-                    blurRadius(12.dp)
-                },
-            )
-        } else {
-            this
-        }
-    }
-}
-
-// Haze 按系统夜间模式选玻璃的明暗预设
-private fun GlassStyleScope.appearanceResponse(dark: Boolean) {
-    if (dark) {
-        specularIntensity(0.38f)
-        edgeShadow(Color.Black.copy(alpha = 0.32f))
-        ambientResponse(0.08f)
-        contrast(0.08f)
-        whitePoint(-0.22f)
-        chromaMultiplier(1.1f)
+        )
     } else {
-        specularIntensity(GlassDefaults.specularIntensity)
-        edgeShadow(GlassDefaults.edgeShadow)
-        ambientResponse(GlassDefaults.ambientResponse)
-        contrast(GlassDefaults.contrast)
-        whitePoint(GlassDefaults.whitePoint)
-        chromaMultiplier(GlassDefaults.chromaMultiplier)
+        this
     }
 }

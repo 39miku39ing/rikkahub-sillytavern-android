@@ -49,9 +49,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
@@ -78,7 +76,6 @@ import me.rerere.ui.webview.WebViewLocalAssets
 import java.util.Locale
 
 private const val TAG = "HtmlWebViewBlock"
-private const val MAX_RENDERER_CRASH_REBUILDS = 5
 private val CARD_MIN_HEIGHT = 80.dp
 
 /**
@@ -93,10 +90,13 @@ fun HtmlWebViewBlock(
     onCollapse: (() -> Unit)? = null,
     /** 混排分段推出来的面板名；为空时用默认文案。 */
     panelTitleOverride: String? = null,
-    /** 面板所属消息 id：runtime 靠它定位楼层变量；为空退化为内容哈希。 */
+    /** runtime 按原始楼层 id 精确匹配消息，不能附加渲染索引或全屏后缀。 */
     messageKey: String = "",
+    textBlockIndex: Int = 0,
+    subIndex: Int = 0,
 ) {
     TrackWebViewPresence()
+    val safeToMountWebView = rememberSafeWebViewMountReady()
     val displaySetting = LocalDisplaySettings.current
     val density = LocalDensity.current.density
     val colorScheme = MaterialTheme.colorScheme
@@ -107,90 +107,76 @@ fun HtmlWebViewBlock(
 
     val panelTitle = panelTitleOverride ?: l10n("面板", "Panel")
     val contentHash = remember(html) { html.hashCode() }
-    val panelKey = remember(messageKey, contentHash) {
-        if (messageKey.isNotBlank()) messageKey else "panel#" + contentHash
+    val panelKey = remember(messageKey, textBlockIndex, subIndex, contentHash) {
+        panelRenderKey(messageKey, textBlockIndex, subIndex, contentHash)
     }
     val foregroundHex = remember(colorScheme.onSurface) {
         String.format(Locale.US, "#%06X", 0xFFFFFF and colorScheme.onSurface.toArgb())
     }
 
-    val mountStateHolder = remember(panelKey) {
-        PanelMountStateHolder(PanelMountState())
-    }
+    var currentAttempt by remember(panelKey) { mutableStateOf(PanelRenderAttempt(panelKey)) }
+    val attempt = currentAttempt
     var heightDp by remember(panelKey) {
         mutableIntStateOf(PanelHeightCache.get(panelKey, contentHash))
     }
-    var stage by remember(panelKey) {
+    var stage by remember(attempt) {
         mutableStateOf<PanelLoadStage>(PanelLoadStage.WaitingHost(panelTitle))
     }
-    var slotGranted by remember(panelKey) { mutableStateOf(false) }
-    var localCrashCount by remember(panelKey) { mutableIntStateOf(0) }
-    var rendererEpoch by remember(panelKey) { mutableIntStateOf(0) }
+    var slotGranted by remember(attempt) { mutableStateOf(false) }
 
-    val activeKeys by ActivePanelWebViewPool.activeKeys.collectAsState()
-    val hibernated = slotGranted && !activeKeys.contains(panelKey)
+    val activeOwners by ActivePanelWebViewPool.activeOwners.collectAsState()
+    val hibernated = stage == PanelLoadStage.Suspended || (slotGranted && activeOwners[panelKey] !== attempt)
+    val canMount = slotGranted && !hibernated && safeToMountWebView
+    val mountState = remember(attempt, canMount) {
+        if (canMount) DetachedPanelWebViewCache.getMountState(panelKey) ?: PanelMountState() else null
+    }
 
-    LaunchedEffect(panelKey) {
-        val slot = TavernPanelLoadScheduler.enqueue(panelKey, panelTitle)
-        stage = PanelLoadStage.Queued(
-            panelTitle = panelTitle,
-            position = TavernPanelLoadScheduler.positionOf(panelKey) ?: 1,
-            totalQueued = maxOf(1, TavernPanelLoadScheduler.queueSize()),
-        )
-        if (!slot.awaitTurn()) return@LaunchedEffect
+    LaunchedEffect(attempt) {
+        val granted = attempt.acquire(panelTitle) { stage = it }
+        if (!granted) {
+            stage = PanelLoadStage.Suspended
+            return@LaunchedEffect
+        }
         stage = PanelLoadStage.LoadingWebView(panelTitle)
-        ActivePanelWebViewPool.acquire(panelKey)
         slotGranted = true
     }
-    DisposableEffect(panelKey) {
-        onDispose {
-            TavernPanelLoadScheduler.cancel(panelKey)
-            ActivePanelWebViewPool.release(panelKey)
-        }
+    DisposableEffect(attempt) {
+        onDispose { attempt.dispose() }
     }
-    // 资源 settle 兜底：运行时 2500ms 未回调也不让阶段卡在资源加载
-    LaunchedEffect(panelKey, slotGranted) {
-        if (slotGranted) {
+    // 资源 settle 兜底：运行时未回调也不让阶段卡在资源加载
+    LaunchedEffect(mountState) {
+        if (mountState != null) {
             delay(4_000L)
-            mountStateHolder.current.markResourcesSettled(timedOut = true)
+            mountState.markResourcesSettled(timedOut = true)
         }
     }
     // 装载看门狗：DOM 挂载阶段长时间无进展就重来一次
-    LaunchedEffect(panelKey, stage) {
-        if (stage is PanelLoadStage.MountingDom || stage is PanelLoadStage.LoadingWebView) {
+    LaunchedEffect(mountState, stage) {
+        if (mountState != null && (stage is PanelLoadStage.MountingDom || stage is PanelLoadStage.LoadingWebView)) {
             delay(5_000L)
-            if (!mountStateHolder.current.mounted) mountStateHolder.current.onWatchdogTimeout()
+            if (!mountState.mounted) mountState.onWatchdogTimeout()
         }
     }
 
     val applyHeight: (Int) -> Unit = { raw ->
-        if (raw > 0) {
+        if (raw > 0 && !attempt.replaced) {
             val (bounded, capped) = computePanelHeightConstraint(raw, density)
             if (capped) Log.w(TAG, "[panel] height $raw dp exceeds GPU safe max, clamped to $bounded dp")
             PanelHeightCache.put(panelKey, contentHash, bounded)
             heightDp = bounded
             stage = PanelLoadStage.ResourcesLoading(panelTitle)
-            TavernPanelLoadScheduler.markDone(panelKey)
+            attempt.markDone()
         }
     }
-    val latestApplyHeight = rememberUpdatedState(applyHeight)
-    val latestOnCrash = rememberUpdatedState<() -> Unit>({ localCrashCount += 1 })
 
     val reloadPanel: () -> Unit = {
         PanelHeightCache.invalidateForMessage(panelKey)
         DetachedPanelWebViewCache.evictAndDestroy(panelKey)
-        mountStateHolder.current.reloadNow()
+        currentAttempt = currentAttempt.reload()
         heightDp = 0
-        localCrashCount = 0
-        rendererEpoch += 1
-        if (!slotGranted) {
-            ActivePanelWebViewPool.acquire(panelKey)
-            slotGranted = true
-            stage = PanelLoadStage.LoadingWebView(panelTitle)
-        }
     }
 
-    var showFullscreen by remember { mutableStateOf(false) }
+    var showFullscreen by remember(panelKey) { mutableStateOf(false) }
 
     Column(modifier = modifier.fillMaxWidth()) {
         Box(
@@ -201,64 +187,51 @@ fun HtmlWebViewBlock(
                     else Modifier.heightIn(min = CARD_MIN_HEIGHT)
                 )
         ) {
-            if (localCrashCount > MAX_RENDERER_CRASH_REBUILDS) {
+            if (attempt.stopped) {
                 RendererCrashCard(onReload = reloadPanel, modifier = Modifier.fillMaxSize())
-            } else if (!slotGranted || hibernated) {
+            } else if (mountState == null) {
                 PanelStatusPlaceholder(
                     modifier = Modifier.fillMaxSize(),
                     title = panelTitle,
+                    hibernated = hibernated,
                     statusText = panelStatusText(
                         stage = stage,
-                        lastError = mountStateHolder.current.lastError,
-                        crashCount = localCrashCount,
-                        manualReload = false,
+                        hibernated = hibernated,
                     ),
                     onReload = reloadPanel,
                 )
             } else {
-                key(rendererEpoch) {
-                    val viewOwner = remember(panelKey, rendererEpoch) { Any() }
-                    val pendingCachedHeightSync = remember(panelKey, rendererEpoch) {
-                        booleanArrayOf(false)
-                    }
+                key(attempt) {
                     AndroidView(
                         factory = { ctx ->
-                            val result = createPanelContainer(
+                            createPanelContainer(
                                 ctx = ctx,
                                 key = panelKey,
-                                mountState = mountStateHolder.current,
-                                callbackOwner = viewOwner,
-                                onHeight = { raw -> latestApplyHeight.value(raw) },
-                                onCrash = { latestOnCrash.value() },
+                                mountState = mountState,
+                                onHeight = applyHeight,
+                                onCrash = {
+                                    attempt.afterCrash()?.let { next ->
+                                        currentAttempt = next
+                                        heightDp = 0
+                                    }
+                                },
+                                onReuse = attempt::markDone,
                             )
-                            mountStateHolder.current = result.mountState
-                            pendingCachedHeightSync[0] = result.reusedFromCache
-                            result.container
                         },
-                        update = { _ ->
-                            val activeMountState = mountStateHolder.current
-                            activeMountState.bindCallbacks(
-                                owner = viewOwner,
-                                onHeight = { raw -> latestApplyHeight.value(raw) },
-                                onCrash = { latestOnCrash.value() },
-                            )
-                            activeMountState.submit(html, foregroundHex, panelKey, screenHeightPx)
-                            if (pendingCachedHeightSync[0]) {
-                                pendingCachedHeightSync[0] = false
-                                if (Snapshot.withoutReadObservation { heightDp == 0 }) {
-                                    activeMountState.replayLastReportedHeight()
-                                }
-                            }
+                        update = { container ->
+                            container.reportHeight = applyHeight
+                            mountState.submit(html, foregroundHex, messageKey, screenHeightPx)
                         },
                         onRelease = { container ->
-                            val activeMountState = mountStateHolder.current
-                            TavernPanelLoadScheduler.markDone(panelKey)
-                            activeMountState.unbindCallbacks(viewOwner)
-                            if (!activeMountState.isDisposed && activeMountState.mounted) {
-                                DetachedPanelWebViewCache.parkContainer(panelKey, container, activeMountState)
+                            container.unbind()
+                            attempt.markDone()
+                            if (!attempt.replaced && !mountState.isDisposed && mountState.mounted &&
+                                ActivePanelWebViewPool.isActive(panelKey)
+                            ) {
+                                DetachedPanelWebViewCache.parkContainer(panelKey, container, mountState)
                             } else {
-                                DetachedPanelWebViewCache.evictAndDestroy(panelKey)
-                                ActivePanelWebViewPool.release(panelKey)
+                                container.removeAllViews()
+                                mountState.release()
                             }
                         },
                         modifier = Modifier.fillMaxSize(),
@@ -311,7 +284,6 @@ fun HtmlWebViewBlock(
 
     if (showFullscreen) {
         val fullscreenState = remember(panelKey) { PanelMountState() }
-        val fullscreenOwner = remember(panelKey) { Any() }
         Dialog(
             onDismissRequest = { showFullscreen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -323,12 +295,11 @@ fun HtmlWebViewBlock(
                             ctx = ctx,
                             key = "$panelKey#fullscreen",
                             mountState = fullscreenState,
-                            callbackOwner = fullscreenOwner,
                             onHeight = {},
-                            onCrash = {},
-                        ).container
+                            onCrash = { showFullscreen = false },
+                        )
                     },
-                    update = { fullscreenState.submit(html, foregroundHex, "$panelKey#fullscreen") },
+                    update = { fullscreenState.submit(html, foregroundHex, messageKey) },
                     onRelease = { fullscreenState.release() },
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -347,16 +318,16 @@ fun HtmlWebViewBlock(
     }
 }
 
-private class PanelMountStateHolder(var current: PanelMountState)
-
-private data class PanelContainerResult(
-    val container: FrameLayout,
-    val mountState: PanelMountState,
-    val reusedFromCache: Boolean,
-)
-
 /** 面板容器：不拦截触摸，WebView 拿到完整手势，按钮点击才算"真点击"。 */
 private class PanelContainer(context: Context) : FrameLayout(context) {
+    var reportHeight: ((Int) -> Unit)? = null
+    var reportCrash: (() -> Unit)? = null
+
+    fun unbind() {
+        reportHeight = null
+        reportCrash = null
+    }
+
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = false
 }
 
@@ -365,40 +336,25 @@ private fun createPanelContainer(
     ctx: Context,
     key: String,
     mountState: PanelMountState,
-    callbackOwner: Any,
     onHeight: (Int) -> Unit,
     onCrash: () -> Unit,
-): PanelContainerResult {
+    onReuse: () -> Unit = {},
+): PanelContainer {
     val appContext = ctx.applicationContext
     TavernRuntimeManager.ensureContext(appContext)
     TavernRuntimeManager.ensureStarted(appContext)
 
-    DetachedPanelWebViewCache.takeContainer(key)?.let { cached ->
-        val cachedWebView = cached.webView
-        if (cachedWebView != null && !cached.mountState.isDisposed) {
-            cached.mountState.attach(cachedWebView)
-            cached.mountState.bindCallbacks(
-                owner = callbackOwner,
-                onHeight = onHeight,
-                onCrash = onCrash,
-            )
-            TavernPanelLoadScheduler.markDone(key)
-            return PanelContainerResult(
-                container = cached.container,
-                mountState = cached.mountState,
-                reusedFromCache = true,
-            )
-        }
-        cached.mountState.release()
+    DetachedPanelWebViewCache.takeContainer(key, mountState)?.let { cached ->
+        val container = cached.container as PanelContainer
+        container.reportHeight = onHeight
+        container.reportCrash = onCrash
+        onReuse()
+        return container
     }
 
-    mountState.bindCallbacks(
-        owner = callbackOwner,
-        onHeight = onHeight,
-        onCrash = onCrash,
-    )
-
     val container = PanelContainer(ctx)
+    container.reportHeight = onHeight
+    container.reportCrash = onCrash
     container.layoutParams = ViewGroup.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT,
         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -424,17 +380,53 @@ private fun createPanelContainer(
         isFocusable = false
         isFocusableInTouchMode = false
         isLongClickable = false
+        val touchSlop = android.view.ViewConfiguration.get(ctx).scaledTouchSlop.toFloat()
+        var downX = 0f
+        var downY = 0f
+        var axisDecided = false
         setOnTouchListener { v, event ->
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                ActivePanelWebViewPool.touch(key)
-                TavernRuntimeManager.recordWebViewBootStage("panel", key, "first_interaction")
-                if (event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
-                    isFocusable = true
-                    isFocusableInTouchMode = true
+            val isFinger = event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    ActivePanelWebViewPool.touch(key)
+                    TavernRuntimeManager.recordWebViewBootStage("panel", key, "first_interaction")
+                    downX = event.x
+                    downY = event.y
+                    axisDecided = false
+                    if (isFinger) {
+                        isFocusable = true
+                        isFocusableInTouchMode = true
+                        // 仅当 WebView 自身确实存在溢出滚动内容时，先请求父容器暂不拦截，
+                        // 短状态栏卡片直接交还外层 LazyColumn 保持聊天列表丝滑滑动。
+                        val hasOverflowScroll = v.canScrollVertically(1) || v.canScrollVertically(-1) ||
+                            v.canScrollHorizontally(1) || v.canScrollHorizontally(-1)
+                        v.parent?.requestDisallowInterceptTouchEvent(hasOverflowScroll)
+                    }
                 }
-            }
-            if (v is WebView && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
-                v.requestDisallowInterceptTouchEvent(false)
+                MotionEvent.ACTION_MOVE -> {
+                    if (isFinger && v is WebView) {
+                        val dx = event.x - downX
+                        val dy = event.y - downY
+                        val absDx = kotlin.math.abs(dx)
+                        val absDy = kotlin.math.abs(dy)
+                        if (!axisDecided && (absDx > touchSlop || absDy > touchSlop)) {
+                            axisDecided = true
+                            val allowWebViewScroll = if (absDy >= absDx) {
+                                // dy < 0 为手指上滑（看下方内容 -> direction +1）；dy > 0 为下滑（看上方内容 -> direction -1）
+                                if (dy < 0f) v.canScrollVertically(1) else v.canScrollVertically(-1)
+                            } else {
+                                if (dx < 0f) v.canScrollHorizontally(1) else v.canScrollHorizontally(-1)
+                            }
+                            v.parent?.requestDisallowInterceptTouchEvent(allowWebViewScroll)
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    axisDecided = false
+                    if (isFinger) {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
             }
             false
         }
@@ -480,32 +472,34 @@ private fun createPanelContainer(
                 view: WebView,
                 detail: RenderProcessGoneDetail?,
             ): Boolean {
-                val wasDisposed = mountState.isDisposed
+                val attached = mountState.webView === view
                 Log.w(TAG, "panel renderer gone key=$key crashed=${detail?.didCrash()}")
                 me.rerere.rikkahub.utils.CrashHandler.logRendererCrash(
                     view.context.applicationContext,
                     "HtmlWebViewBlock",
                     "renderer crashed=${detail?.didCrash()}",
                 )
-                DetachedPanelWebViewCache.evictAndDestroy(key)
-                mountState.onRendererGone()
-                TavernPanelLoadScheduler.markDone(key)
+                if (attached) {
+                    mountState.onRendererGone()
+                    DetachedPanelWebViewCache.evictAndDestroy(key, mountState)
+                }
                 TavernRuntimeManager.onPanelRendererGone(
                     panelView = view,
-                    messageKey = key,
+                    messageKey = mountState.currentPendingKey(),
                     didCrash = detail?.didCrash() == true,
                     priority = detail?.rendererPriorityAtExit() ?: 0,
                 )
                 (view.parent as? ViewGroup)?.removeView(view)
                 runCatching { view.destroy() }
-                if (!wasDisposed) {
-                    Handler(Looper.getMainLooper()).post { mountState.dispatchCrash() }
+                if (attached) {
+                    container.reportCrash?.invoke()
+                    container.unbind()
                 }
                 return true
             }
         }
         addJavascriptInterface(
-            PanelBridge(Handler(Looper.getMainLooper()), mountState),
+            PanelBridge(Handler(Looper.getMainLooper()), mountState, key) { container.reportHeight?.invoke(it) },
             "RikkaPanel",
         )
         addJavascriptInterface(TavernRuntimeManager.TavernJsBridge(), "RikkaBridge")
@@ -515,11 +509,7 @@ private fun createPanelContainer(
         loadUrl(TavernRuntimeManager.BASE_URL + "panel.html")
     }
     container.addView(webView)
-    return PanelContainerResult(
-        container = container,
-        mountState = mountState,
-        reusedFromCache = false,
-    )
+    return container
 }
 
 /** 就绪探测：runtime.js 已注册 __rikkaPanelMount 才算就绪，否则 220ms 复探一次。 */
@@ -582,6 +572,7 @@ private fun RendererCrashCard(onReload: () -> Unit, modifier: Modifier = Modifie
 @Composable
 private fun PanelStatusPlaceholder(
     title: String,
+    hibernated: Boolean,
     statusText: String,
     onReload: () -> Unit,
     modifier: Modifier = Modifier,
@@ -597,12 +588,14 @@ private fun PanelStatusPlaceholder(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(16.dp),
-                strokeWidth = 2.dp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.width(10.dp))
+            if (!hibernated) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.width(10.dp))
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.labelMedium)
                 Text(
@@ -618,16 +611,12 @@ private fun PanelStatusPlaceholder(
     }
 }
 
-/** 占位卡文案：崩溃待重载 > 脚本异常 > 当前装载阶段。 */
+/** 休眠面板需要手动重新申请名额。 */
 private fun panelStatusText(
     stage: PanelLoadStage,
-    lastError: String?,
-    crashCount: Int,
-    manualReload: Boolean,
+    hibernated: Boolean,
 ): String = when {
-    manualReload || crashCount > MAX_RENDERER_CRASH_REBUILDS ->
-        l10n("渲染器反复崩溃，请手动重新加载面板", "Renderer crashed repeatedly, reload manually")
-    lastError != null -> l10n("脚本异常：" + lastError, "Script error: " + lastError)
+    hibernated -> l10n("面板已休眠，点击重载恢复", "Panel suspended. Reload to resume.")
     stage is PanelLoadStage.Queued ->
         l10n(
             "正在按序排队加载「" + stage.panelTitle + "」（队列 " + stage.position + "/" + stage.totalQueued + "）…",

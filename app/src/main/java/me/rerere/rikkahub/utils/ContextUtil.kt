@@ -10,7 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 
-import android.net.Uri
+import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
 import android.os.Process
@@ -155,9 +155,8 @@ fun Context.exportImage(
             bitmap.compress(Bitmap.CompressFormat.PNG, 100, outputStream)
 
             // 通知图库更新
-            val mediaScanIntent = Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE)
-            mediaScanIntent.data = Uri.fromFile(image)
-            sendBroadcast(mediaScanIntent)
+            outputStream.flush()
+            MediaScannerConnection.scanFile(this, arrayOf(image.absolutePath), null, null)
         }
         Log.i(TAG, "Image saved successfully: $fileName")
     } catch (e: Exception) {
@@ -170,7 +169,7 @@ fun Context.exportImage(
 fun Context.exportImageFile(
     activity: Activity,
     file: File,
-    fileName: String = "RikkaHub_${System.currentTimeMillis()}.png"
+    fileName: String? = null,
 ) {
     // 检查存储权限（Android 9及以下需要）
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -186,35 +185,48 @@ fun Context.exportImageFile(
         }
     }
 
+    val ext = (fileName?.substringAfterLast('.', "")?.takeIf { it.isNotBlank() }
+        ?: file.extension.takeIf { it.isNotBlank() }
+        ?: "png").lowercase()
+    val mimeType = when (ext) {
+        "jpg", "jpeg" -> "image/jpeg"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        else -> "image/png"
+    }
+    val resolvedName = fileName ?: "RikkaHub_${System.currentTimeMillis()}.$ext"
+
     // 保存到相册
     var outputStream: OutputStream? = null
     try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             // Android 10及以上使用MediaStore API
             val contentValues = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+                put(MediaStore.MediaColumns.DISPLAY_NAME, resolvedName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES)
             }
             val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
-            uri?.let {
-                outputStream = contentResolver.openOutputStream(it)
-                file.inputStream().copyTo(outputStream!!)
-            }
+                ?: error("MediaStore insert returned null for $resolvedName")
+            outputStream = contentResolver.openOutputStream(uri)
+                ?: error("Failed to open output stream for $uri")
+            file.inputStream().use { input -> input.copyTo(outputStream!!) }
         } else {
             // Android 9及以下直接写入文件
             val imagesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-            val image = File(imagesDir, fileName)
+            if (!imagesDir.exists() && !imagesDir.mkdirs()) {
+                error("Failed to create pictures directory")
+            }
+            val image = File(imagesDir, resolvedName)
             file.copyTo(image, overwrite = true)
 
             // 通知图库更新
-            val mediaScanIntent = Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE)
-            mediaScanIntent.data = Uri.fromFile(image)
-            sendBroadcast(mediaScanIntent)
+            MediaScannerConnection.scanFile(this, arrayOf(image.absolutePath), null, null)
         }
-        Log.i(TAG, "Image file saved successfully: $fileName")
+        Log.i(TAG, "Image file saved successfully: $resolvedName ($mimeType)")
     } catch (e: Exception) {
         Log.e(TAG, "Failed to save image file", e)
+        throw e
     } finally {
         outputStream?.close()
     }

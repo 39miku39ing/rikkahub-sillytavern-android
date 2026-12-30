@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.pages.chat
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.Forward02
+import me.rerere.hugeicons.stroke.Message01
 import me.rerere.hugeicons.stroke.Pin
 import me.rerere.hugeicons.stroke.PinOff
 import me.rerere.hugeicons.stroke.Refresh01
@@ -52,7 +53,10 @@ import androidx.paging.compose.itemKey
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
 import me.rerere.rikkahub.ui.theme.extendColors
+import me.rerere.rikkahub.ui.theme.isGlass
+import me.rerere.rikkahub.ui.theme.vibrancyFill
 import me.rerere.rikkahub.utils.mirrorForRtl
 import me.rerere.rikkahub.utils.toLocalString
 import java.time.LocalDate
@@ -70,13 +74,14 @@ sealed class ConversationListItem {
     ) : ConversationListItem()
     data object PinnedHeader : ConversationListItem()
     data class Item(
-        val conversation: Conversation
+        val conversation: Conversation,
+        val floorCount: Int,
     ) : ConversationListItem()
 }
 
 @Composable
 fun ColumnScope.ConversationList(
-    current: Conversation,
+    currentConversationId: Uuid,
     conversations: LazyPagingItems<ConversationListItem>,
     conversationJobs: Collection<Uuid>,
     listState: LazyListState,
@@ -89,14 +94,14 @@ fun ColumnScope.ConversationList(
     onMoveToAssistant: (Conversation) -> Unit = {},
     onMoveToFolder: (Conversation) -> Unit = {}
 ) {
-    var hasScrolledToCurrent by remember(current.id) { mutableStateOf(false) }
+    var hasScrolledToCurrent by remember(currentConversationId) { mutableStateOf(false) }
     // 列表顶部若放了 header，会话项在 LazyColumn 中的位置要往后挪一位
     val headerCount = if (header != null) 1 else 0
 
-    LaunchedEffect(current.id, conversations.itemCount, hasScrolledToCurrent) {
+    LaunchedEffect(currentConversationId, conversations.itemCount, hasScrolledToCurrent) {
         if (hasScrolledToCurrent) return@LaunchedEffect
         val itemIndex = conversations.itemSnapshotList.items.indexOfFirst {
-            (it as? ConversationListItem.Item)?.conversation?.id == current.id
+            (it as? ConversationListItem.Item)?.conversation?.id == currentConversationId
         }
         if (itemIndex >= 0) {
             val currentIndex = itemIndex + headerCount
@@ -121,14 +126,32 @@ fun ColumnScope.ConversationList(
 
         if (conversations.itemCount == 0) {
             item {
-                Text(
-                    text = stringResource(id = R.string.chat_page_no_conversations),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                androidx.compose.foundation.layout.Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(24.dp)
-                )
+                        .padding(horizontal = 24.dp, vertical = 40.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .vibrancyFill(shape = CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Message01,
+                            contentDescription = null,
+                            modifier = Modifier.size(24.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                        )
+                    }
+                    Text(
+                        text = stringResource(id = R.string.chat_page_no_conversations),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.80f),
+                    )
+                }
             }
         }
 
@@ -160,7 +183,8 @@ fun ColumnScope.ConversationList(
                 is ConversationListItem.Item -> {
                     ConversationItem(
                         conversation = item.conversation,
-                        selected = item.conversation.id == current.id,
+                        floorCount = item.floorCount,
+                        selected = item.conversation.id == currentConversationId,
                         loading = item.conversation.id in conversationJobs,
                         onClick = onClick,
                         onDelete = onDelete,
@@ -229,6 +253,7 @@ private fun PinnedHeader(
 @Composable
 private fun ConversationItem(
     conversation: Conversation,
+    floorCount: Int,
     selected: Boolean,
     loading: Boolean,
     modifier: Modifier = Modifier,
@@ -241,7 +266,8 @@ private fun ConversationItem(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
     val focusManager = LocalFocusManager.current
-    val backgroundColor = if (selected) {
+    val isGlass = LocalMaterialMode.current.isGlass
+    val backgroundColor = if (selected && !isGlass) {
         MaterialTheme.colorScheme.surfaceColorAtElevation(8.dp)
     } else {
         Color.Transparent
@@ -251,7 +277,19 @@ private fun ConversationItem(
     }
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(50f))
+            .then(
+                if (selected && isGlass) {
+                    // L2 抽屉内部选中项改无边框 vibrancy 填充，杜绝玻璃叠玻璃
+                    Modifier.vibrancyFill(
+                        shape = CircleShape,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                } else {
+                    Modifier
+                        .clip(RoundedCornerShape(50f))
+                        .background(backgroundColor)
+                }
+            )
             .combinedClickable(
                 interactionSource = interactionSource,
                 indication = LocalIndication.current,
@@ -261,8 +299,7 @@ private fun ConversationItem(
                     focusManager.clearFocus(force = true)
                     showDropdownMenu = true
                 }
-            )
-            .background(backgroundColor),
+            ),
     ) {
         Row(
             modifier = Modifier
@@ -272,10 +309,18 @@ private fun ConversationItem(
         ) {
             Text(
                 text = conversation.title.ifBlank { stringResource(id = R.string.chat_page_new_message) },
+                modifier = Modifier.weight(1f),
+                color = if (me.rerere.rikkahub.ui.theme.LocalDarkMode.current) androidx.compose.ui.graphics.Color.White else androidx.compose.ui.graphics.Color.Unspecified,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(Modifier.weight(1f))
+            Text(
+                text = "$floorCount 楼",
+                modifier = Modifier.padding(horizontal = 6.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
 
             // 置顶图标
             AnimatedVisibility(conversation.isPinned) {

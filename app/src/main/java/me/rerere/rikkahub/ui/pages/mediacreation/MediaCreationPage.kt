@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.animateDp
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -86,6 +85,9 @@ import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.heroContainer
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.LocalSceneTopActive
+import me.rerere.rikkahub.ui.theme.isGlass
 import me.rerere.ui.components.RikkaConfirmDialog
 import me.rerere.ui.components.Tooltip
 import org.koin.androidx.compose.koinViewModel
@@ -115,7 +117,7 @@ fun MediaCreationPage(id: String) {
     var confirmDeleteSelected by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = selectedNodes != null) {
+    BackHandler(enabled = selectedNodes != null && LocalSceneTopActive.current) {
         vm.endSelection()
     }
 
@@ -136,8 +138,10 @@ fun MediaCreationPage(id: String) {
 
     Scaffold(
         modifier = Modifier.heroContainer(mediaCreationHeroKey(id), RoundedCornerShape(heroCorner)),
+        containerColor = me.rerere.rikkahub.ui.theme.CustomColors.topBarColors.containerColor,
         topBar = {
             TopAppBar(
+                colors = me.rerere.rikkahub.ui.theme.CustomColors.topBarColors,
                 title = {
                     val selected = selectedNodes
                     val current = session
@@ -330,7 +334,9 @@ private fun MediaCreationTimeline(
                         .fillMaxWidth()
                         .height(160.dp),
                     shape = MaterialTheme.shapes.extraLarge,
-                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    color = MaterialTheme.colorScheme.surfaceContainer.let {
+                        if (LocalMaterialMode.current.isGlass) it.copy(alpha = 0.35f) else it
+                    },
                 ) {}
             }
         }
@@ -419,15 +425,12 @@ private fun MediaCreationSelectionBar(
     var saving by remember { mutableStateOf(false) }
 
     // 和输入区占同一个位置、同一种外观
-    Surface(
+    MediaBottomSurface(
         modifier = Modifier
             .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars).only(WindowInsetsSides.Bottom))
             .padding(horizontal = 8.dp)
             .padding(bottom = 8.dp)
             .fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = MaterialTheme.shapes.largeIncreased,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
     ) {
         Row(
             modifier = Modifier.padding(8.dp),

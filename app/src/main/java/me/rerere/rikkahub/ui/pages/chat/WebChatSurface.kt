@@ -1,11 +1,14 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.net.Uri
 import android.graphics.Color as AndroidColor
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -13,8 +16,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -26,11 +33,22 @@ import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.utils.launchFileAction
+import me.rerere.rikkahub.utils.localFileOrNull
+import me.rerere.rikkahub.utils.openLocalOrRemoteFile
+import me.rerere.rikkahub.utils.sensitiveFileRoots
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.resolveEffectivePersona
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.st.runtime.TavernVariableStore
 import me.rerere.rikkahub.ui.components.richtext.MvuStore
 import me.rerere.rikkahub.ui.components.richtext.TrackWebViewPresence
+import me.rerere.rikkahub.ui.components.richtext.rememberSafeWebViewMountReady
+import me.rerere.rikkahub.ui.components.ui.toComposeColor
+import me.rerere.rikkahub.ui.theme.LocalChatBackground
+import me.rerere.rikkahub.ui.theme.readableText
 import me.rerere.ui.webview.WEB_VIEW_ASSET_URL
 import me.rerere.ui.webview.WEB_VIEW_BASE_URL
 import me.rerere.ui.webview.WebViewLocalAssets
@@ -68,11 +86,9 @@ fun WebChatSurface(
     onSlash: (String) -> Unit,
     onRequestMenu: (String) -> Unit,
     onInsertSymbol: (String) -> Unit,
-    variablesJson: String = "{}",
-    onSaveVariables: (String) -> Unit = {},
+    conversationId: String,
     // 前端插件脚本（仅本模式下发），json 数组，含脚本源码
     frontendScriptsJson: String = "[]",
-    onSetVariables: (String) -> Unit = {},
     onSubstituteMacros: (suspend (String) -> String)? = null,
     onMessagesJson: () -> String = { "[]" },
     nodes: List<me.rerere.rikkahub.data.model.MessageNode> = emptyList(),
@@ -100,9 +116,31 @@ fun WebChatSurface(
     onTavernRegex: (String, (String) -> Unit) -> Unit = { _, done -> done("null") },
     modifier: Modifier = Modifier,
 ) {
-    // 有 WebView 存活时，输入栏的模糊/玻璃效果必须让位
+    // 有 WebView 存活时，输入栏的模糊/玻璃效果必须让位；经统一安全协议待全局/父层摘除危险采样源后再挂载 WebView
     TrackWebViewPresence()
-    val assetsManager = androidx.compose.ui.platform.LocalContext.current.assets
+    val safeToMountWebView = rememberSafeWebViewMountReady()
+    val hostContext = androidx.compose.ui.platform.LocalContext.current
+    val variables = WebChatVariables(conversationId, assistant.id.toString(), settings.huadengSettings.loadedPresetName)
+    // 新页面只在自己的首份快照就绪后挂载，避免卡片和插件读到上个会话的初值。
+    val variablesJson by key(variables) {
+        produceState<String?>(null) {
+            val initialized = withContext(Dispatchers.IO) {
+                runCatching { TavernVariableStore.ensureInitialized(hostContext) }.isSuccess
+            }
+            if (!initialized) {
+                android.util.Log.w("WebChatSurface", "Tavern variables unavailable; disabling variable writes")
+                value = ""
+                return@produceState
+            }
+            TavernVariableStore.changes.collect {
+                value = withContext(Dispatchers.Default) { variables.snapshot().toString() }
+            }
+        }
+    }
+    val canUseVariables = !variablesJson.isNullOrEmpty()
+    // 首次构造消息和头像 JSON 时 AndroidView 尚未挂载。
+    WebViewLocalAssets.registerFilesDir(hostContext.applicationContext.filesDir)
+    val assetsManager = hostContext.assets
     // 模型图标内联进页面：<img> 引 svg 拿不到 currentColor，深色主题下会变成黑块
     val iconCache = remember(assetsManager) { mutableMapOf<String, String?>() }
     val iconText: (String) -> String? = { path ->
@@ -111,7 +149,8 @@ fun WebChatSurface(
     // MVU 初始变量树：世界书 [initvar] 的 YAML。楼层还没有写回过变量时,
     // Mvu.getMvuData 用它兜底,状态栏卡不至于拿到一棵空树
     val mvuInitVarsJson = remember(assistant, settings) {
-        val userName = settings.displaySetting.userNickname.ifBlank { "user" }
+        val userName = settings.resolveEffectivePersona(assistant.id)?.name?.takeIf { it.isNotBlank() }
+            ?: settings.displaySetting.userNickname.ifBlank { "user" }
         val entries = settings.lorebooks
             .filter { it.id in assistant.lorebookIds }
             .asSequence()
@@ -148,13 +187,33 @@ fun WebChatSurface(
         }.toString()
     }
     val darkMode = me.rerere.rikkahub.ui.theme.LocalDarkMode.current
-    val appearanceJson = remember(settings.displaySetting, darkMode) {
-        buildAppearanceJson(settings.displaySetting, darkMode)
+    val chatBackground = LocalChatBackground.current
+    val appearanceJson = remember(settings.displaySetting, darkMode, chatBackground) {
+        buildAppearanceJson(settings.displaySetting, darkMode, chatBackground)
     }
-    val macroJson = remember(messages, assistant, settings, modelName) {
+    val nodeOf = remember(nodes) { indexWebMessageNodes(nodes) }
+    // 下发时机只看渲染元数据：正文增长走流式增量，收藏/翻译/分支这类字段没有事件可依赖
+    // 生成起止必须进 key：页面靠这次下发开关流式指示，漏掉就会挂在那儿不灭
+    val stateKey = remember(messages, nodes, streaming) {
+        messages.joinToString(";") { message ->
+            val node = nodeOf[message.id]
+            listOf(
+                message.id,
+                node?.isFavorite == true,
+                node?.selectIndex ?: 0,
+                node?.messages?.size ?: 1,
+                message.translation?.hashCode() ?: 0,
+                message.parts.size,
+            ).joinToString("|")
+        } + "|" + streaming
+    }
+    // 仅当 stateKey 变化（非纯流式增量）或相关元数据变化时才序列化全量历史，避免流式期每 token 在主线程重建超大 JSON
+    val macroJson = remember(stateKey, assistant, settings, modelName) {
         buildMacros(messages, assistant, settings, modelName).toString()
     }
-    val stateJson = remember(messages, nodes, settings, streaming, placeholder, labels) {
+    // 插件正则变化时已完成楼层可能只改正文，流式尾条仍由 appendStream 单独处理。
+    val history = if (streaming && messages.isNotEmpty()) messages.subList(0, messages.lastIndex) else messages
+    val stateJson = remember(stateKey, history, assistant, settings, macroJson, themeJson, placeholder, labels) {
         buildState(
             messages = messages,
             assistant = assistant,
@@ -163,7 +222,7 @@ fun WebChatSurface(
             themeJson = themeJson,
             placeholder = placeholder,
             cardStyle = extractCardStyle(assistant),
-            nodes = nodes,
+            nodeOf = nodeOf,
             iconText = iconText,
             labels = labels,
             generating = streaming,
@@ -179,23 +238,6 @@ fun WebChatSurface(
     }
     val lastJson = remember(messages) {
         messages.lastOrNull()?.let { buildMessage(it, assistant, settings, iconText = iconText, labels = labels).toString() }
-    }
-    // 下发时机只看渲染元数据：正文增长走流式增量，收藏/翻译/分支这类字段没有事件可依赖
-    // 生成起止必须进 key：页面靠这次下发开关流式指示，漏掉就会挂在那儿不灭
-    val stateKey = remember(messages, nodes, streaming) {
-        val nodeOf = mutableMapOf<kotlin.uuid.Uuid, me.rerere.rikkahub.data.model.MessageNode>()
-        nodes.forEach { node -> node.messages.forEach { msg -> nodeOf[msg.id] = node } }
-        messages.joinToString(";") { message ->
-            val node = nodeOf[message.id]
-            listOf(
-                message.id,
-                node?.isFavorite == true,
-                node?.selectIndex ?: 0,
-                node?.messages?.size ?: 1,
-                message.translation?.hashCode() ?: 0,
-                message.parts.size,
-            ).joinToString("|")
-        } + "|" + streaming
     }
     val toolbarJson = remember(
         modelName, searchEnabled, searchVisible, reasoningEnabled, reasoningVisible,
@@ -214,50 +256,87 @@ fun WebChatSurface(
     }
 
     val macroScope = rememberCoroutineScope()
-    var bridge by remember { mutableStateOf<RikkaNativeBridge?>(null) }
-    var ready by remember { mutableStateOf(false) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var bridge by remember(variables) { mutableStateOf<RikkaNativeBridge?>(null) }
+    var ready by remember(variables, frontendScriptsJson) { mutableStateOf(false) }
+    var webViewRef by remember(variables) { mutableStateOf<WebView?>(null) }
     // 渲染进程崩溃后换 epoch 强制重建 WebView，不处理会被系统直接杀掉整个应用
     var rendererEpoch by remember { androidx.compose.runtime.mutableIntStateOf(0) }
 
-    LaunchedEffect(onSend, onStop, onRegenerate, onOpenLink, onSlash, onRequestMenu, onInsertSymbol, onOpenImage) {
-        bridge?.onSend = onSend
-        bridge?.onStop = onStop
-        bridge?.onRegenerate = onRegenerate
-        bridge?.onOpenLink = onOpenLink
-        bridge?.onSlash = onSlash
-        bridge?.onRequestMenu = onRequestMenu
-        bridge?.onInsertSymbol = onInsertSymbol
-        bridge?.onOpenImage = onOpenImage
+    val currentMessages by rememberUpdatedState(messages)
+    fun openFromWeb(target: RikkaNativeBridge, url: String, image: Boolean) {
+        if (!url.startsWith("$WEB_VIEW_BASE_URL/")) {
+            if (image) onOpenImage(url) else onOpenLink(url)
+            return
+        }
+        macroScope.launch {
+            if (bridge !== target) return@launch
+            val snapshot = currentMessages
+            val attachment = withContext(Dispatchers.IO) {
+                resolveWebAttachment(hostContext, snapshot, url, image)
+            } ?: return@launch
+            if (bridge !== target || currentMessages.none { message -> attachment.part in message.parts }) return@launch
+            if (image) onOpenImage(attachment.uri) else hostContext.launchFileAction {
+                hostContext.openLocalOrRemoteFile(attachment.uri, attachment.mime)
+            }
+        }
     }
 
-    key(rendererEpoch) {
-        AndroidView(
-            modifier = modifier.fillMaxSize(),
-            factory = { context ->
+    fun bindCallbacks(target: RikkaNativeBridge) {
+        target.onSend = onSend
+        target.onStop = onStop
+        target.onRegenerate = onRegenerate
+        target.onOpenLink = { openFromWeb(target, it, image = false) }
+        target.onSlash = onSlash
+        target.onRequestMenu = onRequestMenu
+        target.onInsertSymbol = onInsertSymbol
+        target.onOpenImage = { openFromWeb(target, it, image = true) }
+    }
+
+    LaunchedEffect(bridge, hostContext, onSend, onStop, onRegenerate, onOpenLink, onSlash, onRequestMenu, onInsertSymbol, onOpenImage) {
+        bridge?.let { bindCallbacks(it) }
+    }
+
+    if (safeToMountWebView && variablesJson != null) {
+        // webui 按脚本 id 去重。内容变化或脚本被停用时重建页面，清除旧脚本的监听器及样式。
+        key(rendererEpoch, variables, frontendScriptsJson) {
+            AndroidView(
+                modifier = modifier.fillMaxSize(),
+                factory = { context ->
                 WebView(context).apply {
                     setBackgroundColor(AndroidColor.TRANSPARENT)
                     this.settings.javaScriptEnabled = true
-                    // 便于真机排查渲染问题
-                    android.webkit.WebView.setWebContentsDebuggingEnabled(true)
+                    // 仅 Debug 构建启用 WebView 远程调试，杜绝 Release 暴露 DevTools
+                    android.webkit.WebView.setWebContentsDebuggingEnabled(me.rerere.rikkahub.BuildConfig.DEBUG)
                     this.settings.domStorageEnabled = true
                     // 资源全部经 WebViewLocalAssets 从 assets 取，页面不需要也不该直接读本地文件
                     this.settings.allowFileAccess = false
                     this.settings.mediaPlaybackRequiresUserGesture = false
+                    webChromeClient = me.rerere.rikkahub.data.st.runtime.RikkaWebChromeClient(
+                        context = context.applicationContext,
+                        sourceTag = "webchat",
+                    )
                     webViewClient = object : WebViewClient() {
                         override fun shouldInterceptRequest(
                             view: WebView,
                             request: WebResourceRequest,
-                        ): WebResourceResponse? = WebViewLocalAssets.intercept(
-                            view.context.applicationContext,
-                            request.url,
-                        ) ?: super.shouldInterceptRequest(view, request)
+                        ): WebResourceResponse? {
+                            val appCtx = view.context.applicationContext
+                            return WebViewLocalAssets.intercept(appCtx, request.url)
+                                ?: WebViewLocalAssets.interceptCdn(appCtx, request.url)
+                                ?: me.rerere.rikkahub.data.st.runtime.TavernResourceRoute.intercept(
+                                    appCtx,
+                                    request.url,
+                                    request.requestHeaders,
+                                )
+                                ?: super.shouldInterceptRequest(view, request)
+                        }
 
                         // 渲染进程崩溃：返回 true 自行处理并重建，默认行为是杀掉整个应用
                         override fun onRenderProcessGone(
                             view: WebView,
                             detail: android.webkit.RenderProcessGoneDetail,
                         ): Boolean {
+                            if (webViewRef !== view) return true
                             android.util.Log.w("WebChatSurface", "webui renderer gone (crashed=${detail.didCrash()}), rebuilding")
                             me.rerere.rikkahub.utils.CrashHandler.logRendererCrash(
                                 view.context.applicationContext,
@@ -275,22 +354,25 @@ fun WebChatSurface(
                         ): Boolean {
                             val url = request.url.toString()
                             if (url.startsWith(WEB_VIEW_BASE_URL) || url.startsWith("about:")) return false
-                            bridge?.onOpenLink?.invoke(url)
+                            if (webViewRef === view) bridge?.onOpenLink?.invoke(url)
                             return true
                         }
 
                         override fun onPageFinished(view: WebView, url: String) {
                             super.onPageFinished(view, url)
-                            ready = true
+                            if (webViewRef === view) ready = true
                         }
                     }
                     val localBridge = RikkaNativeBridge()
                     localBridge.webView = this
                     localBridge.pageApi = "webui"
+                    bindCallbacks(localBridge)
+                    bridge?.webView = null
+                    ready = false
                     bridge = localBridge
+                    webViewRef = this
                     addJavascriptInterface(localBridge, "rikkaNative")
                     loadUrl(WEBUI_URL)
-                    webViewRef = this
                 }
             },
             update = { view ->
@@ -302,22 +384,34 @@ fun WebChatSurface(
             // 页面离开即销毁，避免 WebView 残留在渲染层
             onRelease = { view ->
                 (view.parent as? android.view.ViewGroup)?.removeView(view)
-                bridge = null
-                webViewRef = null
+                if (webViewRef === view) {
+                    ready = false
+                    bridge?.webView = null
+                    bridge = null
+                    webViewRef = null
+                }
+                view.removeJavascriptInterface("rikkaNative")
                 view.stopLoading()
                 view.removeAllViews()
                 view.destroy()
             },
-        )
+            )
+        }
+    } else {
+        Box(modifier = modifier.fillMaxSize())
     }
 
 
-    LaunchedEffect(bridge, variablesJson, messages, assistant, settings, modelName) {
-        bridge?.onSyncRequest = { method, payload ->
+    val loggedUnsupportedMethods = remember(bridge) { mutableSetOf<String>() }
+    LaunchedEffect(bridge, canUseVariables, messages, assistant, settings, modelName) {
+        // 异步结果只回填到发起请求的实例，避免重建后误投到新页面。
+        val requestBridge = bridge ?: return@LaunchedEffect
+        val visibleMessage: (String) -> Boolean = { id -> messages.any { it.id.toString() == id } }
+        requestBridge.onSyncRequest = { method, payload ->
             val resolvePersona: (String) -> me.rerere.rikkahub.data.model.Persona? = { raw ->
                 val key = raw.trim().trim('"')
                 when {
-                    key.isBlank() || key == "current" -> settings.personas.find { it.id == settings.activePersonaId }
+                    key.isBlank() || key == "current" -> settings.resolveEffectivePersona(assistant.id)
                     else -> settings.personas.find { it.name == key }
                         ?: settings.personas.find { it.id.toString() == key }
                 }
@@ -331,15 +425,20 @@ fun WebChatSurface(
                         ?: settings.assistants.find { it.id.toString() == key }
                 }
             }
-            val characterVariables = kotlinx.serialization.json.JsonObject(
-                settings.huadengSettings.webviewVariables["character"].orEmpty(),
-            )
             val worldbookNameOf: (me.rerere.rikkahub.data.model.Assistant) -> String? = { target ->
                 target.lorebookIds.firstNotNullOfOrNull { id -> settings.lorebooks.find { it.id == id }?.name }
             }
             when (method) {
                 "getChatMessages" -> onMessagesJson()
-                "getVariables" -> variablesJson
+                "getVariables" -> when {
+                    !canUseVariables || requestBridge.webView == null -> "{}"
+                    payload.isEmpty() -> variables.snapshot().toString()
+                    else -> variables.read(payload, visibleMessage)?.toString() ?: "{}"
+                }
+                "setVariables" -> (canUseVariables && requestBridge.webView != null &&
+                    variables.replace(payload, visibleMessage)).toString()
+                // 旧整包请求不能确定用户实际修改的域，禁止用旧快照覆盖其余变量。
+                "saveVariables" -> "false"
                 "getMvuData" -> {
                     val id = payload.trim().trim('"')
                     val msg = nodes.asSequence()
@@ -381,11 +480,11 @@ fun WebChatSurface(
                     settings.personas.forEach { add(kotlinx.serialization.json.JsonPrimitive(it.id.toString())) }
                 }.toString()
                 "getCurrentPersonaName" -> {
-                    val persona = settings.personas.find { it.id == settings.activePersonaId }
+                    val persona = resolvePersona("current")
                     persona?.let { kotlinx.serialization.json.JsonPrimitive(it.name).toString() } ?: "null"
                 }
                 "getCurrentPersonaId" -> {
-                    settings.activePersonaId?.let { kotlinx.serialization.json.JsonPrimitive(it.toString()).toString() } ?: "null"
+                    resolvePersona("current")?.id?.let { kotlinx.serialization.json.JsonPrimitive(it.toString()).toString() } ?: "null"
                 }
                 "getPersonaAvatarPath" -> {
                     val persona = resolvePersona(payload)
@@ -407,7 +506,7 @@ fun WebChatSurface(
                     url?.let { kotlinx.serialization.json.JsonPrimitive(it).toString() } ?: "null"
                 }
                 "getCharacter" -> resolveCharacter(payload)?.let {
-                    assistantToCharacterJson(it, worldbookNameOf(it), characterVariables).toString()
+                    assistantToCharacterJson(it, worldbookNameOf(it), variables.character(it.id.toString())).toString()
                 } ?: "null"
                 "getPresetNames" -> kotlinx.serialization.json.buildJsonArray {
                     settings.huadengSettings.tavernPresets.keys.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
@@ -423,13 +522,13 @@ fun WebChatSurface(
                         settings.huadengSettings.tavernPresets[name]?.toString() ?: "null"
                     }
                 }
-                "isCharacterTavernRegexesEnabled" -> "true"
+                "isCharacterTavernRegexesEnabled" -> assistant.regexesEnabled.toString()
                 "getTavernRegexes" -> {
                     val option = kotlinx.serialization.json.Json.parseToJsonElement(payload) as? kotlinx.serialization.json.JsonObject
                     val type = option?.get("type")?.toString()?.trim('"').orEmpty()
                     val name = option?.get("name")?.toString()?.trim('"').orEmpty()
                     when (type) {
-                        "global" -> tavernRegexesToJson(settings.globalRegexes, "global").toString()
+                        "global" -> tavernRegexesToJson(settings.globalRegexesFor(assistant.id), "global").toString()
                         "character" -> tavernRegexesToJson(
                             resolveCharacter(name)?.regexes.orEmpty(),
                             "character",
@@ -447,37 +546,45 @@ fun WebChatSurface(
                         else -> "[]"
                     }
                 }
-                else -> null
+                else -> {
+                    if (loggedUnsupportedMethods.add("sync:$method")) {
+                        me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager.appendLog(
+                            "warn",
+                            "[webchat] unsupported sync bridge method: $method",
+                        )
+                    }
+                    null
+                }
             }
         }
-        bridge?.onAsyncRequest = { method, requestId, payload ->
+        requestBridge.onAsyncRequest = { method, requestId, payload ->
             when (method) {
                 "substituteMacros" -> {
                     val job = macroScope.launch {
                         val result = onSubstituteMacros?.invoke(payload) ?: payload
-                        bridge?.resolve(requestId, result)
+                        requestBridge.resolve(requestId, result)
                     }
                     job.invokeOnCompletion { }
                 }
 
                 "setChatMessages" -> {
                     onSetChatMessages(payload)
-                    bridge?.resolve(requestId, "null")
+                    requestBridge.resolve(requestId, "null")
                 }
 
                 "createChatMessages" -> {
                     onCreateChatMessages(payload)
-                    bridge?.resolve(requestId, "null")
+                    requestBridge.resolve(requestId, "null")
                 }
 
                 "deleteChatMessages" -> {
                     onDeleteChatMessages(payload)
-                    bridge?.resolve(requestId, "null")
+                    requestBridge.resolve(requestId, "null")
                 }
 
                 "selectSwipe" -> {
                     onSelectSwipe(payload)
-                    bridge?.resolve(requestId, "null")
+                    requestBridge.resolve(requestId, "null")
                 }
 
                 "replaceMvuData" -> {
@@ -489,75 +596,79 @@ fun WebChatSurface(
                         val data = obj["data"] ?: return@runCatching
                         onUpdateMvu(id, data.toString())
                     }
-                    bridge?.resolve(requestId, "null")
+                    requestBridge.resolve(requestId, "null")
                 }
 
                 "httpRequest" -> {
                     onHttpRequest(payload) { result ->
-                        bridge?.resolve(requestId, result)
+                        requestBridge.resolve(requestId, result)
                     }
                 }
 
                 "messageAction" -> {
                     onMessageAction(payload)
-                    bridge?.resolve(requestId, "null")
-                }
-
-                "saveVariables" -> {
-                    onSaveVariables(payload)
-                    bridge?.resolve(requestId, payload)
-                }
-
-                "setVariables" -> {
-                    onSetVariables(payload)
-                    bridge?.resolve(requestId, "null")
+                    requestBridge.resolve(requestId, "null")
                 }
 
                 "triggerSlash" -> {
                     onSlash(payload)
-                    bridge?.resolve(requestId, "")
+                    requestBridge.resolve(requestId, "")
                 }
 
                 "worldbook" -> {
-                    onWorldbook(payload) { result -> bridge?.resolve(requestId, result) }
+                    onWorldbook(payload) { result -> requestBridge.resolve(requestId, result) }
                 }
 
                 "persona" -> {
-                    onPersona(payload) { result -> bridge?.resolve(requestId, result) }
+                    onPersona(payload) { result -> requestBridge.resolve(requestId, result) }
                 }
 
                 "character" -> {
-                    onCharacter(payload) { result -> bridge?.resolve(requestId, result) }
+                    onCharacter(payload) { result -> requestBridge.resolve(requestId, result) }
                 }
 
                 "preset" -> {
-                    onPreset(payload) { result -> bridge?.resolve(requestId, result) }
+                    onPreset(payload) { result -> requestBridge.resolve(requestId, result) }
                 }
 
                 "tavernRegex" -> {
-                    onTavernRegex(payload) { result -> bridge?.resolve(requestId, result) }
+                    onTavernRegex(payload) { result -> requestBridge.resolve(requestId, result) }
                 }
 
-                else -> bridge?.resolve(requestId, "null")
+                else -> {
+                    if (loggedUnsupportedMethods.add("async:$method")) {
+                        me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager.appendLog(
+                            "warn",
+                            "[webchat] unsupported async bridge method: $method",
+                        )
+                    }
+                    requestBridge.resolve(requestId, "null")
+                }
             }
         }
     }
 
-    LaunchedEffect(ready, scrollToMessageId) {
-        val id = scrollToMessageId ?: return@LaunchedEffect
+    LaunchedEffect(ready, variablesJson) {
         if (!ready) return@LaunchedEffect
-        webViewRef?.evaluateJavascript("window.webui.scrollToMessage(${quoteJs(id)});", null)
-        onScrollToMessageConsumed()
+        webViewRef?.evaluateJavascript("window.webui.setVariables(${quoteJs(variablesJson.orEmpty())});", null)
     }
 
-    LaunchedEffect(ready, stateKey) {
+    LaunchedEffect(ready, stateKey, stateJson) {
         if (!ready) return@LaunchedEffect
         webViewRef?.evaluateJavascript("window.webui.setSafeArea(${quoteJs(safeAreaJson)});", null)
         webViewRef?.evaluateJavascript("window.webui.setAppearance(${quoteJs(appearanceJson)});", null)
-        webViewRef?.evaluateJavascript("window.API.setVariables(${quoteJs(variablesJson)});", null)
         webViewRef?.evaluateJavascript("window.webui.setTheme(${quoteJs(themeJson)});", null)
         webViewRef?.evaluateJavascript("window.webui.setState(${quoteJs(stateJson)});", null)
         webViewRef?.evaluateJavascript("window.webui.setToolbar(${quoteJs(toolbarJson)});", null)
+    }
+
+    // setState 先排入页面渲染队列；切换分支后，展示层转换也可能比会话流慢一帧。
+    LaunchedEffect(ready, stateKey, scrollToMessageId) {
+        val id = scrollToMessageId ?: return@LaunchedEffect
+        if (!ready || messages.none { it.id.toString() == id }) return@LaunchedEffect
+        val view = webViewRef ?: return@LaunchedEffect
+        view.evaluateJavascript("window.webui.scrollToMessage(${quoteJs(id)});", null)
+        onScrollToMessageConsumed()
     }
 
     // 原生事件 → 页面 → 卡片（生成开始/结束、消息增删改）
@@ -652,6 +763,7 @@ private fun Color.hexForWeb(): String = String.format("#%06X", toArgb() and 0xFF
 internal fun buildAppearanceJson(
     display: me.rerere.rikkahub.data.datastore.DisplaySetting,
     darkMode: Boolean = false,
+    chatBackground: Color? = null,
 ): String =
     buildJsonObject {
         val md = display.themeMarkdownStyle
@@ -705,8 +817,13 @@ internal fun buildAppearanceJson(
         color("userBubbleColor", display.userBubbleColor)
         color("assistantBubbleColor", display.assistantBubbleColor)
         color("thinkingBubbleColor", display.thinkingBubbleColor)
-        color("chatBackgroundColor", display.chatBackgroundColor)
-        color("textColor", display.globalTextColor)
+        color("chatBackgroundColor", display.chatBackgroundColor?.let { raw ->
+            chatBackground?.let { it.toArgb().toLong() and 0xFFFFFFFFL } ?: raw
+        })
+        val effectiveTextColor = display.globalTextColor?.let { raw ->
+            raw.toComposeColor().readableText(darkMode).toArgb().toLong() and 0xFFFFFFFFL
+        }
+        color("textColor", effectiveTextColor)
         color("borderColor", display.bubbleBorderColor)
         color("shadowColor", display.bubbleShadowColor)
         color("quoteBackgroundColor", display.quoteBackgroundColor)
@@ -767,9 +884,39 @@ private fun readCardIcon(assets: android.content.res.AssetManager, path: String)
 // ARGB 整数 → #RRGGBB
 private fun argbToCss(value: Long): String = String.format("#%06X", value.toInt() and 0xFFFFFF)
 
-// 本地路径转成 WebView 能加载的 URL（Coil 能吃的路径 WebVi
+internal data class WebAttachment(val uri: String, val part: UIMessagePart) {
+    val mime: String? get() = (part as? UIMessagePart.Document)?.mime
+}
+
+// 仅允许将当前消息中类型匹配的附件交给原生预览器或文件打开器。
+internal fun resolveWebAttachment(
+    context: Context,
+    messages: List<UIMessage>,
+    url: String,
+    image: Boolean,
+): WebAttachment? {
+    val file = WebViewLocalAssets.resolveLocalFile(context, Uri.parse(url)) ?: return null
+    return runCatching<WebAttachment?> {
+        if (sensitiveFileRoots(context.dataDir, context.filesDir).any { file.toPath().startsWith(it.toPath()) }) return null
+        for (message in messages) for (part in message.parts) {
+            val source = when {
+                image && part is UIMessagePart.Image -> part.url
+                !image && part is UIMessagePart.Document -> part.url
+                else -> continue
+            }
+            if (runCatching { localFileOrNull(source)?.canonicalFile }.getOrNull() == file) {
+                return@runCatching WebAttachment(Uri.fromFile(file).toString(), part)
+            }
+        }
+        null
+    }.getOrNull()
+}
+
+// 本地路径转成 WebView 能加载的 URL。
 internal fun String.toWebImageUrl(): String = when {
     isBlank() -> ""
-    startsWith("content://") || startsWith("file://") || startsWith("http://") || startsWith("https://") -> this
+    startsWith("content://") || startsWith("http://") || startsWith("https://") -> this
+    startsWith("file://") || startsWith("/") -> WebViewLocalAssets.toLocalFileUrl(this)
+        ?: if (startsWith("file://")) this else "file://$this"
     else -> "file://$this"
 }

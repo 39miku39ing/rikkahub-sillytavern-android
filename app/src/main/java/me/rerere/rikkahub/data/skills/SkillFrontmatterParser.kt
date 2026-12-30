@@ -100,10 +100,24 @@ class SkillFrontmatter internal constructor(
 ) {
     operator fun get(key: String): String? = values[key] as? String
 
+    fun getRaw(key: String): Any? = values[key]
+
+    fun getBoolean(key: String): Boolean? = when (val raw = values[key]) {
+        is Boolean -> raw
+        is String -> raw.trim().lowercase().toBooleanStrictOrNull()
+        else -> null
+    }
+
+    fun getStringList(key: String): List<String>? = when (val raw = values[key]) {
+        null -> null
+        is List<*> -> raw.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+        is String -> raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        else -> listOfNotNull(raw.toString().trim().takeIf(String::isNotEmpty))
+    }
+
     fun toMap(): Map<String, Any?> = values
 
-    fun getList(key: String): List<String> =
-        (values[key] as? List<*>).orEmpty().mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+    fun getList(key: String): List<String> = getStringList(key).orEmpty()
 
     companion object {
         internal val Empty = SkillFrontmatter(emptyMap())

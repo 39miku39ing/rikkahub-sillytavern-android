@@ -20,6 +20,22 @@
     <style>
         html, body { margin: 0; padding: 0; background: transparent; }
         #rikka-panel-root { width: 100%; overflow-x: hidden; }
+        /* The WebView follows content height. Never let an extension make the
+           measurement roots follow the WebView viewport in return. */
+        html:root, html:root > body, html:root > body > #rikka-panel-root {
+            position: static !important;
+            display: block !important;
+            box-sizing: border-box !important;
+            width: 100% !important;
+            height: auto !important;
+            min-height: 0 !important;
+            max-height: none !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            transform: none !important;
+            transition: none !important;
+            animation: none !important;
+        }
         /* 面板常见的暗色场景默认色（面板自身 CSS 会覆盖） */
         body { color: #e6e6e6; }
         /* T2 (batch11 / bug D)：面板默认前景色跟随 App 主题。

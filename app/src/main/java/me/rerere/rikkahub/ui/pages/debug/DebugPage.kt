@@ -39,7 +39,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -85,8 +85,10 @@ private enum class DebugTab(
 @Composable
 fun DebugPage(vm: DebugVM = koinViewModel()) {
     Scaffold(
+        containerColor = me.rerere.rikkahub.ui.theme.CustomColors.topBarColors.containerColor,
         topBar = {
             TopAppBar(
+                colors = me.rerere.rikkahub.ui.theme.CustomColors.topBarColors,
                 title = {
                     Text("Debug Mode")
                 },
@@ -128,7 +130,7 @@ fun DebugPage(vm: DebugVM = koinViewModel()) {
 @Composable
 private fun MainPage(vm: DebugVM) {
     val settings = LocalSettings.current
-    val context = LocalContext.current
+    val resources = LocalResources.current
     val conversationCount by vm.conversationCount.collectAsStateWithLifecycle()
     Column(
         modifier = Modifier
@@ -175,9 +177,9 @@ private fun MainPage(vm: DebugVM) {
         val toaster = LocalToaster.current
         Button(
             onClick = {
-                toaster.show(context.getString(R.string.debug_toast_test, counter++))
-                toaster.show(context.getString(R.string.debug_toast_test, counter++), type = ToastType.Info)
-                toaster.show(context.getString(R.string.debug_toast_test, counter++), type = ToastType.Error)
+                toaster.show(resources.getString(R.string.debug_toast_test, counter++))
+                toaster.show(resources.getString(R.string.debug_toast_test, counter++), type = ToastType.Info)
+                toaster.show(resources.getString(R.string.debug_toast_test, counter++), type = ToastType.Error)
             }
         ) {
             Text("toast")
@@ -221,7 +223,7 @@ private fun MainPage(vm: DebugVM) {
         Button(
             onClick = {
                 vm.createOversizedConversation(30)
-                toaster.show(context.getString(R.string.debug_creating_oversized_toast))
+                toaster.show(resources.getString(R.string.debug_creating_oversized_toast))
             }
         ) {
             Text(stringResource(R.string.debug_create_oversized))
@@ -230,7 +232,7 @@ private fun MainPage(vm: DebugVM) {
         Button(
             onClick = {
                 vm.createConversationWithMessages(1024)
-                toaster.show(context.getString(R.string.debug_creating_messages_toast))
+                toaster.show(resources.getString(R.string.debug_creating_messages_toast))
             }
         ) {
             Text(stringResource(R.string.debug_create_messages))

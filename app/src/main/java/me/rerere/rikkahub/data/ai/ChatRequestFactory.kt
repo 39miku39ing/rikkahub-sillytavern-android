@@ -26,7 +26,6 @@ import me.rerere.rikkahub.data.ai.transformers.OcrTransformer
 import me.rerere.rikkahub.data.ai.transformers.OutputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
 import me.rerere.rikkahub.data.ai.transformers.PromptInjectionTransformer
-import me.rerere.rikkahub.data.ai.transformers.RegexOutputTransformer
 import me.rerere.rikkahub.data.ai.transformers.TemplateTransformer
 import me.rerere.rikkahub.data.ai.transformers.ThinkTagTransformer
 import me.rerere.rikkahub.data.ai.transformers.TimeReminderTransformer
@@ -91,7 +90,6 @@ class ChatRequestFactory(
     private val outputTransformers: List<OutputMessageTransformer> = listOf(
         ThinkTagTransformer,
         Base64ImageToLocalFileTransformer,
-        RegexOutputTransformer,
     )
 
     /** 解析本轮的助手、模型、记忆和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
@@ -142,7 +140,7 @@ class ChatRequestFactory(
         val hooks = object : AgentHooks {
             override suspend fun prepareStep(messages: List<UIMessage>): StepRequest {
                 Log.i(TAG, "prepareStep: ${turn.model.id}")
-                return buildStep(turn, messages, processingStatus)
+                return buildStep(turn, messages, processingStatus, generating = true)
             }
 
             override suspend fun previewStep(message: UIMessage, newPartsFrom: Int) =
@@ -198,6 +196,7 @@ class ChatRequestFactory(
         turn: ChatTurnContext,
         messages: List<UIMessage>,
         processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
+        generating: Boolean = false,
     ): StepRequest {
         val assistant = turn.assistant
         val requestMessages = buildList {
@@ -233,6 +232,8 @@ class ChatRequestFactory(
             model = turn.model,
             assistant = assistant,
             settings = turn.settings,
+            conversationId = turn.conversationId,
+            generationHistory = if (generating) messages else null,
             processingStatus = processingStatus,
             workspaceCwd = turn.workspaceCwd,
         )

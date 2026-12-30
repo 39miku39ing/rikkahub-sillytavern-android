@@ -49,7 +49,9 @@ import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.ui.context.LocalDisplaySettings
 import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.iosLiquidGlass
 import me.rerere.rikkahub.ui.theme.isGlass
 
 private val LocalCardColor = staticCompositionLocalOf { Color.White }
@@ -85,58 +87,44 @@ fun <T> ChainOfThought(
     val shouldFillCollapseControlWidth = expanded || !collapsedAdaptiveWidth
 
     val isGlass = LocalMaterialMode.current.isGlass
-    val surfaceTint = MaterialTheme.colorScheme.surface
-    val highlightColor = MaterialTheme.colorScheme.onSurface
-    val glassModifier = if (isGlass) {
-        Modifier.drawWithCache {
-            val topGlowHeight = size.height * 0.24f
-            val highlightInset = 14.dp.toPx()
-            val highlightY = 0.75.dp.toPx()
-            onDrawBehind {
-                drawRect(
-                    brush = Brush.linearGradient(
-                        colors = listOf(
-                            surfaceTint.copy(alpha = 0.075f),
-                            surfaceTint.copy(alpha = 0.025f),
-                            Color.Transparent,
-                        ),
-                        start = Offset.Zero,
-                        end = Offset(size.width, size.height),
-                    )
-                )
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            highlightColor.copy(alpha = 0.045f),
-                            Color.Transparent,
-                        ),
-                        endY = topGlowHeight,
-                    )
-                )
-                drawLine(
-                    color = highlightColor.copy(alpha = 0.16f),
-                    start = Offset(highlightInset, highlightY),
-                    end = Offset(size.width - highlightInset, highlightY),
-                    strokeWidth = 0.75.dp.toPx(),
-                )
-            }
-        }
+    val hasCustomThinkingColor = LocalDisplaySettings.current.thinkingBubbleColor != null
+    val glassTransparentCard = isGlass && !hasCustomThinkingColor
+    val cardShape = RoundedCornerShape(if (isGlass) 14.dp else 20.dp)
+    val effectiveCardColors = if (glassTransparentCard) {
+        // Apple Intelligence 风格思维链：不套厚重卡片，次级灰折叠行 + 展开时左侧 2dp 竖线（用户自定义了 thinkingBubbleColor 时尊重自定义色）
+        cardColors.copy(containerColor = Color.Transparent)
     } else {
-        Modifier
+        cardColors
+    }
+    val iconBackdropColor = if (glassTransparentCard || effectiveCardColors.containerColor.alpha < 0.95f) {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    } else {
+        effectiveCardColors.containerColor
     }
 
     CompositionLocalProvider(
-        LocalCardColor provides cardColors.containerColor
+        LocalCardColor provides iconBackdropColor
     ) {
+        val railColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
         Card(
-            modifier = modifier,
-            colors = cardColors,
-            shape = RoundedCornerShape(20.dp),
+            modifier = modifier.then(
+                if (glassTransparentCard) {
+                    Modifier.drawBehind {
+                        drawLine(
+                            color = railColor,
+                            start = Offset(2.dp.toPx(), 6.dp.toPx()),
+                            end = Offset(2.dp.toPx(), size.height - 6.dp.toPx()),
+                            strokeWidth = 2.dp.toPx(),
+                        )
+                    }
+                } else Modifier
+            ),
+            colors = effectiveCardColors,
+            shape = cardShape,
         ) {
             Column(
                 modifier = Modifier
-                    .then(glassModifier)
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .padding(horizontal = if (isGlass) 10.dp else 12.dp, vertical = 2.dp)
                     .animateContentSize(
                         animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec()
                     ),
@@ -374,7 +362,7 @@ private class ChainOfThoughtScopeImpl : ChainOfThoughtScope {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // Icon（不透明背景遮住背后的连线）
+                // Icon（圆形柔和不透明底色遮住背后的时间轴竖线，防止竖线贯穿图标）
                 Box(
                     modifier = Modifier.width(24.dp),
                     contentAlignment = Alignment.Center,
@@ -382,6 +370,7 @@ private class ChainOfThoughtScopeImpl : ChainOfThoughtScope {
                     Box(
                         modifier = Modifier
                             .size(20.dp)
+                            .clip(CircleShape)
                             .background(LocalCardColor.current),
                         contentAlignment = Alignment.Center,
                     ) {

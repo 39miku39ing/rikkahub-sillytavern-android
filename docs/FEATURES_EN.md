@@ -202,6 +202,11 @@ Both are off by default; enable in HuaDeng Settings or per assistant.
 
 <a name="voice"></a>
 
+### Chat dictation and paragraph bubbles
+
+- Choose **Whisper (HTTP)** in speech recognition settings and enter the service URL and model. A bare service origin uses `/v1/audio/transcriptions`. You can also enter a full endpoint. OpenAI requires a key; self-hosted services can allow anonymous access. When you stop recording or reach 12 minutes 30 seconds, the app uploads the recording to your chosen service. You can cancel while waiting for the transcript. Voice and video calls require a real-time transcription provider.
+- Enable assistant bubbles in message display settings, then turn on **Split Bubbles by Paragraph**. Blank lines separate bubbles. Copy, quote and branch controls still work on the entire message. This option defaults to off and leaves the book layout unchanged.
+
 ### 🔊 Doubao Voice (Volcengine Agent Plan)
 
 - **Doubao TTS**: Doubao speech-synthesis large model 2.0

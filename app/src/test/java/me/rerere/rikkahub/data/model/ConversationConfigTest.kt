@@ -175,15 +175,16 @@ class ConversationConfigTest {
 
     @Test
     fun `chat page update stays on the started conversation`() {
-        val bound = conversation().bindConfig(settings())
+        val settings = bindingSettings()
+        val bound = conversation().bindConfig(settings)
         val newInjection = Uuid.random()
-        val updated = settings().getAssistantOf(bound).copy(
+        val updated = settings.getAssistantOf(bound).copy(
             reasoningLevel = ReasoningLevel.LOW,
             modeInjectionIds = setOf(newInjection),
             quickMessageIds = setOf(Uuid.random()),
         )
 
-        val conversation = bound.withAssistantUpdate(updated, settings())
+        val conversation = bound.withAssistantUpdate(updated, settings)
         val stored = updated.withoutConversationFields(bound, assistant)
 
         assertEquals(ReasoningLevel.LOW, conversation.config?.reasoningLevel)

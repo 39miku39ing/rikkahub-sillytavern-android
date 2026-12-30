@@ -74,6 +74,7 @@ import me.rerere.rikkahub.data.event.AppEvent
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.memoryId
+import me.rerere.rikkahub.ui.components.richtext.LocalMessageRenderPolicy
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.ui.Favicon
 import me.rerere.rikkahub.ui.components.ui.FaviconRow
@@ -789,6 +790,8 @@ private fun SearchWebPreview(
                 ) {
                     MarkdownBlock(
                         content = answer,
+                        renderCards = false,
+                        isStreaming = LocalMessageRenderPolicy.current.isStreaming,
                         modifier = Modifier
                             .padding(16.dp)
                             .fillMaxWidth(),
@@ -926,6 +929,8 @@ private fun ScrapeWebPreview(content: JsonElement) {
                 Card {
                     MarkdownBlock(
                         content = urlObject["content"]?.jsonPrimitive?.content ?: "",
+                        renderCards = false,
+                        isStreaming = LocalMessageRenderPolicy.current.isStreaming,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(8.dp)

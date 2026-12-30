@@ -9,6 +9,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -16,15 +17,16 @@ import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.AssistantRegex
 import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.Lorebook
 import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.QuickMessage
-import me.rerere.rikkahub.ui.pages.assistant.detail.mapSelectiveLogic
-import me.rerere.rikkahub.ui.pages.assistant.detail.parseDelayUntilRecursionInt
-import me.rerere.rikkahub.ui.pages.assistant.detail.mapTavernRole
+import me.rerere.rikkahub.data.st.preset.PresetRegexImport
+import me.rerere.rikkahub.data.st.preset.withPresetRegexImport
+import me.rerere.rikkahub.ui.pages.assistant.detail.parseStandaloneWorldEntries
 import me.rerere.rikkahub.utils.toLocalString
 import java.time.LocalDateTime
 import kotlin.uuid.Uuid
@@ -114,6 +116,13 @@ object ModeInjectionSerializer : ExportSerializer<PromptInjection.ModeInjection>
     }
 }
 
+internal class LorebookImport(private val book: Lorebook, private val regexes: PresetRegexImport?) {
+    fun applyTo(settings: Settings): Settings {
+        val next = book.presetGroup?.let { settings.withPresetRegexImport(it, regexes) } ?: settings
+        return next.copy(lorebooks = next.lorebooks + book)
+    }
+}
+
 object LorebookSerializer : ExportSerializer<Lorebook> {
     override val type = "lorebook"
 
@@ -134,10 +143,17 @@ object LorebookSerializer : ExportSerializer<Lorebook> {
         }
     }
 
-    /**
-     * 从已读取的 JSON 解析世界书/酒馆预设。[fileName] 用于给导入的书命名。
-     * 供导入 UI 复用：同一次读取里还要顺带抽预设的正则脚本，免得重复读 URI。
-     */
+    internal fun importWithPresetRegexes(json: String, fileName: String?, fallbackName: String): LorebookImport {
+        val text = json.removePrefix("\uFEFF")
+        val book = importFromJson(text, fileName)
+        val update = SillyTavernRegexImporter.parsePresetUpdate(Json.parseToJsonElement(text).jsonObject)
+        // 普通世界书也可能带空的扩展数组，不能据此清空同文件名的预设。
+        if (update == null || update.raw.isEmpty()) return LorebookImport(book, update)
+        val key = fileName?.takeIf { it.isNotBlank() } ?: book.name.ifBlank { fallbackName }
+        return LorebookImport(book.copy(presetGroup = key), update)
+    }
+
+    /** 从已读取的 JSON 解析世界书/酒馆预设。[fileName] 用于给导入的书命名。 */
     fun importFromJson(json: String, fileName: String?): Lorebook {
         // 首先尝试解析为自己的格式
         return tryImportNative(json)
@@ -170,67 +186,21 @@ object LorebookSerializer : ExportSerializer<Lorebook> {
 
     private fun tryImportSillyTavern(json: String, fileName: String?): Lorebook? {
         return runCatching {
-            val stLorebook = ExportSerializer.DefaultJson.decodeFromString(
-                SillyTavernLorebook.serializer(),
-                json
-            )
-            // entries 有默认值，预设/正则脚本等其他 JSON 会"成功"解码成空世界书，
-            // 必须判空让后续格式识别接管
-            if (stLorebook.entries.isEmpty()) return null
+            val root = ExportSerializer.DefaultJson.parseToJsonElement(json.removePrefix("\uFEFF")) as? JsonObject
+                ?: return null
+            val book = when {
+                (root["spec"] as? JsonPrimitive)?.contentOrNull == "lorebook_v3" -> root["data"]
+                "entries" in root -> root
+                else -> (root["data"] as? JsonObject)?.get("character_book") ?: root["character_book"]
+            } as? JsonObject ?: return null
+            val entries = parseStandaloneWorldEntries(book)
+            if (entries.isEmpty()) return null
             Lorebook(
-                id = Uuid.random(),
-                name = fileName ?: LocalDateTime.now().toLocalString(),
-                description = "",
-                enabled = true,
-                entries = stLorebook.entries.values.map { entry ->
-                    PromptInjection.RegexInjection(
-                        id = Uuid.random(),
-                        name = entry.comment.orEmpty().ifEmpty { entry.key.firstOrNull().orEmpty() },
-                        enabled = !entry.disable,
-                        priority = entry.order,
-                        position = mapSillyTavernPosition(entry.position),
-                        injectDepth = entry.depth,
-                        content = entry.content,
-                        keywords = entry.key,
-                        secondaryKeys = entry.keysecondary,
-                        useRegex = false, // 官方键始终支持 /regex/ 语法，keyMatches 会自动识别
-                        caseSensitive = entry.caseSensitive ?: false,
-                        matchWholeWords = entry.matchWholeWords ?: extBool(entry.extensions, "match_whole_words"),
-                        excludeRecursion = entry.excludeRecursion ?: extBool(entry.extensions, "exclude_recursion"),
-                        preventRecursion = entry.preventRecursion ?: extBool(entry.extensions, "prevent_recursion"),
-                        delayUntilRecursion = parseDelayUntilRecursionInt(entry.delayUntilRecursion)
-                            ?: parseDelayUntilRecursionInt(
-                                entry.extensions?.jsonObject?.get("delay_until_recursion")
-                            ) ?: 0,
-                        scanDepth = entry.scanDepth,
-                        constantActive = entry.constant,
-                        selective = entry.selective,
-                        selectiveLogic = mapSelectiveLogic(entry.selectiveLogic),
-                        probability = entry.probability ?: 100,
-                        useProbability = entry.useProbability ?: true,
-                        group = entry.group.orEmpty(),
-                        groupWeight = entry.groupWeight ?: 100,
-                        groupOverride = entry.groupOverride ?: false,
-                        role = mapTavernRole((entry.role as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull ?: "0"),
-                        sticky = entry.sticky ?: 0,
-                        cooldown = entry.cooldown ?: 0,
-                        delay = entry.delay ?: 0,
-                        automationId = extString(entry.extensions, "automation_id"),
-                        displayIndex = extInt(entry.extensions, "display_index"),
-                        displayPosition = extInt(entry.extensions, "display_position"),
-                        useGroupScoring = extBool(entry.extensions, "use_group_scoring"),
-                        ignoreBudget = extBool(entry.extensions, "ignore_budget"),
-                        // 官方 v2 世界书条目的顶层 vectorized 字段（向量检索激活）
-                        vectorized = entry.vectorized ?: false,
-                        triggers = extStringArray(entry.extensions, "triggers"),
-                        matchPersonaDescription = extBool(entry.extensions, "match_persona_description"),
-                        matchCharacterDescription = extBool(entry.extensions, "match_character_description"),
-                        matchCharacterPersonality = extBool(entry.extensions, "match_character_personality"),
-                        matchCharacterDepthPrompt = extBool(entry.extensions, "match_character_depth_prompt"),
-                        matchScenario = extBool(entry.extensions, "match_scenario"),
-                        matchCreatorNotes = extBool(entry.extensions, "match_creator_notes"),
-                    )
-                }
+                name = fileName?.takeIf { it.isNotBlank() }
+                    ?: (book["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: LocalDateTime.now().toLocalString(),
+                description = (book["description"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                entries = entries,
             )
         }.getOrNull()
     }
@@ -247,9 +217,11 @@ object LorebookSerializer : ExportSerializer<Lorebook> {
         return runCatching {
             val entries = tryImportPresetOrdered(json) ?: tryImportPresetFlat(json)
             if (entries == null || entries.isEmpty()) return null
+            val group = fileName?.takeIf { it.isNotBlank() } ?: LocalDateTime.now().toLocalString()
             Lorebook(
                 id = Uuid.random(),
-                name = fileName ?: LocalDateTime.now().toLocalString(),
+                name = group,
+                presetGroup = group,
                 description = l10n("SillyTavern 预设导入", "SillyTavern preset import"),
                 enabled = true,
                 entries = entries,
@@ -399,45 +371,7 @@ object LorebookSerializer : ExportSerializer<Lorebook> {
         }
         return null
     }
-
-    /** 官方 world_info_position：0=before 1=after 2=ANTop 3=ANBottom 4=atDepth 5=EMTop 6=EMBottom 7=outlet */
-    private fun mapSillyTavernPosition(position: Int): InjectionPosition {
-        return when (position) {
-            0 -> InjectionPosition.BEFORE_CHARACTER
-            1 -> InjectionPosition.AFTER_CHARACTER
-            2 -> InjectionPosition.AUTHOR_NOTE   // ANTop
-            3 -> InjectionPosition.AUTHOR_NOTE   // ANBottom
-            4 -> InjectionPosition.AT_DEPTH
-            5 -> InjectionPosition.EM_TOP
-            6 -> InjectionPosition.EM_BOTTOM
-            else -> InjectionPosition.AFTER_CHARACTER // outlet 暂不支持，落回角色卡后
-        }
-    }
-
-    private fun extBool(extensions: JsonElement?, key: String): Boolean =
-        extensions?.jsonObject?.get(key)?.jsonPrimitive?.booleanOrNull ?: false
-
-    private fun extInt(extensions: JsonElement?, key: String): Int =
-        extensions?.jsonObject?.get(key)?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
-
-    private fun extString(extensions: JsonElement?, key: String): String =
-        extensions?.jsonObject?.get(key)?.jsonPrimitive?.contentOrNull ?: ""
-
-    private fun extStringArray(extensions: JsonElement?, key: String): List<String> {
-        val element = extensions?.jsonObject?.get(key) ?: return emptyList()
-        return if (element is kotlinx.serialization.json.JsonArray) {
-            element.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull }
-        } else {
-            (element as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
-                ?.split(",")?.map { it.trim() }?.filter { it.isNotBlank() }.orEmpty()
-        }
-    }
 }
-
-@Serializable
-private data class SillyTavernLorebook(
-    val entries: Map<String, SillyTavernEntry> = emptyMap(),
-)
 
 /** 酒馆新版 Chat Completion 预设（prompts 数组 + prompt_order） */
 @Serializable
@@ -504,12 +438,21 @@ object SillyTavernRegexImporter {
      * 酒馆预设（Chat Completion preset）把脚本挂在 extensions.regex_scripts 下。
      * 直接导入整份预设时用这个抽取，避免用户再单独导一次正则文件。
      */
-    fun parseFromPreset(json: String): List<AssistantRegex> = runCatching {
-        val obj = Json.parseToJsonElement(json) as? JsonObject ?: return@runCatching emptyList()
-        val scripts = obj["extensions"]?.jsonObject?.get("regex_scripts") as? JsonArray
-            ?: return@runCatching emptyList()
-        parse(scripts.toString())
-    }.getOrDefault(emptyList())
+    fun parseFromPreset(json: String): List<AssistantRegex> =
+        parsePresetUpdate(Json.parseToJsonElement(json).jsonObject)?.rules.orEmpty()
+
+    // 缺字段不更新；只有显式 [] 能清空。格式错误在写入设置前报错，不能用过滤后的空列表覆盖旧组。
+    internal fun parsePresetUpdate(root: JsonObject): PresetRegexImport? {
+        val extensions = root["extensions"] as? JsonObject ?: return null
+        val value = extensions["regex_scripts"] ?: extensions["regexScripts"] ?: return null
+        require(value is JsonArray) { l10n("预设正则必须是数组", "Preset regex scripts must be an array") }
+        val rules = value.mapIndexed { index, item ->
+            requireNotNull((item as? JsonObject)?.let(::parseRegex)) {
+                l10n("预设正则第 ${index + 1} 项无效", "Invalid preset regex script at index $index")
+            }
+        }
+        return PresetRegexImport(value, rules)
+    }
 
     private fun parseRegex(obj: JsonObject): AssistantRegex? {
         val name = obj["scriptName"]?.jsonPrimitive?.contentOrNull ?: return null
@@ -574,35 +517,3 @@ object SillyTavernQuickRepliesImporter {
         }
     }.getOrDefault(emptyList())
 }
-
-@Serializable
-private data class SillyTavernEntry(
-    val key: List<String> = emptyList(),
-    val keysecondary: List<String> = emptyList(),
-    val content: String = "",
-    val comment: String? = null,
-    val constant: Boolean = false,
-    val position: Int = 0,
-    val order: Int = 100,
-    val disable: Boolean = false,
-    val depth: Int = 4,
-    val scanDepth: Int? = null,
-    val caseSensitive: Boolean? = null,
-    val selective: Boolean = false,
-    val selectiveLogic: Int = 0,
-    val probability: Int? = 100,
-    val useProbability: Boolean? = true,
-    val group: String? = null,
-    val groupWeight: Int? = 100,
-    val groupOverride: Boolean? = null,
-    val vectorized: Boolean? = null,
-    val role: JsonElement? = null,
-    val sticky: Int? = null,
-    val cooldown: Int? = null,
-    val delay: Int? = null,
-    val excludeRecursion: Boolean? = null,
-    val preventRecursion: Boolean? = null,
-    val delayUntilRecursion: JsonElement? = null,
-    val matchWholeWords: Boolean? = null,
-    val extensions: JsonElement? = null,
-)

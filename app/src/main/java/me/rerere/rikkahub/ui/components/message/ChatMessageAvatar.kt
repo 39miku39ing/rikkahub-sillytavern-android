@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.components.message
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -11,6 +12,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
@@ -71,21 +73,31 @@ private val AVATAR_BASE_SIZE = 28.dp
  * 所以这里不替换头像，而是在外层 Box 里把框放大居中画在上面。
  */
 @Composable
-private fun FramedAvatar(
+internal fun FramedAvatar(
     frameUrl: String?,
     frameScale: Float?,
+    avatarSize: Dp = AVATAR_BASE_SIZE,
+    overflowOutside: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     if (frameUrl.isNullOrBlank()) {
         content()
         return
     }
-    Box(contentAlignment = Alignment.Center) {
+    Box(
+        modifier = if (overflowOutside) Modifier.size(avatarSize) else Modifier,
+        contentAlignment = Alignment.Center,
+    ) {
         content()
         ThemedAvatarFrame(
             frameUrl = frameUrl,
-            avatarSize = AVATAR_BASE_SIZE,
+            avatarSize = avatarSize,
             scale = frameScale,
+            modifier = if (overflowOutside) {
+                Modifier.requiredSize(avatarSize * (frameScale ?: 1.6f))
+            } else {
+                Modifier
+            },
         )
     }
 }

@@ -19,7 +19,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import me.rerere.rikkahub.ui.theme.LiquidGlassModalBottomSheet as ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
+import me.rerere.rikkahub.ui.theme.LocalSceneTopActive
 import me.rerere.ui.webview.WEB_VIEW_BASE_URL
 import me.rerere.ui.webview.WebView
 import me.rerere.ui.webview.WebViewContentCache
@@ -77,13 +78,17 @@ fun WebViewPage(url: String, contentId: String) {
     var showConsoleSheet by remember { mutableStateOf(false) }
     val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
 
-    BackHandler(state.canGoBack) {
+    BackHandler(state.canGoBack && LocalSceneTopActive.current) {
         state.goBack()
     }
 
+    me.rerere.rikkahub.ui.components.richtext.TrackWebViewPresence()
+
     Scaffold(
+        containerColor = me.rerere.rikkahub.ui.theme.CustomColors.topBarColors.containerColor,
         topBar = {
             TopAppBar(
+                colors = me.rerere.rikkahub.ui.theme.CustomColors.topBarColors,
                 title = {
                     Text(
                         text = state.pageTitle?.takeIf { it.isNotEmpty() } ?: state.currentUrl

@@ -186,7 +186,7 @@ class SillyTavernThemeTest {
         // 这里断言的是「主题没碰它」，所以跟着 DisplaySetting 的默认值走——
         // 默认值后来从 1.0 调成了 0.9（见 DisplaySetting.bubbleOpacity 的注释）。
         assertEquals(0.9f, patched.bubbleOpacity)
-        assertEquals(16f, patched.bubbleCornerRadius)
+        assertEquals(base.bubbleCornerRadius, patched.bubbleCornerRadius)
         assertEquals("", patched.userBubbleImagePath)
     }
 

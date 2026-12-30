@@ -63,10 +63,11 @@ fun Conversation.withAssistantUpdate(updated: Assistant, settings: Settings): Co
     val conversation = if (config == null) {
         this
     } else {
+        val bindPrompts = settings.huadengSettings.enableConversationPromptBinding
         copy(
-            // 注入与世界书跟着会话走，助手上的值不受聊天页改动影响
-            modeInjectionIds = updated.modeInjectionIds,
-            lorebookIds = updated.lorebookIds,
+            // 跟随助手期间保留会话原有绑定，重新开启时仍可恢复。
+            modeInjectionIds = if (bindPrompts) updated.modeInjectionIds else modeInjectionIds,
+            lorebookIds = if (bindPrompts) updated.lorebookIds else lorebookIds,
             config = updated.toConversationConfig().copy(
                 builtInSearch = if (updated.chatModelId == config.chatModelId) {
                     config.builtInSearch

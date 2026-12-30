@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.components.ui
 
+import me.rerere.rikkahub.ui.theme.pageCardGlass
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
@@ -18,10 +19,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.CornerBasedShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.ListItem
@@ -41,23 +45,31 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEachIndexed
 import me.rerere.rikkahub.data.datastore.DisplayMaterialMode
 import me.rerere.rikkahub.ui.context.LocalDisplaySettings
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.ui.theme.LiquidGlassIconBadge
+import me.rerere.rikkahub.ui.theme.LocalDarkMode
+import me.rerere.rikkahub.ui.theme.readableText
 import me.rerere.rikkahub.ui.theme.LocalMaterialMode
 import me.rerere.rikkahub.ui.theme.hasMaterialBorder
 import me.rerere.rikkahub.ui.theme.isGlass
+import me.rerere.rikkahub.ui.theme.liquidGlassPressScale
 
-private val CardGroupCorner = 20.dp
-private val CardGroupItemSpacing = 2.dp
-private val CardGroupInnerCorner = 4.dp
+private val CardGroupCorner = 22.dp
+private val CardGroupItemSpacing = 3.dp
+private val CardGroupInnerCorner = 6.dp
 
 private data class CardGroupItem(
     val onClick: (() -> Unit)?,
@@ -173,13 +185,13 @@ fun CardGroupScope.switchItem(
 )
 
 // 分组里第 index 项的形状，给不方便走 CardGroup 的列表（比如可拖拽排序的）用
-fun cardGroupItemShape(index: Int, count: Int): Shape {
+fun cardGroupItemShape(index: Int, count: Int): RoundedCornerShape {
     val top = if (index == 0) CardGroupCorner else CardGroupInnerCorner
     val bottom = if (index == count - 1) CardGroupCorner else CardGroupInnerCorner
     return RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom)
 }
 
-// 列表项开头带圆形底色的图标
+// 列表项开头带圆形底色的图标（液态玻璃模式下自动加工为 iOS 26 晶块方圆玻璃徽章）
 @Composable
 fun CardGroupIcon(
     icon: ImageVector,
@@ -187,6 +199,8 @@ fun CardGroupIcon(
     containerColor: Color = MaterialTheme.colorScheme.secondaryContainer,
     contentColor: Color = MaterialTheme.colorScheme.onSecondaryContainer,
 ) {
+    val isGlass = LocalMaterialMode.current.isGlass
+    val dark = LocalDarkMode.current
     val animatedContainerColor by animateColorAsState(
         targetValue = containerColor,
         animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
@@ -195,18 +209,80 @@ fun CardGroupIcon(
         targetValue = contentColor,
         animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
     )
-    Box(
-        modifier = modifier
-            .size(40.dp)
-            .background(animatedContainerColor, CircleShape),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            modifier = Modifier.size(20.dp),
-            tint = animatedContentColor,
+    if (isGlass) {
+        // Opus 5.5 Round 3：30dp 圆角 8dp 晶块徽章；尊重调用方传入的语义色（如 SettingPage 彩色图标、error 色等）并自动匹配对比前景
+        val iconShape = RoundedCornerShape(8.dp)
+        val scheme = MaterialTheme.colorScheme
+        val isDefaultThemePair =
+            (containerColor == scheme.secondaryContainer && contentColor == scheme.onSecondaryContainer) ||
+                (containerColor == scheme.primaryContainer && contentColor == scheme.onPrimaryContainer) ||
+                (containerColor == scheme.tertiaryContainer && contentColor == scheme.onTertiaryContainer)
+        val badgeAccent = when {
+            containerColor == scheme.errorContainer ||
+                contentColor == scheme.error ||
+                contentColor == scheme.onErrorContainer -> scheme.error
+
+            contentColor != scheme.onSecondaryContainer &&
+                contentColor != scheme.onPrimaryContainer &&
+                contentColor != scheme.onTertiaryContainer &&
+                contentColor != scheme.onSurface &&
+                contentColor != scheme.onSurfaceVariant &&
+                contentColor != Color.Unspecified -> animatedContentColor
+
+            !isDefaultThemePair &&
+                containerColor != scheme.secondaryContainer &&
+                containerColor != scheme.primaryContainer &&
+                containerColor != scheme.tertiaryContainer &&
+                containerColor != scheme.surfaceBright &&
+                containerColor != scheme.surfaceContainer &&
+                containerColor != Color.Unspecified -> animatedContainerColor
+
+            containerColor == scheme.tertiaryContainer -> scheme.tertiary
+            else -> scheme.primary
+        }
+        val badgeLum = 0.299f * badgeAccent.red + 0.587f * badgeAccent.green + 0.114f * badgeAccent.blue
+        val iconTint = if (badgeLum > 0.62f) Color(0xFF1C1C1E) else Color.White
+        val badgeBrush = Brush.verticalGradient(
+            colors = listOf(
+                badgeAccent.copy(alpha = 0.88f),
+                badgeAccent,
+            )
         )
+        Box(
+            modifier = modifier
+                .size(30.dp)
+                .clip(iconShape)
+                .background(badgeBrush, iconShape)
+                .border(
+                    width = 0.5.dp,
+                    brush = Brush.verticalGradient(
+                        listOf(Color.White.copy(alpha = 0.48f), Color.Transparent)
+                    ),
+                    shape = iconShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(17.dp),
+                tint = iconTint,
+            )
+        }
+    } else {
+        Box(
+            modifier = modifier
+                .size(40.dp)
+                .background(animatedContainerColor, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+                tint = animatedContentColor,
+            )
+        }
     }
 }
 
@@ -246,29 +322,16 @@ private fun CardGroupFormItem(
         (LocalDisplaySettings.current.interfaceSurfaceOpacity / 100f).coerceIn(0f, 0.95f)
     val base = CustomColors.listItemColors.containerColor
     val containerColor = when {
-        isGlass -> base.copy(alpha = surfaceAlpha * 0.6f)
+        isGlass -> Color.Transparent
         materialMode == DisplayMaterialMode.FLAT -> base
         else -> base.copy(alpha = surfaceAlpha)
     }
-    val glassGradient = Brush.linearGradient(
-        0f to Color.White.copy(alpha = 0.30f),
-        0.4f to Color.White.copy(alpha = 0.10f),
-        1f to Color.Transparent,
-    )
 
     Surface(
-        modifier = item.modifier
-            .fillMaxWidth()
-            .then(
-                if (isGlass) {
-                    Modifier
-                        .background(color = containerColor, shape = shape)
-                        .background(brush = glassGradient, shape = shape)
-                } else Modifier
-            ),
-        shape = shape,
-        color = if (isGlass) Color.Transparent else containerColor,
-        border = if (materialMode.hasMaterialBorder) {
+        modifier = item.modifier.fillMaxWidth(),
+        shape = if (isGlass) RoundedCornerShape(0.dp) else shape,
+        color = containerColor,
+        border = if (!isGlass && materialMode.hasMaterialBorder) {
             BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f))
         } else null,
     ) {
@@ -312,18 +375,100 @@ private fun CardGroupListItem(
     count: Int,
     index: Int,
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val materialMode = LocalMaterialMode.current
+    if (materialMode.isGlass) {
+        // Opus 5.5 Round 3：紧凑原生 iOS 设置行高（单行 52dp / 双行 64dp，上下 11dp），浅色加白色微光阴影防花窗壁纸吃字
+        // 同步尊重用户显式设置的 globalTextColor 以及调用方传入的 item.colors
+        val dark = LocalDarkMode.current
+        val lightHalo = if (!dark) Shadow(color = Color.White.copy(alpha = 0.60f), offset = Offset(0f, 0.5f), blurRadius = 2.5f) else null
+        val explicitGlobalText = LocalDisplaySettings.current.globalTextColor?.toComposeColor()?.readableText(LocalDarkMode.current)
+        val defaultTitleColor = explicitGlobalText
+            ?: if (dark) Color.White.copy(alpha = 0.92f) else Color.Black.copy(alpha = 0.88f)
+        val defaultSubColor = explicitGlobalText?.copy(alpha = 0.74f)
+            ?: if (dark) Color(0xFFEBEBF5).copy(alpha = 0.68f) else Color(0xFF3C3C43).copy(alpha = 0.68f)
+        val titleColor = item.colors?.headlineColor?.takeIf { it != Color.Unspecified } ?: defaultTitleColor
+        val subColor = item.colors?.supportingTextColor?.takeIf { it != Color.Unspecified } ?: defaultSubColor
+        val overlineColor = item.colors?.overlineColor?.takeIf { it != Color.Unspecified } ?: subColor
+        val explicitTrailingColor = item.colors?.trailingIconColor?.takeIf { it != Color.Unspecified }
+        Row(
+            modifier = item.modifier
+                .fillMaxWidth()
+                .heightIn(min = if (item.supportingContent != null) 62.dp else 50.dp)
+                .then(
+                    if (item.onClick != null) {
+                        Modifier.clickable(
+                            interactionSource = interactionSource,
+                            indication = LocalIndication.current,
+                            onClick = item.onClick,
+                        )
+                    } else Modifier
+                )
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item.leadingContent?.invoke()
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                item.overlineContent?.let { overline ->
+                    CompositionLocalProvider(LocalContentColor provides overlineColor) {
+                        ProvideTextStyle(
+                            MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 11.sp,
+                                shadow = lightHalo,
+                            ),
+                            overline,
+                        )
+                    }
+                }
+                item.headlineContent?.let { headline ->
+                    CompositionLocalProvider(LocalContentColor provides titleColor) {
+                        ProvideTextStyle(
+                            MaterialTheme.typography.bodyLarge.copy(
+                                fontSize = 17.sp,
+                                lineHeight = 22.sp,
+                                fontWeight = FontWeight.Medium,
+                                shadow = lightHalo,
+                            ),
+                            headline,
+                        )
+                    }
+                }
+                item.supportingContent?.let { supporting ->
+                    CompositionLocalProvider(LocalContentColor provides subColor) {
+                        ProvideTextStyle(
+                            MaterialTheme.typography.bodySmall.copy(
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                                shadow = lightHalo,
+                            ),
+                            supporting,
+                        )
+                    }
+                }
+            }
+            if (explicitTrailingColor != null) {
+                CompositionLocalProvider(LocalContentColor provides explicitTrailingColor) {
+                    item.trailingContent?.invoke()
+                }
+            } else {
+                item.trailingContent?.invoke()
+            }
+        }
+        return
+    }
+
     val isFirst = index == 0
     val isLast = index == count - 1
 
-    val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
 
-    val materialMode = LocalMaterialMode.current
-    val isGlass = materialMode.isGlass
     val showBorder = materialMode.hasMaterialBorder
     val surfaceAlpha =
         (LocalDisplaySettings.current.interfaceSurfaceOpacity / 100f).coerceIn(0f, 0.95f)
-    val containerAlpha = if (isGlass) surfaceAlpha * 0.6f else surfaceAlpha
 
     val topCorner by animateDpAsState(
         targetValue = if (isPressed || count == 1 || isFirst) CardGroupCorner else CardGroupInnerCorner,
@@ -342,18 +487,8 @@ private fun CardGroupListItem(
     )
     val baseColors = item.colors ?: CustomColors.listItemColors
     val containerColor =
-        if (showBorder) baseColors.containerColor.copy(alpha = containerAlpha)
+        if (showBorder) baseColors.containerColor.copy(alpha = surfaceAlpha)
         else baseColors.containerColor
-    val glassGradient = Brush.linearGradient(
-        0f to Color.White.copy(alpha = 0.30f),
-        0.4f to Color.White.copy(alpha = 0.10f),
-        1f to Color.Transparent,
-    )
-    val glassBorder = Brush.linearGradient(
-        0f to Color.White.copy(alpha = 0.42f),
-        0.5f to MaterialTheme.colorScheme.onSurface.copy(alpha = 0.20f),
-        1f to Color.White.copy(alpha = 0.09f),
-    )
 
     ListItem(
         headlineContent = item.headlineContent ?: {},
@@ -361,22 +496,12 @@ private fun CardGroupListItem(
             .fillMaxWidth()
             .clip(dynamicShape)
             .then(
-                if (isGlass) {
-                    Modifier
-                        .background(color = containerColor, shape = dynamicShape)
-                        .background(brush = glassGradient, shape = dynamicShape)
-                } else Modifier
-            )
-            .then(
-                when {
-                    isGlass -> Modifier.border(BorderStroke(1.dp, glassBorder), dynamicShape)
-                    showBorder -> Modifier.border(
+                if (showBorder) {
+                    Modifier.border(
                         BorderStroke(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f)),
                         dynamicShape,
                     )
-
-                    else -> Modifier
-                }
+                } else Modifier
             )
             .then(
                 if (item.onClick != null) {
@@ -391,7 +516,7 @@ private fun CardGroupListItem(
         supportingContent = item.supportingContent,
         leadingContent = item.leadingContent,
         trailingContent = item.trailingContent,
-        colors = baseColors.copy(containerColor = if (isGlass) Color.Transparent else containerColor),
+        colors = baseColors.copy(containerColor = containerColor),
     )
 }
 
@@ -404,26 +529,83 @@ fun CardGroup(
     val scope = CardGroupScopeImpl()
     scope.content()
 
+    val isGlass = LocalMaterialMode.current.isGlass
+    val dark = LocalDarkMode.current
+    val displaySettings = LocalDisplaySettings.current
     Column(modifier = modifier) {
         if (title != null) {
-            CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
-                ProvideTextStyle(MaterialTheme.typography.titleSmallEmphasized) {
-                    Box(modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 8.dp)) {
-                        title()
+            if (isGlass) {
+                // Opus 5.5 Round 3：分组标题 13sp Semibold #3C3C43 α 0.75 + 浅色白色微光阴影，左边距对齐卡片文字
+                val explicitGlobalText = displaySettings.globalTextColor?.toComposeColor()?.readableText(LocalDarkMode.current)
+                val sectionTitleColor = explicitGlobalText?.copy(alpha = 0.80f) ?: if (dark) {
+                    Color(0xFFEBEBF5).copy(alpha = 0.75f)
+                } else {
+                    Color(0xFF3C3C43).copy(alpha = 0.75f)
+                }
+                val titleHalo = if (!dark) Shadow(color = Color.White.copy(alpha = 0.65f), offset = Offset(0f, 0.5f), blurRadius = 3f) else null
+                CompositionLocalProvider(LocalContentColor provides sectionTitleColor) {
+                    ProvideTextStyle(
+                        MaterialTheme.typography.labelMedium.copy(
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.3.sp,
+                            shadow = titleHalo,
+                        )
+                    ) {
+                        Box(modifier = Modifier.padding(start = 18.dp, top = 8.dp, bottom = 7.dp)) {
+                            title()
+                        }
+                    }
+                }
+            } else {
+                CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
+                    ProvideTextStyle(MaterialTheme.typography.titleSmallEmphasized) {
+                        Box(modifier = Modifier.padding(start = 6.dp, top = 8.dp, bottom = 8.dp)) {
+                            title()
+                        }
                     }
                 }
             }
         }
         val count = scope.items.size
-        scope.items.fastForEachIndexed { index, item ->
-            val formContent = item.formContent
-            if (formContent != null) {
-                CardGroupFormItem(item = item, formContent = formContent, count = count, index = index)
-            } else {
-                CardGroupListItem(item = item, count = count, index = index)
+        if (isGlass && count > 0) {
+            // 保持用户偏好的设置页高通透液态玻璃卡片，同时让深/浅色卡片都响应 interfaceSurfaceOpacity（默认 66% 精确映射到原始默认值）
+            val groupShape = RoundedCornerShape(24.dp)
+            val dividerColor = if (dark) Color.White.copy(alpha = 0.12f) else Color(0xFF3C3C43).copy(alpha = 0.18f)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pageCardGlass(groupShape),
+            ) {
+                scope.items.fastForEachIndexed { index, item ->
+                    val formContent = item.formContent
+                    if (formContent != null) {
+                        CardGroupFormItem(item = item, formContent = formContent, count = count, index = index)
+                    } else {
+                        CardGroupListItem(item = item, count = count, index = index)
+                    }
+                    if (index != count - 1) {
+                        // Opus 5.5 Round 3：0.5dp 分隔线左缩进 58dp 精准对齐文字起点
+                        val startIndent = if (item.leadingContent != null) 58.dp else 14.dp
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = startIndent, end = 14.dp),
+                            thickness = 0.5.dp,
+                            color = dividerColor,
+                        )
+                    }
+                }
             }
-            if (index != count - 1) {
-                Spacer(modifier = Modifier.height(CardGroupItemSpacing))
+        } else {
+            scope.items.fastForEachIndexed { index, item ->
+                val formContent = item.formContent
+                if (formContent != null) {
+                    CardGroupFormItem(item = item, formContent = formContent, count = count, index = index)
+                } else {
+                    CardGroupListItem(item = item, count = count, index = index)
+                }
+                if (index != count - 1) {
+                    Spacer(modifier = Modifier.height(CardGroupItemSpacing))
+                }
             }
         }
     }

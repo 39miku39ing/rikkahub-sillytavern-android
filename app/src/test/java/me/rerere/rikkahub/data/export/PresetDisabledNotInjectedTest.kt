@@ -1,5 +1,11 @@
 package me.rerere.rikkahub.data.export
 
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.Lorebook
+import me.rerere.rikkahub.data.model.PromptInjection
+import me.rerere.rikkahub.data.model.selectPrompts
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -33,11 +39,16 @@ class PresetDisabledNotInjectedTest {
 
     @Test
     fun `entry filtering also respects enabled`() {
-        assertTrue(
-            "世界书条目在进入匹配前也要按 enabled 过滤",
-            source.contains(".filter { it.enabled && effectiveLorebookIds.contains(it.id) }") ||
-                source.contains("it.enabled && effectiveModeInjectionIds.contains(it.id)"),
+        val books = listOf(Lorebook(enabled = false), Lorebook(enabled = true))
+        val modes = listOf(PromptInjection.ModeInjection(enabled = false), PromptInjection.ModeInjection(enabled = true))
+        val assistant = Assistant(
+            lorebookIds = books.map { it.id }.toSet(),
+            modeInjectionIds = modes.map { it.id }.toSet(),
         )
+        val result = Settings(lorebooks = books, modeInjections = modes)
+            .selectPrompts(assistant, emptySet(), emptySet())
+        assertEquals(listOf(books.last()), result.books)
+        assertEquals(listOf(modes.last()), result.modes)
     }
 
     @Test

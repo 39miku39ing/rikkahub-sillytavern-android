@@ -5,6 +5,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -55,6 +56,9 @@ import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.theme.LocalSceneTopActive
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.rikkahub.utils.plus
 import me.rerere.rikkahub.utils.toLocalDateTime
@@ -79,7 +83,7 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
         selectedIds = selectedIds?.filterTo(HashSet()) { it in existing }
     }
 
-    BackHandler(enabled = selectedIds != null) {
+    BackHandler(enabled = selectedIds != null && LocalSceneTopActive.current) {
         selectedIds = null
     }
 
@@ -88,8 +92,10 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
     }
 
     Scaffold(
+        containerColor = me.rerere.rikkahub.ui.theme.CustomColors.topBarColors.containerColor,
         topBar = {
             TopAppBar(
+                colors = me.rerere.rikkahub.ui.theme.CustomColors.topBarColors,
                 title = {
                     val selected = selectedIds
                     if (selected != null) {
@@ -147,7 +153,15 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
         }
     ) { contentPadding ->
         LazyColumn(
-            contentPadding = contentPadding + PaddingValues(16.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = contentPadding.calculateTopPadding()),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 8.dp,
+                bottom = contentPadding.calculateBottomPadding() + 16.dp,
+            ),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(conversations, key = { it.id }) { conversation ->
@@ -226,15 +240,18 @@ private fun HistorySelectionBar(
     onExit: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val glass = LocalMaterialMode.current.isGlass
+    val glassShape = RoundedCornerShape(24.dp)
     Surface(
         modifier = Modifier
             .navigationBarsPadding()
             .padding(horizontal = 8.dp)
             .padding(bottom = 8.dp)
-            .fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = MaterialTheme.shapes.largeIncreased,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+            .fillMaxWidth()
+            .conversationGlass(glassShape),
+        color = if (glass) Color.Transparent else MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = if (glass) glassShape else MaterialTheme.shapes.largeIncreased,
+        border = if (glass) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
     ) {
         Row(
             modifier = Modifier.padding(8.dp),
@@ -278,12 +295,19 @@ private fun ConversationItem(
     onClick: () -> Unit = {},
     onLongClick: () -> Unit = {},
 ) {
-    val shape = RoundedCornerShape(25)
+    val glass = LocalMaterialMode.current.isGlass
+    val shape = if (glass) RoundedCornerShape(24.dp) else RoundedCornerShape(25)
     Surface(
-        tonalElevation = 2.dp,
-        color = if (selected == true) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
+        tonalElevation = if (glass) 0.dp else 2.dp,
+        color = when {
+            glass && selected == true -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+            glass -> Color.Transparent
+            selected == true -> MaterialTheme.colorScheme.secondaryContainer
+            else -> MaterialTheme.colorScheme.surface
+        },
         shape = shape,
         modifier = modifier
+            .conversationGlass(shape)
             .clip(shape)
             .combinedClickable(
                 onClick = onClick,

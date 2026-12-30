@@ -42,6 +42,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -57,6 +58,9 @@ import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.ui.pages.history.conversationGlass
+import me.rerere.rikkahub.ui.theme.LocalMaterialMode
+import me.rerere.rikkahub.ui.theme.isGlass
 import me.rerere.rikkahub.utils.navigateToChatPage
 import me.rerere.rikkahub.utils.plus
 import me.rerere.rikkahub.utils.toLocalDateTime
@@ -137,6 +141,7 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .conversationGlass(RoundedCornerShape(50))
                     .focusRequester(focusRequester),
                 placeholder = { Text(stringResource(R.string.search_page_placeholder)) },
                 shape = RoundedCornerShape(50),
@@ -216,7 +221,9 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = stringResource(R.string.search_page_no_results),
+                                text = stringResource(
+                                    if (vm.searchFailed) R.string.message_search_failed else R.string.search_page_no_results
+                                ),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -237,6 +244,7 @@ fun SearchPage(vm: SearchVM = koinViewModel()) {
                                             navController,
                                             chatId = Uuid.parse(result.conversationId),
                                             nodeId = Uuid.parse(result.nodeId),
+                                            messageId = Uuid.parse(result.messageId),
                                         )
                                     }
                                 )
@@ -330,10 +338,13 @@ private fun SearchResultItem(
         result.updateAt.toLocalDateTime()
     }
 
+    val glass = LocalMaterialMode.current.isGlass
+    val glassShape = RoundedCornerShape(24.dp)
     Surface(
         onClick = onClick,
-        color = CustomColors.listItemColors.containerColor,
-        shape = MaterialTheme.shapes.large,
+        modifier = Modifier.conversationGlass(glassShape),
+        color = if (glass) Color.Transparent else CustomColors.listItemColors.containerColor,
+        shape = if (glass) glassShape else MaterialTheme.shapes.large,
     ) {
         Column(
             modifier = Modifier

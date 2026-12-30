@@ -15,6 +15,7 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.MagicWand01
+import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Setting07
 import me.rerere.hugeicons.stroke.Share03
 import me.rerere.hugeicons.stroke.Tools
@@ -79,13 +80,17 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,6 +101,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -103,6 +109,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -111,14 +118,11 @@ import me.rerere.ai.provider.ModelType
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.export.LorebookSerializer
 import me.rerere.rikkahub.data.export.ModeInjectionSerializer
-import me.rerere.rikkahub.data.export.SillyTavernRegexImporter
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.rikkahub.ui.hooks.rememberExporter
 import me.rerere.rikkahub.ui.hooks.rememberImporter
 import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.Lorebook
-import me.rerere.rikkahub.data.model.RegexGroup
-import me.rerere.rikkahub.data.model.RegexGroupSource
 import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.SelectiveLogic
 import me.rerere.rikkahub.ui.components.ai.ExtensionEmptyState
@@ -153,7 +157,8 @@ private enum class PromptTab(
     @param:StringRes private val labelRes: Int,
 ) : PagerTab {
     MODE_INJECTIONS(HugeIcons.MagicWand01, R.string.prompt_page_mode_injection_tab),
-    LOREBOOKS(HugeIcons.Book01, R.string.prompt_page_lorebook_tab);
+    LOREBOOKS(HugeIcons.Book01, R.string.prompt_page_lorebook_tab),
+    SEARCH(HugeIcons.Search01, R.string.prompt_search_tab);
 
     override val label: String
         @Composable get() = stringResource(labelRes)
@@ -243,6 +248,8 @@ fun PromptPage(vm: PromptVM = koinViewModel()) {
                         settings = settings,
                         onSettingsUpdate = { fn -> vm.updateSettings(fn) }
                     )
+
+                    PromptTab.SEARCH -> PromptSearchTab(settings, vm::saveSearchEdit)
                 }
             }
         }
@@ -258,15 +265,10 @@ private fun ModeInjectionTab(
     val lazyListState = rememberLazyListState()
     val toaster = LocalToaster.current
     val currentModeInjections by rememberUpdatedState(modeInjections)
+    var query by rememberSaveable { mutableStateOf("") }
+    val matches = remember(modeInjections, query) { modeInjections.searchModeInjections(query) }
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        // 用最新列表而非首次组合的快照，拖拽中列表变化不再越界
-        val current = currentModeInjections
-        if (from.index in current.indices && to.index in 0..current.size) {
-            val newList = current.toMutableList()
-            val item = newList.removeAt(from.index)
-            newList.add(to.index, item)
-            onUpdate(newList)
-        }
+        currentModeInjections.moveModeInjection(query, from.key, to.key)?.let(onUpdate)
     }
     val editState = useEditState<PromptInjection.ModeInjection> { edited ->
         val index = modeInjections.indexOfFirst { it.id == edited.id }
@@ -287,79 +289,116 @@ private fun ModeInjectionTab(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        if (modeInjections.isEmpty()) {
-            ExtensionEmptyState(
-                message = stringResource(R.string.prompt_page_mode_injection_empty),
-                description = stringResource(R.string.prompt_page_empty_hint),
-                icon = HugeIcons.MagicWand01,
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (modeInjections.isNotEmpty() || query.isNotEmpty()) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                label = { Text("搜索预设分组、标题或内容") },
+                singleLine = true,
+                shape = RoundedCornerShape(20.dp),
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = { query = "" }) {
+                            Icon(HugeIcons.Cancel01, contentDescription = "清空搜索")
+                        }
+                    }
+                },
             )
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .floatingToolbarVerticalNestedScroll(
-                        expanded = expanded,
-                        onExpand = { expanded = true },
-                        onCollapse = { expanded = false }
-                    ),
-                contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 128.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                state = lazyListState
-            ) {
-                items(modeInjections, key = { it.id }) { injection ->
-                    ReorderableItem(
-                        state = reorderableState,
-                        key = injection.id
-                    ) { isDragging ->
-                        ModeInjectionCard(
-                            injection = injection,
-                            modifier = Modifier
-                                .longPressDraggableHandle()
-                                .graphicsLayer {
-                                    if (isDragging) {
-                                        scaleX = 1.05f
-                                        scaleY = 1.05f
-                                    }
-                                },
-                            onEdit = { editState.open(injection) },
-                            onDelete = { onUpdate(modeInjections - injection) }
-                        )
+        }
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            if (matches.isEmpty() && query.isNotBlank()) {
+                Text("没有匹配的预设", modifier = Modifier.align(Alignment.Center))
+            } else if (modeInjections.isEmpty()) {
+                ExtensionEmptyState(
+                    message = stringResource(R.string.prompt_page_mode_injection_empty),
+                    description = stringResource(R.string.prompt_page_empty_hint),
+                    icon = HugeIcons.MagicWand01,
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .floatingToolbarVerticalNestedScroll(
+                            expanded = expanded,
+                            onExpand = { expanded = true },
+                            onCollapse = { expanded = false }
+                        ),
+                    contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 128.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    state = lazyListState
+                ) {
+                    items(matches, key = { it.id }) { injection ->
+                        if (query.isNotBlank()) {
+                            injection.presetGroup?.takeIf { it.isNotBlank() }?.let { group ->
+                                Text(
+                                    text = group,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        ReorderableItem(
+                            state = reorderableState,
+                            key = injection.id
+                        ) { isDragging ->
+                            ModeInjectionCard(
+                                injection = injection,
+                                modifier = Modifier
+                                    .longPressDraggableHandle(enabled = query.isBlank())
+                                    .graphicsLayer {
+                                        if (isDragging) {
+                                            scaleX = 1.05f
+                                            scaleY = 1.05f
+                                        }
+                                    },
+                                onEdit = { editState.open(injection) },
+                                onDelete = { onUpdate(currentModeInjections.filterNot { it.id == injection.id }) }
+                            )
+                        }
                     }
                 }
             }
-        }
 
-        HorizontalFloatingToolbar(
-            expanded = expanded,
-            colors = CustomColors.floatingToolbarColors,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .offset(y = -ScreenOffset),
-            leadingContent = {
-                IconButton(onClick = { importer.importFromFile() }) {
-                    Icon(HugeIcons.FileImport, null)
-                }
-                if (currentModeInjections.isNotEmpty()) {
-                    IconButton(onClick = { onUpdate(currentModeInjections.map { it.copy(enabled = true) }) }) {
-                        Icon(HugeIcons.CheckmarkCircle02, stringResource(R.string.prompt_page_enable_all))
+            HorizontalFloatingToolbar(
+                expanded = expanded,
+                colors = CustomColors.floatingToolbarColors,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .offset(y = -ScreenOffset),
+                leadingContent = {
+                    IconButton(onClick = { importer.importFromFile() }) {
+                        Icon(HugeIcons.FileImport, null)
                     }
-                    IconButton(onClick = { onUpdate(currentModeInjections.map { it.copy(enabled = false) }) }) {
-                        Icon(HugeIcons.CancelCircle, stringResource(R.string.prompt_page_disable_all))
+                    if (matches.isNotEmpty()) {
+                        IconButton(onClick = { onUpdate(currentModeInjections.setModesEnabled(matches, true)) }) {
+                            Icon(
+                                HugeIcons.CheckmarkCircle02,
+                                if (query.isBlank()) stringResource(R.string.prompt_page_enable_all) else "启用搜索结果",
+                            )
+                        }
+                        IconButton(onClick = { onUpdate(currentModeInjections.setModesEnabled(matches, false)) }) {
+                            Icon(
+                                HugeIcons.CancelCircle,
+                                if (query.isBlank()) stringResource(R.string.prompt_page_disable_all) else "停用搜索结果",
+                            )
+                        }
                     }
-                }
-            },
-        ) {
-            Button(onClick = { editState.open(PromptInjection.ModeInjection()) }) {
-                Row(
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(HugeIcons.Add01, null)
-                    AnimatedVisibility(expanded) {
-                        Row {
-                            Spacer(modifier = Modifier.size(8.dp))
-                            Text(stringResource(R.string.prompt_page_add_mode_injection))
+                },
+            ) {
+                Button(onClick = { editState.open(PromptInjection.ModeInjection()) }) {
+                    Row(
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(HugeIcons.Add01, null)
+                        AnimatedVisibility(expanded) {
+                            Row {
+                                Spacer(modifier = Modifier.size(8.dp))
+                                Text(stringResource(R.string.prompt_page_add_mode_injection))
+                            }
                         }
                     }
                 }
@@ -392,10 +431,10 @@ private fun ModeInjectionCard(
 
     Card(
         onClick = onEdit,
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().extensionCardGlass(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
-            containerColor = CustomColors.listItemColors.containerColor
+            containerColor = CustomColors.listItemColors.containerColor.extensionCardFill()
         )
     ) {
         Row(
@@ -486,10 +525,11 @@ private fun ModeInjectionCard(
 }
 
 @Composable
-private fun ModeInjectionEditSheet(
+internal fun ModeInjectionEditSheet(
     injection: PromptInjection.ModeInjection,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
+    initialContentMatch: IntRange? = null,
     onEdit: (PromptInjection.ModeInjection) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -586,10 +626,10 @@ private fun ModeInjectionEditSheet(
                     }
                 }
 
-                OutlinedTextField(
+                PromptContentField(
                     value = injection.content,
                     onValueChange = { onEdit(injection.copy(content = it)) },
-                    label = { Text(stringResource(R.string.prompt_page_injection_content)) },
+                    initialMatch = initialContentMatch,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(200.dp),
@@ -735,35 +775,11 @@ private fun LorebookTab(
                         ?.bufferedReader()?.use { it.readText() }
                         ?: error(importFailedMsg)
                     val fileName = LorebookSerializer.getUriFileName(context, uri)?.removeSuffix(".json")
-                    val book = LorebookSerializer.importFromJson(json, fileName)
-                    // 酒馆预设把脚本挂在 extensions.regex_scripts，导入时按预设名收进一个分组
-                    val regexes = SillyTavernRegexImporter.parseFromPreset(json)
-                    val groupName = fileName?.takeIf { it.isNotBlank() } ?: book.name
-                    book to (groupName to regexes)
+                    LorebookSerializer.importWithPresetRegexes(json, fileName, presetFolderName)
                 }
             }
-            result.onSuccess { (book, groupAndRegexes) ->
-                onUpdate(currentLorebooks + book)
-                val (rawName, regexes) = groupAndRegexes
-                if (regexes.isNotEmpty()) {
-                    val name = rawName.ifBlank { presetFolderName }
-                    // 同名预设视为「同一个文件夹」：重新导入即刷新该文件夹里的脚本，不再堆叠重复分组
-                    val existing = settings.regexGroups.firstOrNull {
-                        it.source == RegexGroupSource.PRESET && it.name == name
-                    }
-                    val groups = if (existing != null) {
-                        settings.regexGroups.map { if (it.id == existing.id) it.copy(regexes = regexes) else it }
-                    } else {
-                        // 导入的预设默认总开关关闭，确认后再开
-                        settings.regexGroups + RegexGroup(
-                            name = name,
-                            source = RegexGroupSource.PRESET,
-                            enabled = false,
-                            regexes = regexes,
-                        )
-                    }
-                    onSettingsUpdate { it.copy(regexGroups = groups) }
-                }
+            result.onSuccess { imported ->
+                onSettingsUpdate(imported::applyTo)
                 toaster.show(importSuccessMsg)
             }.onFailure { error ->
                 toaster.show(importFailedMsg.format(error.message))
@@ -1236,10 +1252,10 @@ private fun LorebookCard(
 
     Card(
         onClick = onEdit,
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().extensionCardGlass(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
-            containerColor = CustomColors.listItemColors.containerColor
+            containerColor = CustomColors.listItemColors.containerColor.extensionCardFill()
         )
     ) {
         Row(
@@ -1340,8 +1356,89 @@ private fun LorebookCard(
     }
 }
 
+internal fun mergeLorebookGroupEdits(
+    entries: List<PromptInjection.RegexInjection>,
+    selected: List<PromptInjection.RegexInjection>,
+    edited: PromptInjection.RegexInjection,
+): List<PromptInjection.RegexInjection> {
+    val original = selected.firstOrNull() ?: return entries
+    if (original == edited) return entries
+    val ids = selected.mapTo(hashSetOf()) { it.id }
+    return entries.map { entry ->
+        if (entry.id !in ids) return@map entry
+        // Compare against the opening template, preserving each entry's other values.
+        fun <T> merge(field: (PromptInjection.RegexInjection) -> T): T =
+            if (field(original) == field(edited)) field(entry) else field(edited)
+
+        entry.copy(
+            group = merge { it.group },
+            enabled = merge { it.enabled },
+            priority = merge { it.priority },
+            position = merge { it.position },
+            injectDepth = merge { it.injectDepth },
+            useGroupScoring = merge { it.useGroupScoring },
+            automationId = merge { it.automationId },
+            displayIndex = merge { it.displayIndex },
+            displayPosition = merge { it.displayPosition },
+            triggers = merge { it.triggers },
+            ignoreBudget = merge { it.ignoreBudget },
+            matchCharacterDescription = merge { it.matchCharacterDescription },
+            matchCharacterPersonality = merge { it.matchCharacterPersonality },
+            matchCharacterDepthPrompt = merge { it.matchCharacterDepthPrompt },
+            matchScenario = merge { it.matchScenario },
+            matchCreatorNotes = merge { it.matchCreatorNotes },
+            matchPersonaDescription = merge { it.matchPersonaDescription },
+            useProbability = merge { it.useProbability },
+            probability = merge { it.probability },
+            sticky = merge { it.sticky },
+            cooldown = merge { it.cooldown },
+            role = merge { it.role },
+            content = merge { it.content },
+            groupWeight = merge { it.groupWeight },
+            groupOverride = merge { it.groupOverride },
+            constantActive = merge { it.constantActive },
+            scanDepth = merge { it.scanDepth },
+            useRegex = merge { it.useRegex },
+            caseSensitive = merge { it.caseSensitive },
+            matchWholeWords = merge { it.matchWholeWords },
+            selective = merge { it.selective },
+            selectiveLogic = merge { it.selectiveLogic },
+            delay = merge { it.delay },
+            excludeRecursion = merge { it.excludeRecursion },
+            preventRecursion = merge { it.preventRecursion },
+            delayUntilRecursion = merge { it.delayUntilRecursion },
+            outletName = merge { it.outletName },
+            vectorized = merge { it.vectorized },
+        )
+    }
+}
+
+private fun Pair<Int, String>?.activeFor(current: String): String? =
+    this?.takeIf { it.first == current.hashCode() }?.second
+
+internal fun mergeLorebookInlineDrafts(
+    book: Lorebook,
+    inlineDrafts: Map<kotlin.uuid.Uuid, Pair<Int, String>>,
+    nameDrafts: Map<kotlin.uuid.Uuid, Pair<Int, String>>,
+): Lorebook {
+    if (inlineDrafts.isEmpty() && nameDrafts.isEmpty()) return book
+    var changed = false
+    val entries = book.entries.map { entry ->
+        val content = inlineDrafts[entry.id].activeFor(entry.content) ?: entry.content
+        val name = nameDrafts[entry.id].activeFor(entry.name) ?: entry.name
+        if (content == entry.content && name == entry.name) return@map entry
+        changed = true
+        entry.copy(content = content, name = name)
+    }
+    return if (changed) book.copy(entries = entries) else book
+}
+
+private enum class EntryOrder(val label: String) {
+    ORIGINAL("原顺序"), NAME("名称 ↑"), PRIORITY("优先级 ↓")
+}
+
 @Composable
-private fun LorebookEditSheet(
+internal fun LorebookEditSheet(
     book: Lorebook,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
@@ -1349,6 +1446,74 @@ private fun LorebookEditSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
+    var query by rememberSaveable { mutableStateOf("") }
+    var order by rememberSaveable { mutableStateOf(EntryOrder.ORIGINAL) }
+    var expandedGroups by rememberSaveable { mutableStateOf(listOf<String>()) }
+    // 名称和正文分别按条目保存原值哈希和草稿，滚出视口后仍能一起提交。
+    val draftSaver = remember {
+        Saver<SnapshotStateMap<kotlin.uuid.Uuid, Pair<Int, String>>, ArrayList<String>>(
+            save = { map ->
+                val out = ArrayList<String>(map.size * 3)
+                var chars = 0
+                for ((id, pair) in map) {
+                    val draft = pair.second
+                    if (chars + draft.length > 32_768) continue
+                    out.add(id.toString())
+                    out.add(pair.first.toString())
+                    out.add(draft)
+                    chars += draft.length
+                }
+                out
+            },
+            restore = { saved ->
+                mutableStateMapOf<kotlin.uuid.Uuid, Pair<Int, String>>().apply {
+                    var i = 0
+                    while (i + 2 < saved.size) {
+                        val id = kotlin.uuid.Uuid.parseOrNull(saved[i])
+                        val hash = saved[i + 1].toIntOrNull()
+                        if (id != null && hash != null) {
+                            put(id, hash to saved[i + 2])
+                        }
+                        i += 3
+                    }
+                }
+            },
+        )
+    }
+    val inlineDrafts = rememberSaveable(book.id, saver = draftSaver) { mutableStateMapOf() }
+    val nameDrafts = rememberSaveable(book.id, saver = draftSaver) { mutableStateMapOf() }
+    val groups = remember(book.entries) {
+        book.entries.groupBy { it.group.ifBlank { "" } }
+    }
+    val search = query.trim()
+    var collapsedResults by remember(search) { mutableStateOf(emptySet<String>()) }
+    var matches by remember(book.entries, search) {
+        mutableStateOf<Set<kotlin.uuid.Uuid>?>(if (search.isEmpty()) null else emptySet())
+    }
+    LaunchedEffect(book.entries, search) {
+        matches = if (search.isEmpty()) null else withContext(Dispatchers.Default) {
+            book.entries.filter { entry ->
+                ensureActive()
+                entry.name.contains(search, ignoreCase = true) ||
+                    entry.group.contains(search, ignoreCase = true) ||
+                    entry.keywords.any { it.contains(search, ignoreCase = true) } ||
+                    entry.secondaryKeys.any { it.contains(search, ignoreCase = true) } ||
+                    entry.content.contains(search, ignoreCase = true)
+            }.mapTo(mutableSetOf()) { it.id }
+        }
+    }
+    val sections = remember(groups, matches, order) {
+        val ids = matches
+        groups.mapNotNull { (name, entries) ->
+            val filtered = if (ids == null) entries else entries.filter { it.id in ids }
+            if (filtered.isEmpty()) return@mapNotNull null
+            name to when (order) {
+                EntryOrder.ORIGINAL -> filtered
+                EntryOrder.NAME -> filtered.sortedBy { it.name }
+                EntryOrder.PRIORITY -> filtered.sortedByDescending { it.priority }
+            }
+        }.sortedBy { it.first.isEmpty() }
+    }
     val entryEditState = useEditState<PromptInjection.RegexInjection> { edited ->
         val index = book.entries.indexOfFirst { it.id == edited.id }
         if (index >= 0) {
@@ -1357,38 +1522,8 @@ private fun LorebookEditSheet(
             onEdit(book.copy(entries = book.entries + edited))
         }
     }
-    val groupEditState = useEditState<Pair<String, List<PromptInjection.RegexInjection>>> { pair ->
-        val (newGroupName, updatedEntries) = pair
-        val oldGroupName = book.entries.firstOrNull { it.id == updatedEntries.firstOrNull()?.id }?.group ?: return@useEditState
-        val newEntries = book.entries.map { entry ->
-            if (entry.group == oldGroupName) {
-                val base = updatedEntries.first()
-                entry.copy(
-                    name = base.name,
-                    enabled = base.enabled,
-                    priority = base.priority,
-                    position = base.position,
-                    content = base.content,
-                    injectDepth = base.injectDepth,
-                    role = base.role,
-                    keywords = base.keywords,
-                    secondaryKeys = base.secondaryKeys,
-                    useRegex = base.useRegex,
-                    caseSensitive = base.caseSensitive,
-                    scanDepth = base.scanDepth,
-                    constantActive = base.constantActive,
-                    selective = base.selective,
-                    selectiveLogic = base.selectiveLogic,
-                    probability = base.probability,
-                    sticky = base.sticky,
-                    cooldown = base.cooldown,
-                    group = newGroupName,
-                    groupWeight = base.groupWeight,
-                    groupOverride = base.groupOverride,
-                )
-            } else entry
-        }
-        onEdit(book.copy(entries = newEntries))
+    var groupEditState by remember {
+        mutableStateOf<List<PromptInjection.RegexInjection>?>(null)
     }
 
     ModalBottomSheet(
@@ -1419,140 +1554,179 @@ private fun LorebookEditSheet(
                 modifier = Modifier.align(Alignment.CenterHorizontally)
             )
 
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth().testTag("lorebook-detail"),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedTextField(
-                    value = book.name,
-                    onValueChange = { onEdit(book.copy(name = it)) },
-                    label = { Text(stringResource(R.string.prompt_page_name)) },
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                OutlinedTextField(
-                    value = book.description,
-                    onValueChange = { onEdit(book.copy(description = it)) },
-                    label = { Text(stringResource(R.string.prompt_page_description)) },
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                FormItem(
-                    label = { Text(stringResource(R.string.prompt_page_enabled)) },
-                    tail = {
-                        Switch(
-                            checked = book.enabled,
-                            onCheckedChange = { onEdit(book.copy(enabled = it)) }
+                item(key = "metadata") {
+                    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        OutlinedTextField(
+                            value = book.name,
+                            onValueChange = { onEdit(book.copy(name = it)) },
+                            label = { Text(stringResource(R.string.prompt_page_name)) },
+                            modifier = Modifier.fillMaxWidth()
                         )
-                    }
-                )
 
-                // 条目列表（按分组）
-                val groupedEntries = book.entries.groupBy { it.group }
-                val namedGroups = groupedEntries.filterKeys { it.isNotBlank() }
-                val ungroupedEntries = groupedEntries[""] ?: emptyList()
+                        OutlinedTextField(
+                            value = book.description,
+                            onValueChange = { onEdit(book.copy(description = it)) },
+                            label = { Text(stringResource(R.string.prompt_page_description)) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        stringResource(R.string.prompt_page_entries_format, book.entries.size),
-                        style = MaterialTheme.typography.titleSmall,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (book.entries.isNotEmpty()) {
-                        IconButton(
-                            onClick = { onEdit(book.copy(entries = book.entries.map { it.copy(enabled = true) })) },
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(
-                                HugeIcons.CheckmarkCircle02,
-                                stringResource(R.string.prompt_page_enable_all_entries),
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                        IconButton(
-                            onClick = { onEdit(book.copy(entries = book.entries.map { it.copy(enabled = false) })) },
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(
-                                HugeIcons.CancelCircle,
-                                stringResource(R.string.prompt_page_disable_all_entries),
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
-                    FilledTonalIconButton(onClick = {
-                        entryEditState.open(PromptInjection.RegexInjection())
-                    }) {
-                        Icon(HugeIcons.Add01, stringResource(R.string.prompt_page_add_entry))
-                    }
-                }
-
-                // 有分组的组
-                namedGroups.toList().forEachIndexed { idx, (groupName, groupEntries) ->
-                    LorebookGroupSection(
-                        groupName = groupName,
-                        groupIndex = idx,
-                        entries = groupEntries,
-                        onGroupSettings = {
-                            groupEditState.open(Pair(groupName, groupEntries))
-                        },
-                        onEditEntry = { entryEditState.open(it) },
-                        onDeleteEntry = {
-                            onEdit(book.copy(entries = book.entries - it))
-                        },
-                        onUpdateEntry = { edited ->
-                            val idx = book.entries.indexOfFirst { it.id == edited.id }
-                            if (idx >= 0) {
-                                onEdit(book.copy(entries = book.entries.toMutableList().apply { set(idx, edited) }))
+                        FormItem(
+                            label = { Text(stringResource(R.string.prompt_page_enabled)) },
+                            tail = {
+                                Switch(
+                                    checked = book.enabled,
+                                    onCheckedChange = { onEdit(book.copy(enabled = it)) }
+                                )
                             }
-                        },
-                        onAddEntry = {
-                            entryEditState.open(PromptInjection.RegexInjection(group = groupName))
-                        },
-                    )
-                }
-
-                // 无分组的条目
-                if (ungroupedEntries.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = stringResource(R.string.prompt_page_no_group),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                         )
-                        ungroupedEntries.forEach { entry ->
-                            RegexInjectionEntryCard(
-                                entry = entry,
-                                onEdit = { entryEditState.open(entry) },
-                                onDelete = {
-                                    onEdit(book.copy(entries = book.entries - entry))
-                                },
-                                onUpdate = { edited ->
-                                    val idx = book.entries.indexOfFirst { it.id == edited.id }
-                                    if (idx >= 0) {
-                                        onEdit(book.copy(entries = book.entries.toMutableList().apply { set(idx, edited) }))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                stringResource(R.string.prompt_page_entries_format, book.entries.size),
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (book.entries.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { onEdit(book.copy(entries = book.entries.map { it.copy(enabled = true) })) },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        HugeIcons.CheckmarkCircle02,
+                                        stringResource(R.string.prompt_page_enable_all_entries),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onEdit(book.copy(entries = book.entries.map { it.copy(enabled = false) })) },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        HugeIcons.CancelCircle,
+                                        stringResource(R.string.prompt_page_disable_all_entries),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                            FilledTonalIconButton(onClick = {
+                                entryEditState.open(PromptInjection.RegexInjection())
+                            }) {
+                                Icon(HugeIcons.Add01, stringResource(R.string.prompt_page_add_entry))
+                            }
+                        }
+                    }
+                }
+                item(key = "filter") {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            label = { Text("搜索条目") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Select(
+                            options = EntryOrder.entries,
+                            selectedOption = order,
+                            onOptionSelected = { order = it },
+                            optionToString = { it.label },
+                            modifier = Modifier.width(132.dp),
+                        )
+                    }
+                }
+                sections.forEachIndexed { index, (name, entries) ->
+                    val expanded = when {
+                        name.isEmpty() -> true
+                        search.isNotEmpty() && matches != null -> name !in collapsedResults
+                        else -> name in expandedGroups
+                    }
+                    item(key = "group:$name", contentType = "header") {
+                        if (name.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.prompt_page_no_group),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                            )
+                        } else {
+                            LorebookGroupHeader(
+                                groupName = name,
+                                groupIndex = index,
+                                entries = entries,
+                                expanded = expanded,
+                                onToggle = {
+                                    if (search.isNotEmpty()) {
+                                        collapsedResults = if (expanded) collapsedResults + name else collapsedResults - name
+                                    } else {
+                                        expandedGroups = if (expanded) expandedGroups - name else expandedGroups + name
                                     }
                                 },
+                                onGroupSettings = { groupEditState = entries },
+                                onAddEntry = { entryEditState.open(PromptInjection.RegexInjection(group = name)) },
                             )
+                        }
+                    }
+                    if (expanded) {
+                        items(entries, key = { "entry:${it.id}" }, contentType = { "entry" }) { entry ->
+                            Box(Modifier.padding(start = if (name.isEmpty()) 0.dp else 8.dp)) {
+                                RegexInjectionEntryCard(
+                                    entry = entry,
+                                    nameDraft = nameDrafts[entry.id].activeFor(entry.name),
+                                    onNameDraftChange = { name ->
+                                        if (name == null) nameDrafts.remove(entry.id)
+                                        else nameDrafts[entry.id] = entry.name.hashCode() to name
+                                    },
+                                    inlineDraft = inlineDrafts[entry.id].activeFor(entry.content),
+                                    onStartInlineDraft = {
+                                        inlineDrafts[entry.id] = entry.content.hashCode() to entry.content
+                                    },
+                                    onChangeInlineDraft = { next ->
+                                        inlineDrafts[entry.id] = entry.content.hashCode() to next
+                                    },
+                                    onClearInlineDraft = {
+                                        inlineDrafts.remove(entry.id)
+                                    },
+                                    onEdit = { entryEditState.open(entry) },
+                                    onDelete = {
+                                        inlineDrafts.remove(entry.id)
+                                        nameDrafts.remove(entry.id)
+                                        onEdit(book.copy(entries = book.entries - entry))
+                                    },
+                                    onUpdate = { edited ->
+                                        if (edited.content != entry.content) {
+                                            inlineDrafts.remove(entry.id)
+                                        }
+                                        val idx = book.entries.indexOfFirst { it.id == edited.id }
+                                        if (idx >= 0) {
+                                            onEdit(book.copy(entries = book.entries.toMutableList().apply { set(idx, edited) }))
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
                 }
 
-                // 没有条目时提示
-                if (book.entries.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.prompt_page_no_entries),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 16.dp),
-                    )
+                if (sections.isEmpty()) {
+                    item(key = "empty") {
+                        Text(
+                            text = stringResource(R.string.prompt_page_no_entries),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 16.dp),
+                        )
+                    }
                 }
             }
 
@@ -1563,7 +1737,11 @@ private fun LorebookEditSheet(
                 TextButton(onClick = onDismiss) {
                     Text(stringResource(R.string.prompt_page_cancel))
                 }
-                Button(onClick = onConfirm) {
+                Button(onClick = {
+                    val merged = mergeLorebookInlineDrafts(book, inlineDrafts, nameDrafts)
+                    if (merged !== book) onEdit(merged)
+                    onConfirm()
+                }) {
                     Text(stringResource(R.string.prompt_page_confirm))
                 }
             }
@@ -1580,77 +1758,39 @@ private fun LorebookEditSheet(
             )
         }
     }
-    if (groupEditState.isEditing) {
-        groupEditState.currentState?.let { (groupName, entries) ->
-            GroupSettingsDialog(
-                groupName = groupName,
-                entries = entries,
-                onDismiss = { groupEditState.dismiss() },
-                onConfirm = { newGroupName, template ->
-                    groupEditState.currentState = Pair(newGroupName, entries.map { it.copy(
-                        name = template.name,
-                        enabled = template.enabled,
-                        priority = template.priority,
-                        position = template.position,
-                        content = template.content,
-                        injectDepth = template.injectDepth,
-                        role = template.role,
-                        useRegex = template.useRegex,
-                        caseSensitive = template.caseSensitive,
-                        scanDepth = template.scanDepth,
-                        constantActive = template.constantActive,
-                        selective = template.selective,
-                        selectiveLogic = template.selectiveLogic,
-                        probability = template.probability,
-                        sticky = template.sticky,
-                        cooldown = template.cooldown,
-                        delay = template.delay,
-                        groupWeight = template.groupWeight,
-                        groupOverride = template.groupOverride,
-                        matchWholeWords = template.matchWholeWords,
-                        excludeRecursion = template.excludeRecursion,
-                        preventRecursion = template.preventRecursion,
-                        delayUntilRecursion = template.delayUntilRecursion,
-                        useProbability = template.useProbability,
-                        inclusionGroup = template.inclusionGroup,
-                        useGroupScoring = template.useGroupScoring,
-                        groupPriority = template.groupPriority,
-                        automationId = template.automationId,
-                        displayIndex = template.displayIndex,
-                        displayPosition = template.displayPosition,
-                        triggers = template.triggers,
-                        matchPersonaDescription = template.matchPersonaDescription,
-                        matchCharacterDescription = template.matchCharacterDescription,
-                        matchCharacterPersonality = template.matchCharacterPersonality,
-                        matchCharacterDepthPrompt = template.matchCharacterDepthPrompt,
-                        matchScenario = template.matchScenario,
-                        matchCreatorNotes = template.matchCreatorNotes,
-                        ignoreBudget = template.ignoreBudget,
-                    ) })
-                    groupEditState.confirm()
-                },
-            )
-        }
+    groupEditState?.let { selected ->
+        GroupSettingsDialog(
+            groupName = selected.first().group,
+            entries = selected,
+            onDismiss = { groupEditState = null },
+            onConfirm = { newGroupName, template ->
+                val updated = mergeLorebookGroupEdits(book.entries, selected, template.copy(group = newGroupName))
+                onEdit(book.copy(entries = updated))
+                groupEditState = null
+            },
+        )
     }
 }
 
 @Composable
 private fun RegexInjectionEntryCard(
     entry: PromptInjection.RegexInjection,
+    nameDraft: String?,
+    onNameDraftChange: (String?) -> Unit,
+    inlineDraft: String? = null,
+    onStartInlineDraft: () -> Unit = {},
+    onChangeInlineDraft: (String) -> Unit = {},
+    onClearInlineDraft: () -> Unit = {},
     shape: Shape = RoundedCornerShape(20.dp),
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onUpdate: (PromptInjection.RegexInjection) -> Unit = {},
 ) {
-    var editingName by remember { mutableStateOf(false) }
-    var editNameValue by remember { mutableStateOf(entry.name) }
-    var newKeyword by remember { mutableStateOf("") }
-
     Card(
         modifier = if (!entry.enabled) Modifier.fillMaxWidth().alpha(0.5f) else Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.elevatedCardColors(
-            containerColor = CustomColors.listItemColors.containerColor
+            containerColor = CustomColors.listItemColors.containerColor.extensionCardFill(0.22f)
         ),
     ) {
         Row(modifier = Modifier.fillMaxWidth()) {
@@ -1673,22 +1813,26 @@ private fun RegexInjectionEntryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // 条目名称（可点击编辑）
-                if (editingName) {
+                if (nameDraft != null) {
                     OutlinedTextField(
-                        value = editNameValue,
-                        onValueChange = { editNameValue = it },
+                        value = nameDraft,
+                        onValueChange = onNameDraftChange,
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                         textStyle = MaterialTheme.typography.bodyMedium,
                     )
                     IconButton(
                         onClick = {
-                            onUpdate(entry.copy(name = editNameValue))
-                            editingName = false
+                            onUpdate(entry.copy(name = nameDraft))
+                            onNameDraftChange(null)
                         },
                         modifier = Modifier.size(28.dp)
                     ) {
-                        Icon(HugeIcons.Add01, null, modifier = Modifier.size(16.dp))
+                        Icon(
+                            HugeIcons.Add01,
+                            stringResource(R.string.prompt_page_confirm),
+                            modifier = Modifier.size(16.dp),
+                        )
                     }
                 } else {
                     Text(
@@ -1696,7 +1840,7 @@ private fun RegexInjectionEntryCard(
                         style = MaterialTheme.typography.bodyMedium,
                         modifier = Modifier
                             .weight(1f)
-                            .clickable { editingName = true; editNameValue = entry.name },
+                            .clickable { onNameDraftChange(entry.name) },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1761,14 +1905,14 @@ private fun RegexInjectionEntryCard(
                 }
             }
 
-            // 注入内容预览（可展开编辑）
-            var contentExpanded by remember { mutableStateOf(false) }
-            var editContent by remember(entry.content) { mutableStateOf(entry.content) }
+            // 注入内容预览（可展开编辑）：草稿由外层 Sheet 持有，滚动与重建均不丢失；外部改 content 后自动失效收起。
+            val contentExpanded = inlineDraft != null
+            val editContent = inlineDraft ?: ""
             Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
                 if (contentExpanded) {
                     OutlinedTextField(
                         value = editContent,
-                        onValueChange = { editContent = it },
+                        onValueChange = onChangeInlineDraft,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 80.dp, max = 200.dp),
@@ -1784,10 +1928,7 @@ private fun RegexInjectionEntryCard(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         TextButton(
-                            onClick = {
-                                contentExpanded = false
-                                editContent = entry.content
-                            },
+                            onClick = onClearInlineDraft,
                             contentPadding = PaddingValues(horizontal = 8.dp),
                         ) {
                             Text(stringResource(R.string.prompt_page_cancel), style = MaterialTheme.typography.labelSmall)
@@ -1796,7 +1937,7 @@ private fun RegexInjectionEntryCard(
                         TextButton(
                             onClick = {
                                 onUpdate(entry.copy(content = editContent))
-                                contentExpanded = false
+                                onClearInlineDraft()
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp),
                         ) {
@@ -1805,14 +1946,16 @@ private fun RegexInjectionEntryCard(
                     }
                 } else if (entry.content.isNotBlank()) {
                     Surface(
-                        onClick = { contentExpanded = true; editContent = entry.content },
+                        onClick = onStartInlineDraft,
                         shape = RoundedCornerShape(4.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = entry.content.lines().take(3).joinToString("\n")
-                                .let { if (it.length < entry.content.length) "$it…" else it },
+                            text = remember(entry.content) {
+                                entry.content.take(512).lineSequence().take(3).joinToString("\n")
+                                    .let { if (it.length < entry.content.length) "$it…" else it }
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 3,
@@ -1822,7 +1965,7 @@ private fun RegexInjectionEntryCard(
                     }
                 } else {
                     Surface(
-                        onClick = { contentExpanded = true },
+                        onClick = onStartInlineDraft,
                         shape = RoundedCornerShape(4.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f),
                         modifier = Modifier.fillMaxWidth(),
@@ -1843,17 +1986,15 @@ private fun RegexInjectionEntryCard(
 }
 
 @Composable
-private fun LorebookGroupSection(
+private fun LorebookGroupHeader(
     groupName: String,
     entries: List<PromptInjection.RegexInjection>,
     onGroupSettings: () -> Unit,
-    onEditEntry: (PromptInjection.RegexInjection) -> Unit,
-    onDeleteEntry: (PromptInjection.RegexInjection) -> Unit,
-    onUpdateEntry: (PromptInjection.RegexInjection) -> Unit,
+    expanded: Boolean,
+    onToggle: () -> Unit,
     onAddEntry: () -> Unit,
     groupIndex: Int = 0,
 ) {
-    var expanded by rememberSaveable(groupName) { mutableStateOf(false) }
     val rotationAngle by animateFloatAsState(
         targetValue = if (expanded) 90f else 0f,
         animationSpec = tween(200),
@@ -1875,11 +2016,11 @@ private fun LorebookGroupSection(
         // 组头
         Card(
             colors = CardDefaults.cardColors(
-                containerColor = CustomColors.listItemColors.containerColor,
+                containerColor = CustomColors.listItemColors.containerColor.extensionCardFill(0.22f),
             ),
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { expanded = !expanded },
+                .clickable(onClick = onToggle),
         ) {
             Row(
                 modifier = Modifier
@@ -1929,22 +2070,6 @@ private fun LorebookGroupSection(
             }
         }
 
-        // 组内条目：LazyColumn item 内不做高度动画（会跳），展开收起直接切换
-        if (expanded) {
-            Column(
-                modifier = Modifier.padding(start = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                entries.forEach { entry ->
-                    RegexInjectionEntryCard(
-                        entry = entry,
-                        onEdit = { onEditEntry(entry) },
-                        onDelete = { onDeleteEntry(entry) },
-                        onUpdate = { edited -> onUpdateEntry(edited) },
-                    )
-                }
-            }
-        }
     }
 }
 
@@ -2291,10 +2416,11 @@ private fun GroupSettingsDialog(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun RegexInjectionEditDialog(
+internal fun RegexInjectionEditDialog(
     entry: PromptInjection.RegexInjection,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
+    initialMatch: PromptMatch? = null,
     onEdit: (PromptInjection.RegexInjection) -> Unit
 ) {
     var newKeyword by remember { mutableStateOf("") }
@@ -2354,7 +2480,11 @@ private fun RegexInjectionEditDialog(
                 )
 
                 // 关键词
-                Text(stringResource(R.string.prompt_page_keywords_label), style = MaterialTheme.typography.titleSmall)
+                Text(
+                    stringResource(R.string.prompt_page_keywords_label),
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.revealPromptField(initialMatch?.field == PromptField.KEYWORD),
+                )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -2473,7 +2603,11 @@ private fun RegexInjectionEditDialog(
 
                 // 次级关键词
                 var newSecKey by remember { mutableStateOf("") }
-                Text(stringResource(R.string.prompt_page_secondary_keys_label), style = MaterialTheme.typography.titleSmall)
+                Text(
+                    stringResource(R.string.prompt_page_secondary_keys_label),
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.revealPromptField(initialMatch?.field == PromptField.SECONDARY_KEY),
+                )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -2572,7 +2706,7 @@ private fun RegexInjectionEditDialog(
                     value = entry.group,
                     onValueChange = { onEdit(entry.copy(group = it)) },
                     label = { Text(stringResource(R.string.prompt_page_group)) },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().revealPromptField(initialMatch?.field == PromptField.GROUP),
                     singleLine = true
                 )
 
@@ -2778,10 +2912,10 @@ private fun RegexInjectionEditDialog(
                     }
                 }
 
-                OutlinedTextField(
+                PromptContentField(
                     value = entry.content,
                     onValueChange = { onEdit(entry.copy(content = it)) },
-                    label = { Text(stringResource(R.string.prompt_page_injection_content)) },
+                    initialMatch = initialMatch?.takeIf { it.field == PromptField.CONTENT }?.range,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(150.dp),
